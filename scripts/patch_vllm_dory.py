@@ -14,7 +14,10 @@ import argparse
 import ast
 import difflib
 import importlib.util
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 PATCH_MARKER = "# PATCH_VLLM_DORY_GPTQ_V1"
@@ -212,6 +215,26 @@ def patch_text(src: str, *, path_label: str = "dory.py") -> tuple[str, str, bool
     return patched, diff, True
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Grava `text` em `path` de forma atômica.
+
+    Escreve num arquivo temporário no MESMO diretório (para que `os.replace` seja um rename no mesmo
+    filesystem), dá fsync e só então troca pelo destino. Uma queda no meio deixa o original intacto
+    ou o novo completo, nunca um dory.py truncado.
+    """
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(path, tmp_name)  # mkstemp cria 0600; mantém as permissões do original
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def patch_file(path: Path, *, check: bool = False) -> tuple[bool, str]:
     """Verifica ou aplica o patch em `path` no disco.
 
@@ -227,7 +250,7 @@ def patch_file(path: Path, *, check: bool = False) -> tuple[bool, str]:
     patched, diff, changed = patch_text(src, path_label=str(path))
     if not changed:
         return True, ""
-    path.write_text(patched, encoding="utf-8")
+    _atomic_write_text(path, patched)
     return True, diff
 
 

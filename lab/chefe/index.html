@@ -19,6 +19,7 @@ th{color:#8a8f98;font-weight:500}.best{color:#5fd38a;font-weight:600}svg{width:1
 <div class="card cmp"><div class="name">Comparação (todas as configurações medidas)</div><table id="cmp"></table></div>
 <script>
 const fmt=(v,d=1)=>v==null?'—':(+v).toFixed(d);
+const escHtml=v=>String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 function spark(h,idx,max,color){if(!h.length)return '';const t0=h[0][0],t1=h[h.length-1][0]||t0+1;
  const pts=h.filter(p=>p[idx]!=null).map(p=>`${((p[0]-t0)/Math.max(1,t1-t0)*300).toFixed(1)},${(58-(p[idx]/max)*56).toFixed(1)}`).join(' ');
  return `<polyline fill="none" stroke="${color}" stroke-width="1.5" points="${pts}"/>`}
@@ -31,20 +32,20 @@ async function tick(){
   const pill=!s.ok?'<span class="pill off">sem conexão</span>':s.running?'<span class="pill run">rodando</span>':'<span class="pill idle">ocioso</span>';
   const memp=g.mem_total?g.mem_used/g.mem_total*100:0;
   let res='';for(const [k,v] of Object.entries(s.results||{})){if(v.tok_s==null&&!v.error)continue;
-   rows.push({pc:n,k,...v});res+=`<tr><td>${k.replace('smoke_int8_','')}</td><td>${fmt(v.tok_s)}</td><td>${v.kv_cache_size_tokens??'—'}</td><td>${fmt(v.max_concurrency,2)}</td><td>${v.n_seqs??''}×${v.max_tokens??''}</td></tr>`}
-  html+=`<div class="card"><div class="top"><div class="name">PC ${n} <span style="font-size:12px;color:#8a8f98">${s.host||''} ${s.ip||''}</span></div>${pill}</div>
-  ${s.ok?'':`<div class="step">${s.err||''}</div>`}
-  <div class="row"><div class="kpi"><b>${g.util??'—'}%</b><span>GPU</span></div><div class="kpi"><b>${g.mem_used??'—'}</b><span>VRAM MiB / ${g.mem_total??''}</span></div>
-  <div class="kpi"><b>${s.live_out_tok_s??'—'}</b><span>tok/s agora</span></div><div class="kpi"><b>${g.temp??'—'}°</b><span>${fmt(g.power,0)} W</span></div></div>
-  <div class="bar"><i style="width:${g.util||0}%;background:#4f8cff"></i></div><div class="bar"><i style="width:${memp}%;background:#c77dff"></i></div>
+   rows.push({pc:n,k,...v});res+=`<tr><td>${escHtml(k.replace('smoke_int8_',''))}</td><td>${fmt(v.tok_s)}</td><td>${escHtml(v.kv_cache_size_tokens??'—')}</td><td>${fmt(v.max_concurrency,2)}</td><td>${escHtml(v.n_seqs??'')}×${escHtml(v.max_tokens??'')}</td></tr>`}
+  html+=`<div class="card"><div class="top"><div class="name">PC ${escHtml(n)} <span style="font-size:12px;color:#8a8f98">${escHtml(s.host||'')} ${escHtml(s.ip||'')}</span></div>${pill}</div>
+  ${s.ok?'':`<div class="step">${escHtml(s.err||'')}</div>`}
+  <div class="row"><div class="kpi"><b>${escHtml(g.util??'—')}%</b><span>GPU</span></div><div class="kpi"><b>${escHtml(g.mem_used??'—')}</b><span>VRAM MiB / ${escHtml(g.mem_total??'')}</span></div>
+  <div class="kpi"><b>${escHtml(s.live_out_tok_s??'—')}</b><span>tok/s agora</span></div><div class="kpi"><b>${escHtml(g.temp??'—')}°</b><span>${fmt(g.power,0)} W</span></div></div>
+  <div class="bar"><i style="width:${escHtml(g.util||0)}%;background:#4f8cff"></i></div><div class="bar"><i style="width:${memp}%;background:#c77dff"></i></div>
   <svg viewBox="0 0 300 60" preserveAspectRatio="none">${spark(h,1,100,'#4f8cff')}${spark(h,2,g.mem_total||8192,'#c77dff')}</svg>
-  <div class="step"><b>Etapa:</b> ${s.step||'—'}</div><div class="prog">${(s.progress||'').replace(/</g,'&lt;')}</div>
+  <div class="step"><b>Etapa:</b> ${escHtml(s.step||'—')}</div><div class="prog">${escHtml(s.progress||'')}</div>
   <table><tr><th>teste</th><th>tok/s</th><th>KV tokens</th><th>conc.</th><th>seqs×tok</th></tr>${res}</table></div>`}
  document.getElementById('grid').innerHTML=html;
  const bt=Math.max(0,...rows.map(x=>x.tok_s||0)),bk=Math.max(0,...rows.map(x=>x.kv_cache_size_tokens||0));
  const bf=Math.max(0,...rows.map(x=>x.seqs_fit_f1a_8192||0));
  rows.sort((a,b)=>(b.tok_s||0)-(a.tok_s||0));
  document.getElementById('cmp').innerHTML='<tr><th>PC</th><th>teste</th><th>tok/s</th><th>KV tokens</th><th>conc.</th><th>seqs×tok</th><th>fit F1a 8k</th><th>pico VRAM</th><th>carga s</th><th>status</th></tr>'+
-  rows.map(x=>`<tr><td>${x.pc}</td><td>${x.k.replace('smoke_int8_','')}</td><td class="${x.tok_s==bt?'best':''}">${fmt(x.tok_s)}</td><td class="${x.kv_cache_size_tokens==bk?'best':''}">${x.kv_cache_size_tokens??'—'}</td><td>${fmt(x.max_concurrency,2)}</td><td>${x.n_seqs??''}×${x.max_tokens??''}</td><td class="${x.seqs_fit_f1a_8192==bf?'best':''}">${fmt(x.seqs_fit_f1a_8192,2)}</td><td>${x.peak_vram_mib??'—'}</td><td>${fmt(x.load_s)}</td><td title="${(x.error||'').replace(/"/g,'')}">${x.status||'OK'}</td></tr>`).join('')}
+  rows.map(x=>`<tr><td>${escHtml(x.pc)}</td><td>${escHtml(x.k.replace('smoke_int8_',''))}</td><td class="${x.tok_s==bt?'best':''}">${fmt(x.tok_s)}</td><td class="${x.kv_cache_size_tokens==bk?'best':''}">${escHtml(x.kv_cache_size_tokens??'—')}</td><td>${fmt(x.max_concurrency,2)}</td><td>${escHtml(x.n_seqs??'')}×${escHtml(x.max_tokens??'')}</td><td class="${x.seqs_fit_f1a_8192==bf?'best':''}">${fmt(x.seqs_fit_f1a_8192,2)}</td><td>${escHtml(x.peak_vram_mib??'—')}</td><td>${fmt(x.load_s)}</td><td title="${escHtml(x.error||'')}">${escHtml(x.status||'OK')}</td></tr>`).join('')}
 tick();setInterval(tick,3000);
 </script></body></html>

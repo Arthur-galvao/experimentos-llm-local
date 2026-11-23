@@ -30,11 +30,12 @@ Encurtar a resposta e perder acerto não conta como ganho.
 - SciCode (self-reported, por loops): 27.3 / 34.94 / 35.11. SWE-bench Verified: 50.3 / 59.5 / 61.8. **LiveCodeBench não é reportado**, então o baseline é nosso.
 
 ### Controle: Qwen3.5-4B (`Qwen/Qwen3.5-4B`)
+- **Status:** não é o controle ativo. O controle ativo é o **Dory L2**. A rodada da Qwen no F0 usou protocolo inválido, e a válida está adiada (ver Baseline).
 - Transformer **convencional, sem loop**, do mesmo porte do Dory (4B). Suporte maduro no vLLM, por isso barato de avaliar.
 - É o modelo de comparação que a própria NVIDIA usa no card do Dory. Self-reported nesse card: SciCode 25.82 e SWE-bench Verified 54.7, contra 27.3 / 50.3 do Dory com 1 loop e 35.11 / 61.8 com 4 loops.
 - Serve para responder: *quanto do ganho vem dos loops e quanto vem do nosso método?*
 - É multimodal; usamos só entrada de texto.
-- **Experimento-chave opcional para o artigo:** aplicar a mesma F1 (CoT curta + GRPO com penalidade de comprimento) ao Qwen3.5-4B. Se a curva acerto × tokens do Dory comprimido for melhor que a do Qwen comprimido pelo mesmo método, fica demonstrado que os loops substituem tokens de raciocínio.
+- **Experimento-chave opcional para o artigo:** aplicar a mesma F1 (CoT curta + GRPO com penalidade de comprimento) ao Qwen3.5-4B. Se a curva acerto × tokens do Dory comprimido for melhor que a do Qwen comprimido pelo mesmo método, fica demonstrado que os loops substituem tokens de raciocínio. Depende da rodada válida da Qwen, que está adiada (ver Baseline).
 
 ### Comparação externa (só no final): Nanbeige4.2-3B (`Nanbeige/Nanbeige4.2-3B`)
 - Outro modelo em loop (~4B), Apache-2.0. Self-reported: LCB v6 72.5, SWE-bench Verified 63.6, SciCode 35.6. CoT muito longa (até 131K tokens recomendados).
@@ -104,7 +105,7 @@ Um LLM traduzindo um log comprimido gera uma explicação plausível, mas não f
 
 **Durante o desenvolvimento, toda comparação entre fases usa só o benchmark custom** ([BENCH_CUSTOM.md](BENCH_CUSTOM.md)): problemas de código gerados por semente, com modo rápido de 126 e completo de 504, medindo acerto, tokens, truncamento, tempo e motivo das falhas. Os benchmarks públicos abaixo ficam para a demonstração final.
 
-### Benchmarks (demonstração final)
+### Benchmarks públicos (marcos e demonstração final)
 - **HumanEval+ / MBPP+ (EvalPlus):** filtro rápido, roda em minutos.
 - **LiveCodeBench v6:** métrica principal. Usar os problemas mais recentes para evitar contaminação. Subconjunto fixo de ~200 para iterar, completo no fim de cada fase.
 - **LiveCodeBench Pro:** difícil e com ruído alto. Só no fim de fase.
@@ -112,19 +113,22 @@ Um LLM traduzindo um log comprimido gera uma explicação plausível, mas não f
 
 ### Fluxo
 - **A cada experimento:** `custom_quick`.
-- **No fim de cada fase:** `custom_full`, contra o baseline reproduzido nos mesmos problemas.
-- **Critério de corte:** a fase só fica se melhorar a curva acerto × tokens no `custom_full` sem perder acerto em nenhum nível (easy/medium/hard). O custom roda com orçamento de 81.920 tokens. Ganho de raciocínio é o `hard_pass1` subir. Ganho de tokens é o mesmo acerto com menos tokens, ou mais acerto com limite menor (`hard_pass1_at_budget`). Se não passar, a fase é descartada e o projeto segue da melhor versão anterior.
-- **Demonstração final:** os benchmarks públicos acima, contra os números de [RESULTADOS_F0.md](RESULTADOS_F0.md).
+- **No fim de cada fase:** `custom_full`, com o critério de corte abaixo.
+- **Critério de corte (gate de fase intermediária):** `custom_full`, contra o baseline reproduzido nos mesmos problemas. A fase só fica se melhorar a curva acerto × tokens sem perder acerto em nenhum nível (easy/medium/hard), considerando a incerteza estatística: uma queda só conta como perda se for maior que a incerteza da diferença entre as duas versões naquele nível (≈ 5 pp com 168 problemas por nível, no pior caso e sem contar o pareamento; ver [BENCH_CUSTOM.md](BENCH_CUSTOM.md)). O custom roda com orçamento de 81.920 tokens. Ganho de raciocínio é o `hard_pass1` subir. Ganho de tokens é o mesmo acerto com menos tokens, ou mais acerto com limite menor (`hard_pass1_at_budget`). Se não passar, a fase é descartada e o projeto segue da melhor versão anterior.
+- **Marcos e validação final (`eval_gate`):** os benchmarks públicos acima não são gate de cada fase. Rodam nos marcos maiores e na demonstração final, contra os números de [RESULTADOS_F0.md](RESULTADOS_F0.md). Nesse gate, o SciCode não pode cair mais de 2 pp em relação à referência (0,144).
 
 ### Baseline
-Os números dos model cards são vendor-reported. Reproduzimos o Dory (1, 2 e 4 loops) e o Qwen3.5-4B na nossa configuração, e **esses** passam a ser os números de referência.
+Os números dos model cards são vendor-reported. Reproduzimos o Dory (1, 2 e 4 loops) na nossa configuração, e **esses** passam a ser os números de referência ([RESULTADOS_F0.md](RESULTADOS_F0.md)).
+
+- **Controle ativo: Dory L2.** É a base da F1 (ver [RESULTADOS_F0.md](RESULTADOS_F0.md), §2).
+- **Qwen3.5-4B: sem controle público válido por enquanto.** A rodada do F0 usou a amostragem do Dory e o cap de 16k, então é inválida. A rodada válida está adiada por decisão do usuário (2026-11-23). Os dados válidos da Qwen que existem hoje são os do benchmark custom `custom_v3` ([BENCH_CUSTOM.md](BENCH_CUSTOM.md)).
 
 **Configuração fixa de geração** (vale para todas as comparações):
 - **Amostragem oficial de cada modelo** (`OFFICIAL_SAMPLING` em `lib/dory.py`):
   - Dory, como recomenda a NVIDIA: `temperature=1.0`, `top_p=0.95`.
   - Qwen3.5-4B, modo de pensamento para tarefas gerais: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `presence_penalty=1.5`.
 - `seed=42`, backend vLLM.
-- Orçamento: 81.920 tokens no benchmark custom e 16.000 nos públicos.
+- Orçamento: 81.920 tokens no benchmark custom e 16.000 nos públicos. Nos públicos, o orçamento da Qwen ainda não foi decidido (16k como o do Dory, ou os 32k a 81k que ela recomenda).
 
 Mudar algum desses invalida a comparação.
 
@@ -140,6 +144,25 @@ Mudar algum desses invalida a comparação.
 | F3 | DSL: análise do tokenizer → spec + gramática → corpus → tokens novos → SFT → GRPO | Curva à esquerda da F1 |
 | F4 | Coconut sobre o Dory (só se F1–F3 saturarem) | Curva à esquerda da F3 |
 | F5 | Poda de vocabulário guiada pelo uso real | Sem perda de acerto; medir VRAM e velocidade |
+
+### Status e próximos passos (2026-11-23)
+
+**Concluído**
+- **F0:** Dory L2 como controle ativo. A rodada da Qwen3.5-4B no F0 ficou fora de protocolo; a re-execução válida está adiada.
+- **F0b:** equivalência vLLM × HF aprovada (sem cache).
+- **Benchmark custom:** v1–v3 medidos; v4 implementado ([BENCH_CUSTOM.md](BENCH_CUSTOM.md)).
+- **Validação T4 (FP16/INT8) e tuning no lab** (3 PCs, em 18/11).
+- **Auditoria técnica** com correções de segurança, estatística e testes: 166 passed, 0 failed em 23/11.
+- **Lab:** 14 dos 15 PCs RTX 2060 SUPER provisionados (o 9.14 está com falha de driver NVIDIA).
+
+**Em andamento / próximo passo imediato**
+1. Concluir e validar o **Job 1 (`quality`)**: Lab INT8 GPTQ × A100 BF16 em 32 problemas, mais o `quick_sanity_check`. Os shards restantes retomam via `ResumableProgress` na próxima janela de lab.
+2. Rodar `git pull origin main` nos 14 PCs do lab e ajustar `run_lab_shard.py` (`skip_special_tokens=False` e guarda `len(batch) >= 1`) antes dos jobs de produção.
+3. **F1a:** gerar em paralelo, nos 14× RTX 2060 SUPER, os estágios pendentes (`nothink` com 500 problemas, `efficient` com os 49 faltantes e `full` em cascata) e montar `short_cot_sft.jsonl`, com dedup v3 e checagem de truncamento por `max_seq_length`.
+4. **F1b (SFT LoRA, Colab A100 BF16):** escrever o script/notebook de treino com `DoryForCausalLM` (já corrigido com `num_items_in_batch`), validar `verify_hf_cache_equivalence` em GPU real e avaliar no gate `custom_full` (com IC e McNemar).
+5. **F1c (GRPO, Colab A100 BF16):** escrever o script/notebook com `lib/rewards.py` (penalidade em tokens totais, sandbox anti-forja e `fn_name`) e validar no gate.
+6. **Controle Qwen3.5-4B (re-execução válida):** rodar com o protocolo oficial (`top_k=20`, `presence_penalty=1.5`, orçamento adequado) quando for conveniente, para fechar a comparação da F1d.
+7. **F2 (loops adaptativos)** → **F3 (DSL, com checkpoint humano após a F3a)** → **F4 (Coconut, condicional)** → **F5 (poda de vocabulário)** → **gate final** (`eval_gate`, Nanbeige4.2-3B e investigação do gap do SciCode).
 
 ## 9. Descartado ou adiado (e por quê)
 

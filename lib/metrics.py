@@ -2,16 +2,101 @@
 
 from __future__ import annotations
 
+import math
+import random
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 
 def acerto_por_1k_tokens(pass1: float, tokens_cot_mean: float, tokens_total_mean: float = 0.0) -> float:
-    """Compute primary north-star efficiency metric: accuracy (pass@1) per 1,000 CoT tokens."""
-    denom = tokens_cot_mean if tokens_cot_mean > 0 else tokens_total_mean
-    if denom <= 0:
+    """Compute primary north-star efficiency metric: accuracy (pass@1) per 1,000 TOTAL generated tokens.
+
+    O denominador é `tokens_total_mean` (CoT + resposta), alinhado à recompensa e ao `run_cost` do Pareto.
+    Só se `tokens_total_mean` faltar/for <= 0 cai para `tokens_cot_mean` (compatibilidade com registros antigos).
+    """
+    denom = tokens_total_mean if tokens_total_mean and tokens_total_mean > 0 else tokens_cot_mean
+    if not denom or denom <= 0:
         return 0.0
     return float(pass1) / (float(denom) / 1000.0)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Estatística (stdlib pura): incerteza de pass@1 e comparações pareadas entre configurações.
+# ---------------------------------------------------------------------------------------------------
+def pass1_se(pass1: float, n: int) -> float:
+    """Erro-padrão binomial de um pass@1: sqrt(p(1-p)/n). `n <= 0` devolve NaN."""
+    if n is None or int(n) <= 0:
+        return float("nan")
+    p = min(1.0, max(0.0, float(pass1)))
+    return math.sqrt(p * (1.0 - p) / int(n))
+
+
+def wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """Intervalo de Wilson para k acertos em n tentativas (padrão 95%). `n <= 0` devolve (0.0, 1.0)."""
+    n = int(n)
+    if n <= 0:
+        return (0.0, 1.0)
+    k = min(max(int(k), 0), n)
+    p = k / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n)) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
+
+
+def mcnemar_pvalue(b: int, c: int) -> float:
+    """p-valor bicaudal EXATO do teste de McNemar (binomial com p=0.5 sobre os pares discordantes).
+
+    `b` = problemas que só A acerta, `c` = problemas que só B acerta. Sem discordantes devolve 1.0.
+    """
+    b, c = int(b), int(c)
+    if b < 0 or c < 0:
+        raise ValueError("b e c devem ser >= 0")
+    n = b + c
+    if n == 0:
+        return 1.0
+    k = min(b, c)
+    tail = sum(math.comb(n, i) for i in range(k + 1))
+    return min(1.0, 2.0 * tail / (2**n))
+
+
+def paired_bootstrap_diff(a: Sequence[float], b: Sequence[float], n_boot: int = 2000, seed: int = 0) -> dict[str, Any]:
+    """Bootstrap pareado da diferença média `mean(a) - mean(b)` sobre os mesmos problemas.
+
+    `a` e `b` são scores por problema (0/1 ou contínuos) alinhados pelo índice. Devolve
+    `{"diff", "ci95": (lo, hi), "se", "p_value", "n", "n_boot"}`; `p_value` é bicaudal (fração de
+    reamostragens com sinal oposto ao observado, x2, limitado a 1).
+    """
+    if len(a) != len(b):
+        raise ValueError(f"a e b precisam ter o mesmo tamanho ({len(a)} != {len(b)})")
+    n = len(a)
+    if n == 0:
+        return {"diff": 0.0, "ci95": (0.0, 0.0), "se": 0.0, "p_value": 1.0, "n": 0, "n_boot": 0}
+    d = [float(x) - float(y) for x, y in zip(a, b)]
+    obs = sum(d) / n
+    rng = random.Random(seed)
+    boots: list[float] = []
+    for _ in range(int(n_boot)):
+        s = 0.0
+        for _i in range(n):
+            s += d[rng.randrange(n)]
+        boots.append(s / n)
+    boots.sort()
+    nb = len(boots)
+    if nb == 0:
+        return {"diff": obs, "ci95": (obs, obs), "se": 0.0, "p_value": 1.0, "n": n, "n_boot": 0}
+    lo = boots[min(nb - 1, int(0.025 * nb))]
+    hi = boots[min(nb - 1, int(math.ceil(0.975 * nb)) - 1)]
+    mean_b = sum(boots) / nb
+    se = math.sqrt(sum((x - mean_b) ** 2 for x in boots) / max(1, nb - 1))
+    if obs > 0:
+        tail = sum(1 for x in boots if x <= 0) / nb
+    elif obs < 0:
+        tail = sum(1 for x in boots if x >= 0) / nb
+    else:
+        tail = 1.0
+    return {"diff": obs, "ci95": (lo, hi), "se": se, "p_value": min(1.0, 2.0 * tail), "n": n, "n_boot": nb}
 
 
 LOOP_SCORE_THRESHOLD = 0.5  # shortcut: limiar chutado; calibrar lendo os `tail` das truncadas da 1ª rodada v3
@@ -184,6 +269,31 @@ def _loses_tier(cand: dict[str, Any], base: dict[str, Any]) -> bool:
     return False
 
 
+def _filter_same_bench(records: list[dict[str, Any]], ref: dict[str, Any]) -> list[dict[str, Any]]:
+    """Mantém só registros com o mesmo `bench` e `eval` (tier) de `ref`; campo ausente em `ref` não filtra."""
+    out = records
+    for key in ("bench", "eval"):
+        want = ref.get(key)
+        if want is not None:
+            out = [r for r in out if r.get(key) is None or r.get(key) == want]
+    return out
+
+
+def _candidate_stats(candidate_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """SE e IC95% (Wilson) de cada candidato que informa `n_problems` (campo opcional do registro)."""
+    stats: list[dict[str, Any]] = []
+    for r in candidate_records:
+        n = r.get("n_problems")
+        if not n or int(n) <= 0:
+            continue
+        p = float(r["pass1"])
+        lo, hi = wilson_ci(int(round(p * int(n))), int(n))
+        stats.append(
+            {"run_id": r.get("run_id"), "pass1": p, "n_problems": int(n), "se": pass1_se(p, int(n)), "ci95": (lo, hi)}
+        )
+    return stats
+
+
 def check_phase_gate(
     candidate_records: list[dict[str, Any]],
     previous_records: list[dict[str, Any]],
@@ -204,32 +314,39 @@ def check_phase_gate(
        lower than the baseline's in any tier where both have it.
 
     Prints 'PASSOU' or 'REPROVOU' with justification and returns a structured verdict dict.
+
+    `previous_records` é filtrado por `bench`/`eval` de cada candidato antes de montar a fronteira. Quando os
+    candidatos trazem `n_problems`, o retorno inclui `se`/`ci95` (do primeiro vencedor) e `candidate_stats`;
+    a decisão `passed` NÃO depende deles (apenas informativos).
     """
-    prev_frontier = compute_pareto_frontier(previous_records)
     advances_pareto = False
     winning_points: list[str] = []
+    # Fronteira anterior só com registros do MESMO bench/eval_tier do candidato (nunca mistura benchmarks).
+    frontier_cache: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
 
-    if not prev_frontier and candidate_records:
-        winners = [r for r in candidate_records if baseline_record is None or not _loses_tier(r, baseline_record)]
-        advances_pareto = bool(winners)
-        winning_points = [str(r.get("run_id", "candidate")) for r in winners]
-    else:
-        for cand in candidate_records:
-            c_pass = float(cand["pass1"])
-            c_tok = run_cost(cand)
-            if baseline_record is not None and _loses_tier(cand, baseline_record):
-                continue
-            # Check if candidate dominates at least one point on the previous frontier
-            # or is non-dominated by the previous frontier with strictly better efficiency
-            dominated_by_prev = is_pareto_dominated(cand, prev_frontier)
-            strictly_beats_prev = any(
-                (c_tok < run_cost(p) and c_pass >= float(p["pass1"]))
-                or (c_pass > float(p["pass1"]) and c_tok <= run_cost(p))
-                for p in prev_frontier
-            )
-            if not dominated_by_prev and (strictly_beats_prev or not prev_frontier):
-                advances_pareto = True
-                winning_points.append(str(cand.get("run_id", "candidate")))
+    def _prev_frontier_for(cand: dict[str, Any]) -> list[dict[str, Any]]:
+        key = (cand.get("bench"), cand.get("eval"))
+        if key not in frontier_cache:
+            frontier_cache[key] = compute_pareto_frontier(_filter_same_bench(previous_records, cand))
+        return frontier_cache[key]
+
+    for cand in candidate_records:
+        c_pass = float(cand["pass1"])
+        c_tok = run_cost(cand)
+        if baseline_record is not None and _loses_tier(cand, baseline_record):
+            continue
+        prev_frontier = _prev_frontier_for(cand)
+        # Check if candidate dominates at least one point on the previous frontier
+        # or is non-dominated by the previous frontier with strictly better efficiency
+        dominated_by_prev = is_pareto_dominated(cand, prev_frontier)
+        strictly_beats_prev = any(
+            (c_tok < run_cost(p) and c_pass >= float(p["pass1"]))
+            or (c_pass > float(p["pass1"]) and c_tok <= run_cost(p))
+            for p in prev_frontier
+        )
+        if not dominated_by_prev and (strictly_beats_prev or not prev_frontier):
+            advances_pareto = True
+            winning_points.append(str(cand.get("run_id", "candidate")))
 
     scicode_ok = True
     scicode_msg = "SciCode check N/A"
@@ -243,6 +360,9 @@ def check_phase_gate(
         )
 
     passed = advances_pareto and scicode_ok
+    all_stats = _candidate_stats(candidate_records)
+    # prioriza os candidatos vencedores; sem vencedor, reporta todos
+    gate_stats = [s for s in all_stats if str(s["run_id"]) in winning_points] or all_stats
     status_str = "PASSOU" if passed else "REPROVOU"
     reasons = [
         f"Avança fronteira de Pareto: {'SIM' if advances_pareto else 'NÃO'}"
@@ -258,6 +378,9 @@ def check_phase_gate(
         "winning_points": winning_points,
         "scicode_ok": scicode_ok,
         "summary": summary,
+        "se": gate_stats[0]["se"] if gate_stats else None,
+        "ci95": gate_stats[0]["ci95"] if gate_stats else None,
+        "candidate_stats": gate_stats,
     }
 
 

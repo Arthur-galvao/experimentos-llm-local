@@ -16,6 +16,8 @@ python scripts/f0_run_baseline.py --target L2 --scope custom_quick
 python scripts/f0_run_baseline.py --target plot
 ```
 
+Opções completas da CLI: [RESULTADOS_F0.md](RESULTADOS_F0.md), §7.
+
 | Modo | Problemas | Uso |
 |---|---|---|
 | `custom_quick` | 126 (7 por família) | Iterar. Cabe num único lote do vLLM, então o tempo é o da geração mais longa. |
@@ -51,10 +53,10 @@ São 18 famílias de problemas de código, 6 por nível:
   - `truncated`: ainda estava raciocinando quando acabou o orçamento;
   - `loop`: estourou o orçamento repetindo o mesmo trecho.
 
-No quick, o hard tem 42 problemas, e um a mais muda ~2,4 pontos. Para afirmar ganho no hard, use o `custom_full` (168 problemas no hard).
+No quick, o hard tem 42 problemas, e um a mais muda ~2,4 pontos (erro-padrão ≈ 6–8 pp). Para afirmar ganho no hard, use o `custom_full` (168 problemas no hard, erro-padrão ≈ 3–4 pp). Ver [Limitações e incerteza](#limitações-e-incerteza).
 
 - **Cada instância muda o problema, não só os nomes.** A semente sorteia parâmetros como o módulo, o conjunto de lances, a penalidade e a vizinhança da grade, quem joga primeiro, se o anel pode ser virado ou se os intervalos são fechados, e a resposta certa muda com eles.
-- **O enunciado traz restrições, dois exemplos e uma assinatura fixa.** A correção usa cerca de 14 testes escondidos por problema, com casos de borda. Nos níveis medium e hard há também entradas grandes, que reprovam força bruta exponencial. O limite é de 10 s por problema, folgado para não reprovar uma solução polinomial correta.
+- **O enunciado traz restrições, dois exemplos e uma assinatura fixa.** A correção usa cerca de 14 testes escondidos por problema, com casos de borda. Nos níveis medium e hard há também entradas grandes, que reprovam força bruta exponencial. O limite é `max(10 s, 8 × tempo da referência)` por problema, medido na máquina (`lib/custom_bench.py:1081`). O piso de 10 s deixa folga para não reprovar uma solução polinomial correta. Ver [Limitações e incerteza](#limitações-e-incerteza).
 - **É determinístico.** A mesma versão gera sempre os mesmos problemas. Qualquer mudança numa família exige subir `CUSTOM_PROTOCOL_ID`, o que invalida os resultados antigos em vez de misturá-los: o cache por problema é separado por versão, e a tabela e o gráfico só mostram a versão atual.
 
 ## Por que confiar na medição
@@ -108,6 +110,30 @@ Ainda não mede: VRAM (F5) e média de loops por token (F2 adaptativo), porque d
 - **custom_v4** (atual): o hard da v3 virou medium, o medium da v3 saiu e entraram 6 hard novas, em que o difícil é achar o modelo do problema (corte mínimo, fluxo, slope trick, análise retrógrada, Burnside, árvore de segmentos), não escrever uma DP longa. Orçamento e amostragem iguais aos da v3.
   - O easy e o medium da v4 são as mesmas instâncias da v3. A semente não depende do nível, e a geração usou o mesmo orçamento e a mesma amostragem. Por isso o `eval_custom` copia essas linhas do cache da v3 (`reuse_cache`, campo `reused_from`), e uma rodada da v4 só gera os 42 problemas do hard novo no quick.
   - Ainda não rodou. O L2 base roda na primeira sessão de GPU da F1, junto com a avaliação da fase.
-  - Correção de 2026-11-14 (não muda as instâncias): o sandbox só aprova se os testes rodaram até o fim. Antes, uma solução que encerrava o processo com código 0 antes dos testes (ex.: `sys.exit(0)` no bloco `__main__`) contava como acerto. As linhas da v3 copiadas para o easy e o medium foram corrigidas com a regra antiga e podem conter esses acertos falsos.
+  - Correção de 2026-11-14 (não muda as instâncias): o sandbox só aprova se os testes rodaram até o fim. Antes, uma solução que encerrava o processo com código 0 antes dos testes (ex.: `sys.exit(0)` no bloco `__main__`) contava como acerto. As linhas da v3 copiadas para o easy e o medium foram pontuadas com a regra antiga e podem conter esses acertos falsos.
 
 Depois de cada rodada de baselines, confira o `family_pass1`. No hard, uma família que fique em 0% para todos os loops não mede nada; nesse caso, alivie os parâmetros dela e suba a versão.
+
+## Limitações e incerteza
+
+**Erro-padrão (SE) de uma proporção**, `SE = √(p(1−p)/n)`. Pior caso p = 0,5; com p ≈ 0,8 os valores caem ~20%.
+
+| Recorte | n | SE (pior caso) | Diferença entre duas versões (≈ √2 × SE, sem pareamento) |
+|---|---|---|---|
+| quick, total | 126 | ≈ 4,5 pp | ≈ 6 pp |
+| quick, por nível | 42 | ≈ 7,7 pp | ≈ 11 pp |
+| full, total | 504 | ≈ 2,2 pp | ≈ 3 pp |
+| full, por nível | 168 | ≈ 3,9 pp | ≈ 5 pp |
+
+Uma mudança de 1 problema vale 0,8 pp no total do quick e 2,4 pp no hard do quick. Com o quick, diferenças menores que ~11 pp por nível não se distinguem de ruído sem pareamento. O pareamento (mesmos problemas nas duas versões, teste de McNemar, como no F0) reduz essa incerteza, mas não a elimina.
+
+**Timeout depende da máquina.** O limite de cada problema é `max(10 s, 8 × ref_s)`, em que `ref_s` é o tempo da solução de referência medido na geração do problema (`lib/custom_bench.py:1057` e `:1081`). Máquina mais lenta dá limite maior, então é mais tolerante. Rodadas em máquinas diferentes não têm o mesmo critério de timeout. Se o cache reaproveitar o limite gravado, ele vem da primeira máquina que gerou o problema (a confirmar).
+
+**Caveat do sandbox antes de 14/11.** A correção de 14/11 (commit `53d374e`, `lib/sandbox.py:1384-1397`) exige o marcador de fim de testes. Antes dela, uma solução que saísse com código 0 antes dos testes (ex.: `sys.exit(0)` no `__main__`) contava como acerto. Podem ter acertos falsos:
+- `custom_v1`, `custom_v2` e `custom_v3`, rodadas em 12/11. Não há registro de reavaliação.
+- Linhas da v3 que a `custom_v4` reaproveita no easy e no medium (`reused_from`). A v4 só recebe o hard novo gerado com a regra nova.
+- F0: os caminhos LCB v6 (via `check_solution`) pontuados em 10–12/11 (ver [RESULTADOS_F0.md](RESULTADOS_F0.md), §5).
+
+Antes de usar a v4 para decidir alguma coisa, reavaliar as linhas reaproveitadas com a regra nova (só o sandbox, se o cache guardar o código).
+
+**SciCode** não é custom. O gap de SciCode (0,144 medido contra 34,94 do fabricante) está em [RESULTADOS_F0.md](RESULTADOS_F0.md), §3.

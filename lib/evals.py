@@ -8,6 +8,7 @@ import base64
 import json
 import pickle
 import time
+import warnings
 import zlib
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from typing import Any
 from .dory import official_sampling
 from .gen import THINK_CLOSE, Output, format_chat_prompt, generate
 from .io import ResumableProgress
-from .metrics import repetition_score
+from .metrics import pass1_se, repetition_score
 from .registry import DEFAULT_RESULTS_PATH, append_result, has_completed_run
 from .sandbox import check_solution
 from .scicode_eval import (
@@ -33,9 +34,28 @@ LCB_TIMEOUT_PER_TEST_S = 6.0  # lcb_runner: timeout padrão por teste
 # Protocolo LCB: todos os testes (públicos + privados), parada no 1º erro, stdin e funcional.
 # Resultados/caches anteriores (testes truncados em 15 e privados não decodificados) não são reaproveitados.
 LCB_PROTOCOL_ID = "lcb_official_all_tests_v2"
+LCB_PRO_PROTOCOL_ID = "lcb_pro_public_tests_v1"  # só testes públicos (public_tests_only=True no config)
 # Protocolo EvalPlus: base_input + plus_input contra a solução canônica (teste diferencial oficial).
 # Resultados antigos (que usavam só o `test`/`assertion` original, sem os testes plus) não são reaproveitados.
 EVALPLUS_PROTOCOL_ID = "evalplus_base_plus_v1"
+# Caminhos de fallback NÃO medem HumanEval+/MBPP+ de verdade: cada um tem protocolo próprio (nunca None), para que
+# o skip/cache/registro não os confunda com o oficial nem entre si.
+EVALPLUS_BASE_ONLY_PROTOCOL_ID = "evalplus_fallback_base_only_v1"  # pacote evalplus sem base/plus_input no item
+EVALPLUS_HF_PROTOCOL_ID = "evalplus_fallback_hf_dataset_v1"  # pacote ausente: dataset HF, campo `test`
+EVALPLUS_MIXED_PROTOCOL_ID = "evalplus_fallback_mixed_v1"  # parte dos itens com grader oficial, parte sem
+
+
+def _evalplus_protocol(problems: list[dict[str, Any]]) -> tuple[str, str]:
+    """`(protocol_id, cache_suffix)` pelo caminho que carregou os problemas (oficial vs fallbacks)."""
+    n_graded = sum(1 for p in problems if p.get("grader"))
+    if problems and n_graded == len(problems):
+        return EVALPLUS_PROTOCOL_ID, "_epv1"
+    if n_graded:
+        return EVALPLUS_MIXED_PROTOCOL_ID, "_epmixed"
+    if any(p.get("fallback") == "hf_dataset" for p in problems):
+        return EVALPLUS_HF_PROTOCOL_ID, "_ephf"
+    return EVALPLUS_BASE_ONLY_PROTOCOL_ID, "_epbase"
+
 
 
 def _decode_lcb_test_cases(raw_field: Any) -> list[dict[str, str]]:
@@ -339,6 +359,22 @@ def _run_problems_loop(
             )
             existing = None
         if existing is not None:
+            # Amostragem/semente/loops também definem o resultado: pass@1 com outra temperatura, top_p, semente ou
+            # n_loops NÃO é o mesmo experimento. Só compara campos presentes no registro (legados não os têm).
+            ecfg = existing.get("config") or {}
+            diffs = []
+            for key, want in (("temperature", temperature), ("top_p", top_p), ("seed", seed)):
+                if key in ecfg and ecfg[key] is not None and abs(float(ecfg[key]) - float(want)) > 1e-9:
+                    diffs.append(f"{key}={ecfg[key]} (esperado {want})")
+            if "n_loops" in existing and existing.get("n_loops") != n_loops:
+                diffs.append(f"n_loops={existing.get('n_loops')} (esperado {n_loops})")
+            if diffs:
+                print(
+                    f"[eval] Resultado antigo de {run_id} em {bench_name} ({effective_tier}) difere em "
+                    f"{', '.join(diffs)}; ele NÃO será reaproveitado e a avaliação será refeita."
+                )
+                existing = None
+        if existing is not None:
             print(f"[eval] Skipping {run_id} on {bench_name} ({effective_tier}): already in {results_path}")
             return existing
 
@@ -470,7 +506,7 @@ def _run_problems_loop(
         cfg.update(extra_config_fn({str(p["task_id"]): r for p, r in zip(active_problems, rows)}))
 
     if smoke:
-        denom = cot_mean if cot_mean > 0 else max(tot_mean, 1.0)
+        denom = tot_mean if tot_mean > 0 else max(cot_mean, 1.0)  # tokens TOTAIS (igual ao registry)
         return {
             "run_id": run_id,
             "phase": phase,
@@ -504,6 +540,9 @@ def _run_problems_loop(
         latency_mean_s=lat_mean,
         config=cfg,
         results_path=results_path,
+        n_problems=len(active_problems),
+        se_pass1=pass1_se(pass1, len(active_problems)),
+        seed=seed,
     )
 
 
@@ -585,6 +624,7 @@ def _load_evalplus_problems(bench: str) -> list[dict[str, Any]]:
                     "prompt": _build_coding_prompt(prompt_str),
                     "entry_point": entry_point,
                     "test_code": test_code,
+                    "fallback": "base_only",
                 }
             )
         return problems
@@ -609,6 +649,7 @@ def _load_evalplus_problems(bench: str) -> list[dict[str, Any]]:
                     "prompt": _build_coding_prompt(prompt_str),
                     "entry_point": entry_point,
                     "test_code": test_code,
+                    "fallback": "hf_dataset",
                 }
             )
         return problems
@@ -660,8 +701,8 @@ def eval_humaneval_plus(
         smoke=smoke,
         smoke_n=smoke_n,
         force=force,
-        protocol_id=EVALPLUS_PROTOCOL_ID if (problems and problems[0].get("grader")) else None,
-        cache_suffix="_epv1" if (problems and problems[0].get("grader")) else "",
+        protocol_id=_evalplus_protocol(problems)[0],
+        cache_suffix=_evalplus_protocol(problems)[1],
     )
 
 
@@ -711,8 +752,8 @@ def eval_mbpp_plus(
         smoke=smoke,
         smoke_n=smoke_n,
         force=force,
-        protocol_id=EVALPLUS_PROTOCOL_ID if (problems and problems[0].get("grader")) else None,
-        cache_suffix="_epv1" if (problems and problems[0].get("grader")) else "",
+        protocol_id=_evalplus_protocol(problems)[0],
+        cache_suffix=_evalplus_protocol(problems)[1],
     )
 
 
@@ -824,11 +865,13 @@ def eval_lcb_pro(
 
         ds = load_dataset("livecodebench/livecodebench_pro", split="test")
         problems: list[dict[str, Any]] = []
+        n_dropped_no_tests = 0
         for row in ds:
             io_cases = _decode_lcb_test_cases(
                 row.get("public_test_cases") or row.get("test_cases")
             )
             if not io_cases:
+                n_dropped_no_tests += 1
                 continue
             q_id = str(row.get("question_id") or row.get("id") or len(problems))
             starter = str(row.get("starter_code", "") or "")
@@ -845,6 +888,13 @@ def eval_lcb_pro(
                     "sandbox_kwargs": {"timeout_s": LCB_TIMEOUT_PER_TEST_S, "max_memory_mb": 4096},
                 }
             )
+        if n_dropped_no_tests:
+            msg = (
+                f"[eval_lcb_pro] AVISO: {n_dropped_no_tests} problema(s) do LCB Pro sem casos de teste locais "
+                f"foram DESCARTADOS (restam {len(problems)}); o pass@1 não cobre o dataset inteiro."
+            )
+            print(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
         if not problems:
             print(
                 "[eval_lcb_pro] Dataset 'livecodebench_pro' carregado, mas sem casos de teste locais "
@@ -874,14 +924,18 @@ def eval_lcb_pro(
             smoke=smoke,
             smoke_n=smoke_n,
             force=force,
-            protocol_id=LCB_PROTOCOL_ID,
+            # Só os testes PÚBLICOS: não é o "all tests" do LCB oficial, então o protocolo e o config dizem isso.
+            protocol_id=LCB_PRO_PROTOCOL_ID,
             cache_suffix="_lcbv2",
+            extra_config={"public_tests_only": True},
         )
     except Exception as exc:
-        print(
-            f"[eval_lcb_pro] LCB Pro indisponível para execução local sem API externa ({exc}). "
+        msg = (
+            f"[eval_lcb_pro] AVISO: LCB Pro NÃO foi avaliado ({type(exc).__name__}: {exc}). "
             "Mantendo LCB v6 como referência competitiva conforme Seção 3.2."
         )
+        print(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return None
 
 

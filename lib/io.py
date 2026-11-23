@@ -60,9 +60,12 @@ def setup_drive_and_cache(
     for d in (base_dir, checkpoints_dir, eval_cache_dir, results_dir, plots_dir, data_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    os.environ["HF_HOME"] = DEFAULT_LOCAL_HF_HOME
-    os.environ["HF_HUB_CACHE"] = f"{DEFAULT_LOCAL_HF_HOME}/hub"
-    os.environ["HF_DATASETS_CACHE"] = f"{DEFAULT_LOCAL_HF_HOME}/datasets"
+    # Só no Colab (/content existe) e sem sobrescrever o que o usuário já definiu: num PC local/lab apontar o
+    # cache para /root/.cache/... quebraria o cache existente e redirecionaria downloads de modelos.
+    if os.path.isdir("/content"):
+        os.environ.setdefault("HF_HOME", DEFAULT_LOCAL_HF_HOME)
+        os.environ.setdefault("HF_HUB_CACHE", f"{os.environ['HF_HOME']}/hub")
+        os.environ.setdefault("HF_DATASETS_CACHE", f"{os.environ['HF_HOME']}/datasets")
 
     return {
         "root": base_dir,
@@ -152,8 +155,12 @@ class CheckpointManager:
         return False
 
     def prune_old_checkpoints(self) -> list[Path]:
-        """Delete older checkpoints so at most `max_to_keep` remain on Drive."""
-        ckpts = self.list_checkpoints()
+        """Delete older checkpoints so at most `max_to_keep` valid ones remain on Drive.
+
+        Só entram na contagem (e na remoção) checkpoints COMPLETOS (com `state.json`): um diretório pela metade
+        não pode empurrar um checkpoint válido para fora do limite.
+        """
+        ckpts = [c for c in self.list_checkpoints() if (c / "state.json").exists()]
         removed: list[Path] = []
         while len(ckpts) > self.max_to_keep:
             oldest = ckpts.pop(0)
@@ -171,7 +178,10 @@ class CheckpointManager:
         meta = dict(payload)
         meta["step"] = step
         meta["saved_at"] = time.time()
-        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        # Escrita atômica: queda no meio deixaria um state.json truncado, que marcaria o checkpoint como válido.
+        tmp_path = ckpt_dir / "state.json.tmp"
+        tmp_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, meta_path)
         self._last_save_time = time.monotonic()
         self.prune_old_checkpoints()
         return ckpt_dir
@@ -186,11 +196,18 @@ class ResumableProgress:
         self.cache_file = Path(cache_file)
         self.cache_file.parent.mkdir(parents=True, exist_ok=True)
         self._records: dict[str, dict[str, Any]] = {}
+        self._needs_newline = False
         self._load()
 
     def _load(self) -> None:
         if not self.cache_file.exists():
             return
+        # última linha truncada (crash no meio da escrita) sem "\n": o próximo append colaria nela
+        with self.cache_file.open("rb") as fb:
+            fb.seek(0, os.SEEK_END)
+            if fb.tell() > 0:
+                fb.seek(-1, os.SEEK_END)
+                self._needs_newline = fb.read(1) != b"\n"
         with self.cache_file.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -214,7 +231,10 @@ class ResumableProgress:
         entry = dict(data)
         entry["item_id"] = item_key
         self._records[item_key] = entry
-        with self.cache_file.open("a", encoding="utf-8") as f:
+        with self.cache_file.open("a", encoding="utf-8", newline="\n") as f:
+            if self._needs_newline:
+                f.write("\n")
+                self._needs_newline = False
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             f.flush()
 

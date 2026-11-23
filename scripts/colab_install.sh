@@ -5,7 +5,10 @@
 # A versão do vLLM fica congelada na que foi validada. Para atualizar a PR, apague a pasta $WHEELS no Drive.
 set -euo pipefail
 
-VLLM_SPEC="vllm @ git+https://github.com/vllm-project/vllm.git@refs/pull/60149/head"
+# Commit validado: SHA completo do head da PR #60149 (`876edc97...`). Um ref de PR (refs/pull/60149/head)
+# anda quando a PR recebe commits; um SHA não. Sobrescreva com VLLM_REF=<sha> para testar outro commit.
+VLLM_REF="${VLLM_REF:-876edc971507f602b18d1ec523c174a068cc02d7}"
+VLLM_SPEC="vllm @ git+https://github.com/vllm-project/vllm.git@${VLLM_REF}"
 EXTRAS="accelerate datasets evalplus matplotlib pytest trl peft"
 PY=$(python -c 'import sys; print(f"py{sys.version_info[0]}{sys.version_info[1]}")')
 WHEELS="${WHEELS_DIR:-${CODER_DRIVE_ROOT:-/content/drive/MyDrive/coder-comprimido}/wheels}/${PY}-vllm-pr60149"

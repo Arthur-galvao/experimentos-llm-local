@@ -273,6 +273,7 @@ class TestCustomBench(unittest.TestCase):
 
         from lib.evals import eval_custom
         from lib.gen import Output
+        from lib.registry import load_results
 
         one_per_family = self.full[:18]
         k = next(p for p in one_per_family if p["family"] == "pair_count")["params"]["k"]
@@ -299,7 +300,8 @@ class TestCustomBench(unittest.TestCase):
                     mock.patch("lib.custom_bench.build_custom_suite", lambda subset: one_per_family):
                 res = eval_custom(None, None, **kw)
                 again = eval_custom(None, None, **kw)  # já registrado: pula sem duplicar
-            n_lines = len((Path(tmp) / "results.jsonl").read_text(encoding="utf-8").splitlines())
+            # registro novo vai para runs/<run_id>.jsonl (não mais para o results.jsonl legado)
+            n_lines = len(load_results(results_path=Path(tmp) / "results.jsonl", run_id="r"))
         self.assertEqual(res["bench"], "custom_quick")
         self.assertAlmostEqual(res["pass1"], 1 / 18, places=5)
         cfg = res["config"]

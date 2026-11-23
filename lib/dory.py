@@ -876,7 +876,19 @@ class DoryForCausalLM(DoryPreTrainedModel, GenerationMixin):
         loss = None
         if labels is not None:
             keep = labels[..., 1:] != -100
-            loss = F.cross_entropy(self.lm_head(hidden_states[..., :-1, :][keep]), labels[..., 1:][keep])
+            num_items = kwargs.get("num_items_in_batch")
+            if not bool(keep.any()):
+                # Todos os labels mascarados: `cross_entropy` média daria NaN. Perda 0 ligada ao grafo (mantém
+                # o backward/DDP válidos, sem gradiente real).
+                loss = self.lm_head(hidden_states[..., :1, :]).sum() * 0.0
+            elif num_items is not None:
+                # Transformers/Trainer passam `num_items_in_batch` (tokens não mascarados do batch inteiro com
+                # acumulação de gradiente): soma / total em vez de média por micro-batch.
+                loss = F.cross_entropy(
+                    self.lm_head(hidden_states[..., :-1, :][keep]), labels[..., 1:][keep], reduction="sum"
+                ) / float(num_items)
+            else:
+                loss = F.cross_entropy(self.lm_head(hidden_states[..., :-1, :][keep]), labels[..., 1:][keep])
 
         all_hidden = tuple(loop_states + [hidden_states]) if output_hidden_states else None
         return CausalLMOutputWithPast(
@@ -1157,6 +1169,32 @@ def enforce_tokenizer_report(report: dict[str, Any]) -> None:
         )
 
 
+def _check_loading_info(model: Any, info: Any, source: str, *, strict: bool = True) -> None:
+    """Valida o `loading_info` do `from_pretrained`: missing keys -> erro (ou aviso); unexpected -> aviso."""
+    import warnings
+
+    if not isinstance(info, dict):
+        return
+    missing = [k for k in (info.get("missing_keys") or [])]
+    if getattr(getattr(model, "config", None), "tie_word_embeddings", False):
+        missing = [k for k in missing if k != "lm_head.weight"]
+    unexpected = list(info.get("unexpected_keys") or [])
+    if unexpected:
+        warnings.warn(
+            f"load_dory({source!r}): {len(unexpected)} unexpected_keys ignoradas (ex.: {unexpected[:5]})",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    if missing:
+        msg = (
+            f"load_dory({source!r}): {len(missing)} missing_keys ficaram com inicialização aleatória "
+            f"(ex.: {missing[:5]}). Checkpoint incompatível ou parcial."
+        )
+        if strict:
+            raise RuntimeError(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+
+
 def load_dory(
     model_name_or_path: str = DORY_HF_REPO,
     *,
@@ -1165,9 +1203,15 @@ def load_dory(
     torch_dtype: Any = "bfloat16",
     device_map: str | dict[str, Any] | None = "auto",
     fix_mistral_regex: bool | None = None,
+    strict_load: bool = True,
     **kwargs: Any,
 ) -> tuple[DoryForCausalLM, Any]:
-    """Load `DoryForCausalLM` and its `AutoTokenizer` with runtime loop control."""
+    """Load `DoryForCausalLM` and its `AutoTokenizer` with runtime loop control.
+
+    `strict_load=True` (padrão) levanta `RuntimeError` se houver `missing_keys` (pesos que ficariam
+    aleatórios); `unexpected_keys` geram `warnings.warn`. Com `strict_load=False` ambos viram só aviso.
+    Chaves de `lm_head.weight` ausentes com `tie_word_embeddings=True` são toleradas (tied).
+    """
     if not _HAS_TORCH:
         raise RuntimeError("PyTorch and transformers are required to load pretrained Dory weights.")
     if torch_dtype == "bfloat16":
@@ -1181,13 +1225,19 @@ def load_dory(
     config.n_recurrent_loops = int(n_loops)
     config.kv_cache_mode = kv_cache_mode
 
-    model = DoryForCausalLM.from_pretrained(
+    # `output_loading_info` expõe missing/unexpected keys; sem isso um checkpoint incompatível carregaria
+    # parcialmente (pesos aleatórios) em silêncio.
+    load_kwargs.pop("output_loading_info", None)
+    loaded = DoryForCausalLM.from_pretrained(
         model_name_or_path,
         config=config,
         torch_dtype=torch_dtype,
         device_map=device_map,
+        output_loading_info=True,
         **load_kwargs,
     )
+    model, info = loaded if isinstance(loaded, tuple) else (loaded, {})
+    _check_loading_info(model, info, model_name_or_path, strict=strict_load)
     model.eval()
     return model, tokenizer
 
@@ -1200,121 +1250,6 @@ class LoopLensEntry:
     top_tokens: list[str]
     top_token_ids: list[int]
     top_probs: list[float]
-
-
-def logit_lens_per_loop(
-    model: DoryForCausalLM,
-    tokenizer: Any,
-    prompt: str | torch.LongTensor,
-    *,
-    n_loops: int = 4,
-    top_k: int = 5,
-    last_n_positions: int = 5,
-    apply_output_block: bool = True,
-) -> list[dict[str, Any]]:
-    """Project intermediate hidden states at the end of each recurrent loop (`1..n_loops`)
-    onto `lm_head` to inspect how top-k token predictions evolve across loops for the last
-    `last_n_positions` tokens of `prompt` (Section 2.2 of docs/arquivo/ESPEC_ANTIGRAVITY.md).
-
-    Args:
-        model: `DoryForCausalLM` instance.
-        tokenizer: Tokenizer (or object with `.encode` / `.decode`).
-        prompt: Input string or `[1, seq_len]` token IDs tensor.
-        n_loops: Number of recurrent loops to run (default 4).
-        top_k: Number of top tokens to extract per position and loop (default 5).
-        last_n_positions: Number of trailing sequence positions to inspect (default 5).
-        apply_output_block: Padrão `True`. Passa o estado de cada loop pelas camadas de saída
-            (Output layers, `layers[n_in + n_rec:]`) — com os mesmos `position_ids`, `loop_idx=0`,
-            `is_last_loop=True`, `past_seen_tokens=0` e sem máscara/cache que `DoryModel.forward` usa —
-            antes do `lm_head`. Assim, no último loop o top-1 coincide com o do forward normal. Com
-            `False`, projeta o estado do loop direto no `lm_head`; isso mostra lixo, pois os estados
-            intermediários não estão no espaço de saída.
-
-    Returns:
-        A list of dicts (one per loop `1..n_loops`), each containing `loop_idx` and `positions`
-        (list of per-position top-k token predictions and probabilities).
-    """
-    device = next(model.parameters()).device
-    if isinstance(prompt, str):
-        encoded = tokenizer(prompt, return_tensors="pt")
-        input_ids = encoded["input_ids"].to(device)
-    else:
-        input_ids = prompt.to(device)
-        if input_ids.ndim == 1:
-            input_ids = input_ids.unsqueeze(0)
-
-    seq_len = int(input_ids.shape[1])
-    n_pos = min(last_n_positions, seq_len)
-    pos_indices = list(range(seq_len - n_pos, seq_len))
-
-    was_training = model.training
-    model.eval()
-    with torch.no_grad():
-        _, _, loop_states = model.backbone(
-            input_ids=input_ids,
-            use_cache=False,
-            n_loops=n_loops,
-            collect_loop_states=True,
-        )
-
-        n_in = model.config.n_input_layers
-        n_rec = model.config.n_recurrent_layers
-        pos_ids = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
-
-        results_per_loop: list[dict[str, Any]] = []
-        for idx, state in enumerate(loop_states):
-            h_proj = state
-            if apply_output_block:
-                for out_layer in model.backbone.layers[n_in + n_rec :]:
-                    h_proj = out_layer(
-                        h_proj,
-                        position_ids=pos_ids,
-                        past_key_values=None,
-                        loop_idx=0,
-                        is_last_loop=True,
-                        past_seen_tokens=0,
-                        attention_mask=None,
-                    )
-
-            logits = model.lm_head(h_proj[:, pos_indices, :])  # [1, n_pos, vocab]
-            probs = F.softmax(logits.float(), dim=-1)
-            top_vals, top_ids = torch.topk(probs[0], k=min(top_k, probs.shape[-1]), dim=-1)
-
-            positions_info: list[dict[str, Any]] = []
-            for p_rel, p_abs in enumerate(pos_indices):
-                in_tok_id = int(input_ids[0, p_abs].item())
-                in_tok_str = (
-                    tokenizer.decode([in_tok_id])
-                    if hasattr(tokenizer, "decode")
-                    else str(in_tok_id)
-                )
-                t_ids = [int(x) for x in top_ids[p_rel].tolist()]
-                t_probs = [round(float(x), 5) for x in top_vals[p_rel].tolist()]
-                t_strs = [
-                    tokenizer.decode([tid]) if hasattr(tokenizer, "decode") else str(tid)
-                    for tid in t_ids
-                ]
-                positions_info.append(
-                    {
-                        "position_idx": p_abs,
-                        "input_token_id": in_tok_id,
-                        "input_token": in_tok_str,
-                        "top_tokens": t_strs,
-                        "top_token_ids": t_ids,
-                        "top_probs": t_probs,
-                    }
-                )
-
-            results_per_loop.append(
-                {
-                    "loop_idx": idx + 1,
-                    "positions": positions_info,
-                }
-            )
-
-    if was_training:
-        model.train()
-    return results_per_loop
 
 
 # ==============================================================================
@@ -1508,56 +1443,148 @@ if not _HAS_TORCH:  # pragma: no cover
             h, _, _ = self.backbone.forward(input_ids=input_ids, n_loops=n_loops)
             return _PureOutput(self._project_logits(h))
 
-    def logit_lens_per_loop(  # type: ignore[no-redef]
-        model: DoryForCausalLM,
-        tokenizer: Any,
-        prompt: str | list[list[int]],
-        *,
-        n_loops: int = 4,
-        top_k: int = 5,
-        last_n_positions: int = 5,
-        apply_output_block: bool = True,  # ignorado neste fallback sem torch
-    ) -> list[dict[str, Any]]:
-        if isinstance(prompt, str):
-            enc = tokenizer(prompt)
-            input_ids = enc["input_ids"]
-            if hasattr(input_ids, "tolist"):
-                input_ids = input_ids.tolist()
-        else:
-            input_ids = prompt
 
-        seq = input_ids[0]
-        seq_len = len(seq)
-        n_pos = min(last_n_positions, seq_len)
-        pos_indices = list(range(seq_len - n_pos, seq_len))
+def _lens_topk_info(
+    tokenizer: Any, input_ids_row: Any, pos_indices: list[int], top_ids: list[list[int]], top_probs: list[list[float]]
+) -> list[dict[str, Any]]:
+    """Monta a lista de posições (formato único) para um loop, comum aos backends real e puro-Python."""
 
-        _, _, loop_states = model.backbone.forward(
-            input_ids=input_ids, n_loops=n_loops, collect_loop_states=True
+    def _dec(tid: int) -> str:
+        return tokenizer.decode([tid]) if hasattr(tokenizer, "decode") else str(tid)
+
+    out: list[dict[str, Any]] = []
+    for p_rel, p_abs in enumerate(pos_indices):
+        in_id = int(input_ids_row[p_abs])
+        t_ids = [int(x) for x in top_ids[p_rel]]
+        out.append(
+            {
+                "position_idx": p_abs,
+                "input_token_id": in_id,
+                "input_token": _dec(in_id),
+                "top_tokens": [_dec(tid) for tid in t_ids],
+                "top_token_ids": t_ids,
+                "top_probs": [round(float(x), 5) for x in top_probs[p_rel]],
+            }
         )
-        results_per_loop: list[dict[str, Any]] = []
-        for idx, state in enumerate(loop_states):
-            logits_b = model._project_logits(state)[0]
-            positions_info: list[dict[str, Any]] = []
-            for p_abs in pos_indices:
-                row_logits = logits_b[p_abs]
-                max_l = max(row_logits)
-                exps = [math.exp(x - max_l) for x in row_logits]
-                denom = sum(exps)
-                probs = [x / denom for x in exps]
-                ranked = sorted(enumerate(probs), key=lambda item: item[1], reverse=True)[:top_k]
-                in_id = int(seq[p_abs])
-                positions_info.append(
-                    {
-                        "position_idx": p_abs,
-                        "input_token_id": in_id,
-                        "input_token": tokenizer.decode([in_id]),
-                        "top_tokens": [tokenizer.decode([tid]) for tid, _ in ranked],
-                        "top_token_ids": [tid for tid, _ in ranked],
-                        "top_probs": [round(p, 5) for _, p in ranked],
-                    }
+    return out
+
+
+def logit_lens_per_loop(
+    model: DoryForCausalLM,
+    tokenizer: Any,
+    prompt: Any,
+    *,
+    n_loops: int = 4,
+    top_k: int = 5,
+    last_n_positions: int = 5,
+    apply_output_block: bool = True,
+) -> list[dict[str, Any]]:
+    """Project intermediate hidden states at the end of each recurrent loop (`1..n_loops`)
+    onto `lm_head` to inspect how top-k token predictions evolve across loops for the last
+    `last_n_positions` tokens of `prompt` (Section 2.2 of docs/arquivo/ESPEC_ANTIGRAVITY.md).
+
+    Implementação ÚNICA para o modelo real (PyTorch) e para o fake puro-Python usado sem torch.
+
+    Args:
+        model: `DoryForCausalLM` instance (real ou fake).
+        tokenizer: Tokenizer (or object with `.encode` / `.decode`).
+        prompt: Input string or `[1, seq_len]` token IDs (tensor ou lista de listas no fake).
+        n_loops: Number of recurrent loops to run (default 4).
+        top_k: Number of top tokens to extract per position and loop (default 5).
+        last_n_positions: Number of trailing sequence positions to inspect (default 5).
+        apply_output_block: Padrão `True`. Passa o estado de cada loop pelas camadas de saída
+            (Output layers, `layers[n_in + n_rec:]`) — com os mesmos `position_ids`, `loop_idx=0`,
+            `is_last_loop=True`, `past_seen_tokens=0` e sem máscara/cache que `DoryModel.forward` usa —
+            antes do `lm_head`. Assim, no último loop o top-1 coincide com o do forward normal. Com
+            `False`, projeta o estado do loop direto no `lm_head`; isso mostra lixo, pois os estados
+            intermediários não estão no espaço de saída. O fake puro-Python não tem camadas de saída
+            reais, então o flag é aceito mas não tem efeito nele.
+
+    Returns:
+        A list of dicts (one per loop `1..n_loops`), each containing `loop_idx` and `positions`
+        (list of per-position top-k token predictions and probabilities).
+    """
+    if _HAS_TORCH and isinstance(model, nn.Module):
+        device = next(model.parameters()).device
+        if isinstance(prompt, str):
+            input_ids = tokenizer(prompt, return_tensors="pt")["input_ids"].to(device)
+        else:
+            input_ids = prompt.to(device)
+            if input_ids.ndim == 1:
+                input_ids = input_ids.unsqueeze(0)
+
+        seq_len = int(input_ids.shape[1])
+        pos_indices = list(range(seq_len - min(last_n_positions, seq_len), seq_len))
+
+        was_training = model.training
+        model.eval()
+        results: list[dict[str, Any]] = []
+        try:
+            with torch.no_grad():
+                _, _, loop_states = model.backbone(
+                    input_ids=input_ids,
+                    use_cache=False,
+                    n_loops=n_loops,
+                    collect_loop_states=True,
                 )
-            results_per_loop.append({"loop_idx": idx + 1, "positions": positions_info})
-        return results_per_loop
+                n_in = model.config.n_input_layers
+                n_rec = model.config.n_recurrent_layers
+                pos_ids = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)
+                for idx, state in enumerate(loop_states):
+                    h_proj = state
+                    if apply_output_block:
+                        for out_layer in model.backbone.layers[n_in + n_rec :]:
+                            h_proj = out_layer(
+                                h_proj,
+                                position_ids=pos_ids,
+                                past_key_values=None,
+                                loop_idx=0,
+                                is_last_loop=True,
+                                past_seen_tokens=0,
+                                attention_mask=None,
+                            )
+                    logits = model.lm_head(h_proj[:, pos_indices, :])  # [1, n_pos, vocab]
+                    probs = F.softmax(logits.float(), dim=-1)
+                    top_vals, top_ids = torch.topk(probs[0], k=min(top_k, probs.shape[-1]), dim=-1)
+                    results.append(
+                        {
+                            "loop_idx": idx + 1,
+                            "positions": _lens_topk_info(
+                                tokenizer, input_ids[0].tolist(), pos_indices, top_ids.tolist(), top_vals.tolist()
+                            ),
+                        }
+                    )
+        finally:
+            if was_training:
+                model.train()
+        return results
+
+    # --- fake puro-Python (sem torch) ---
+    if isinstance(prompt, str):
+        input_ids = tokenizer(prompt)["input_ids"]
+        if hasattr(input_ids, "tolist"):
+            input_ids = input_ids.tolist()
+    else:
+        input_ids = prompt
+    seq = input_ids[0]
+    seq_len = len(seq)
+    pos_indices = list(range(seq_len - min(last_n_positions, seq_len), seq_len))
+    _, _, loop_states = model.backbone.forward(input_ids=input_ids, n_loops=n_loops, collect_loop_states=True)
+    results = []
+    for idx, state in enumerate(loop_states):
+        logits_b = model._project_logits(state)[0]
+        ids_rows: list[list[int]] = []
+        prob_rows: list[list[float]] = []
+        for p_abs in pos_indices:
+            row = logits_b[p_abs]
+            max_l = max(row)
+            exps = [math.exp(x - max_l) for x in row]
+            denom = sum(exps)
+            ranked = sorted(enumerate(x / denom for x in exps), key=lambda it: it[1], reverse=True)[:top_k]
+            ids_rows.append([tid for tid, _ in ranked])
+            prob_rows.append([p for _, p in ranked])
+        results.append({"loop_idx": idx + 1, "positions": _lens_topk_info(tokenizer, seq, pos_indices, ids_rows, prob_rows)})
+    return results
 
 
 DEFAULT_EQUIVALENCE_PROMPTS: tuple[str, ...] = (
@@ -1785,39 +1812,52 @@ def verify_vllm_hf_equivalence(
         device = next(hf_model.parameters()).device
         hf_model.eval()
 
-        for k in loops:
-            set_dory_loops(hf_model, int(k))
-            loop_hf_steps: list[list[dict[str, Any]]] = []
-            for p_idx, v_item in enumerate(vllm_data[int(k)]):
-                p_ids = v_item["prompt_token_ids"]
-                gen_ids = v_item["generated_token_ids"]
-                n_gen = len(gen_ids)
-                # Teacher-forced full sequence: prompt_ids + gen_ids[:-1] predicts gen_ids[0..n_gen-1]
-                full_ids = p_ids + gen_ids[:-1]
-                inp = torch.tensor([full_ids], dtype=torch.long, device=device)
-                with torch.no_grad():
-                    out = hf_model(input_ids=inp, use_cache=False, n_loops=int(k))
-                    # Slice logits corresponding to the last token of prompt through the (n_gen-1)-th generated token
-                    start_pos = len(p_ids) - 1
-                    step_logits = out.logits[0, start_pos : start_pos + n_gen, :].float()
-                    step_logprobs = F.log_softmax(step_logits, dim=-1)
-                    top1_vals, top1_ids = torch.max(step_logprobs, dim=-1)
+        _orig_loops = getattr(getattr(hf_model, "config", None), "n_recurrent_loops", None)
+        _orig_kv_mode = getattr(getattr(hf_model, "config", None), "kv_cache_mode", None)
+        try:
+            for k in loops:
+                set_dory_loops(hf_model, int(k))
+                loop_hf_steps: list[list[dict[str, Any]]] = []
+                for p_idx, v_item in enumerate(vllm_data[int(k)]):
+                    p_ids = v_item["prompt_token_ids"]
+                    gen_ids = v_item["generated_token_ids"]
+                    n_gen = len(gen_ids)
+                    # Teacher-forced full sequence: prompt_ids + gen_ids[:-1] predicts gen_ids[0..n_gen-1]
+                    full_ids = p_ids + gen_ids[:-1]
+                    inp = torch.tensor([full_ids], dtype=torch.long, device=device)
+                    with torch.no_grad():
+                        out = hf_model(input_ids=inp, use_cache=False, n_loops=int(k))
+                        # Slice logits corresponding to the last token of prompt through the (n_gen-1)-th generated token
+                        start_pos = len(p_ids) - 1
+                        step_logits = out.logits[0, start_pos : start_pos + n_gen, :].float()
+                        step_logprobs = F.log_softmax(step_logits, dim=-1)
+                        top1_vals, top1_ids = torch.max(step_logprobs, dim=-1)
 
-                p_steps: list[dict[str, Any]] = []
-                for s_idx in range(n_gen):
-                    v_tok_id = int(gen_ids[s_idx])
-                    h_id = int(top1_ids[s_idx].item())
-                    h_lp = float(top1_vals[s_idx].item())
-                    h_lp_on_v = float(step_logprobs[s_idx, v_tok_id].item())
-                    p_steps.append(
-                        {
-                            "top1_id": h_id,
-                            "top1_logprob": h_lp,
-                            "logprobs_map": {v_tok_id: h_lp_on_v, h_id: h_lp},
-                        }
-                    )
-                loop_hf_steps.append(p_steps)
-            hf_data[int(k)] = loop_hf_steps
+                    p_steps: list[dict[str, Any]] = []
+                    for s_idx in range(n_gen):
+                        v_tok_id = int(gen_ids[s_idx])
+                        h_id = int(top1_ids[s_idx].item())
+                        h_lp = float(top1_vals[s_idx].item())
+                        h_lp_on_v = float(step_logprobs[s_idx, v_tok_id].item())
+                        p_steps.append(
+                            {
+                                "top1_id": h_id,
+                                "top1_logprob": h_lp,
+                                "logprobs_map": {v_tok_id: h_lp_on_v, h_id: h_lp},
+                            }
+                        )
+                    loop_hf_steps.append(p_steps)
+                hf_data[int(k)] = loop_hf_steps
+        finally:
+            # `set_dory_loops` muta o config do modelo do chamador: restaura o n_loops original sempre.
+            if _orig_loops is not None:
+                try:
+                    if _orig_kv_mode is not None:
+                        set_dory_loops(hf_model, int(_orig_loops), kv_cache_mode=_orig_kv_mode)
+                    else:
+                        set_dory_loops(hf_model, int(_orig_loops))
+                except Exception:  # pragma: no cover - restauração best-effort
+                    pass
 
         if own_hf_model:
             del hf_model
@@ -1924,3 +1964,107 @@ def verify_vllm_hf_equivalence(
     return report
 
 
+def verify_hf_cache_equivalence(
+    model: Any,
+    input_ids: Any,
+    n_loops: int = 2,
+    kv_mode: Literal["per_loop", "last_loop"] = "per_loop",
+    *,
+    prefix_len: int | None = None,
+    atol: float | None = None,
+    raise_on_failure: bool = False,
+) -> dict[str, Any]:
+    """Compara logits do HF COM cache (prefill + decodificação token a token) vs. forward paralelo SEM cache.
+
+    Em `kv_mode="per_loop"` cada (camada, loop) guarda o próprio KV, então o decode incremental é
+    matematicamente igual ao forward paralelo: a diferença deve ser só ruído numérico.
+
+    ATENÇÃO — `kv_mode="last_loop"` NÃO é equivalente ao forward paralelo por construção: no forward
+    paralelo cada loop atende ao KV do loop anterior de TODOS os tokens, enquanto no decode incremental os
+    tokens passados só retêm o KV do último loop. Divergência é esperada nesse modo (é uma aproximação de
+    memória, não um bug); a função emite `warnings.warn` e reporta `expected_equivalent=False`, e
+    `raise_on_failure` é ignorado para ele.
+
+    Args:
+        model: `DoryForCausalLM` (HF).
+        input_ids: `[1, seq_len]` ou `[seq_len]` token IDs.
+        n_loops: loops recorrentes usados nos dois caminhos.
+        kv_mode: modo do cache.
+        prefix_len: tamanho do prefill (padrão `seq_len // 2`); o resto é decodificado token a token.
+        atol: tolerância absoluta nos logits (padrão: 1e-3 em fp32, 0.5 em bf16/fp16).
+        raise_on_failure: levanta `RuntimeError` se `per_loop` exceder `atol`.
+
+    Returns:
+        dict com `max_abs_diff`, `top1_agreement`, `n_positions`, `atol`, `passed`, `expected_equivalent`.
+        O `n_recurrent_loops`/`kv_cache_mode` originais do modelo são restaurados ao final.
+    """
+    import warnings
+
+    if not _HAS_TORCH:
+        raise RuntimeError("verify_hf_cache_equivalence requer PyTorch.")
+    if kv_mode not in ("per_loop", "last_loop"):
+        raise ValueError(f"kv_mode inválido: {kv_mode}")
+    if kv_mode == "last_loop":
+        warnings.warn(
+            "kv_mode='last_loop' diverge do forward paralelo por construção (tokens passados só guardam o KV do "
+            "último loop); a comparação é informativa e não indica bug.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    device = next(model.parameters()).device
+    ids = input_ids if torch.is_tensor(input_ids) else torch.tensor(input_ids, dtype=torch.long)
+    ids = ids.to(device)
+    if ids.ndim == 1:
+        ids = ids.unsqueeze(0)
+    seq_len = int(ids.shape[1])
+    if seq_len < 2:
+        raise ValueError("input_ids precisa de pelo menos 2 tokens")
+    split = int(prefix_len) if prefix_len is not None else max(1, seq_len // 2)
+    split = min(max(split, 1), seq_len - 1)
+
+    cfg = getattr(model, "config", None)
+    orig_loops = getattr(cfg, "n_recurrent_loops", None)
+    orig_mode = getattr(cfg, "kv_cache_mode", None)
+    was_training = model.training
+    model.eval()
+    try:
+        set_dory_loops(model, int(n_loops), kv_cache_mode=kv_mode)
+        with torch.no_grad():
+            full = model(input_ids=ids, use_cache=False, n_loops=int(n_loops)).logits.float()
+
+            cache = DoryLoopCache(mode=kv_mode)
+            out = model(input_ids=ids[:, :split], past_key_values=cache, use_cache=True, n_loops=int(n_loops))
+            step_logits = [out.logits.float()]
+            cache = out.past_key_values
+            for t in range(split, seq_len):
+                out = model(input_ids=ids[:, t : t + 1], past_key_values=cache, use_cache=True, n_loops=int(n_loops))
+                step_logits.append(out.logits.float())
+                cache = out.past_key_values
+            cached = torch.cat(step_logits, dim=1)
+    finally:
+        if orig_loops is not None:
+            set_dory_loops(model, int(orig_loops), kv_cache_mode=orig_mode)
+        if was_training:
+            model.train()
+
+    diff = (full - cached).abs()
+    max_diff = float(diff.max().item())
+    top1 = float((full.argmax(-1) == cached.argmax(-1)).float().mean().item())
+    if atol is None:
+        atol = 1e-3 if full.dtype == torch.float32 and next(model.parameters()).dtype == torch.float32 else 0.5
+    passed = max_diff <= float(atol)
+    report = {
+        "n_loops": int(n_loops),
+        "kv_mode": kv_mode,
+        "n_positions": seq_len,
+        "prefix_len": split,
+        "max_abs_diff": max_diff,
+        "top1_agreement": top1,
+        "atol": float(atol),
+        "passed": passed,
+        "expected_equivalent": kv_mode == "per_loop",
+    }
+    if not passed and kv_mode == "per_loop" and raise_on_failure:
+        raise RuntimeError(f"Cache HF diverge do forward sem cache: max|Δlogit|={max_diff:.4g} > atol={atol}")
+    return report

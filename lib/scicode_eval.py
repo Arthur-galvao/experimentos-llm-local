@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .sandbox import SandboxResult, _child_env, _kill_process_tree
+from .sandbox import SandboxResult, _child_env, _communicate_capped
 
 _HERE = Path(__file__).resolve().parent
 SCICODE_SHIM_DIR = _HERE / "scicode_shim"
@@ -328,8 +328,49 @@ def build_scicode_test_script(
     return "".join(parts)
 
 
-def run_scicode_script(script: str, *, timeout_s: float = SCICODE_TEST_TIMEOUT_S, name: str = "step") -> SandboxResult:
-    """Executa o script como o oficial (`python script.py`, exit 0 = passou, timeout => falha)."""
+SCICODE_MEMORY_LIMIT_MB = 8192  # teto de espaço de endereçamento (POSIX); folgado para NumPy/SciPy/BLAS
+
+
+def _posix_memory_limiter(limit_mb: int | None) -> Callable[[], None] | None:
+    """`preexec_fn` que aplica RLIMIT_AS (ou RLIMIT_DATA) no filho; `None` no Windows ou sem limite."""
+    if sys.platform == "win32" or not limit_mb or limit_mb <= 0:
+        return None
+    limit_bytes = int(limit_mb) * 1024 * 1024
+
+    def _apply() -> None:
+        try:
+            import resource
+
+            for name in ("RLIMIT_AS", "RLIMIT_DATA"):
+                lim = getattr(resource, name, None)
+                if lim is None:
+                    continue
+                try:
+                    _soft, hard = resource.getrlimit(lim)
+                    new = limit_bytes if hard == resource.RLIM_INFINITY else min(hard, limit_bytes)
+                    resource.setrlimit(lim, (new, new))
+                    return  # um limite basta; RLIMIT_AS cobre mmap de NumPy/BLAS
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _apply
+
+
+def run_scicode_script(
+    script: str,
+    *,
+    timeout_s: float = SCICODE_TEST_TIMEOUT_S,
+    name: str = "step",
+    memory_limit_mb: int | None = SCICODE_MEMORY_LIMIT_MB,
+) -> SandboxResult:
+    """Executa o script como o oficial (`python script.py`, exit 0 = passou, timeout => falha).
+
+    Em POSIX o filho roda em nova sessão (o grupo inteiro é morto no timeout e ao terminar) e com
+    `memory_limit_mb` de RLIMIT_AS (`None`/0 desliga). `-s` desliga o site do usuário; `-I` não é usado porque
+    ignoraria o PYTHONPATH que expõe `scicode_shim` (e o diretório do script).
+    """
     with tempfile.TemporaryDirectory(prefix="scicode_") as tmp:
         script_path = Path(tmp) / f"{name}.py"
         script_path.write_text(script, encoding="utf-8")
@@ -338,27 +379,19 @@ def run_scicode_script(script: str, *, timeout_s: float = SCICODE_TEST_TIMEOUT_S
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env.setdefault("MPLBACKEND", "Agg")
         t0 = time.perf_counter()
+        posix = sys.platform != "win32"
         proc = subprocess.Popen(
-            [sys.executable, str(script_path)],
+            [sys.executable, "-s", str(script_path)],
             cwd=tmp,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=env,
+            start_new_session=posix,
+            preexec_fn=_posix_memory_limiter(memory_limit_mb) if posix else None,
         )
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc)
-            try:
-                stdout, stderr = proc.communicate(timeout=1.0)
-            except Exception:  # noqa: BLE001
-                stdout, stderr = "", "TimeoutExpired"
+        # Captura limitada (evita OOM do pai); mata a árvore no timeout e o grupo POSIX também ao terminar.
+        stdout, stderr, timed_out = _communicate_capped(proc, timeout=timeout_s)
         elapsed = time.perf_counter() - t0
         code = proc.returncode if proc.returncode is not None else -1
         stderr = (stderr or "")[-2000:]

@@ -23,3 +23,10 @@ CONCEITO_*.md
 
 # Segredos
 .env
+
+# Cópia local do Drive central
+drive/
+
+# Ambientes virtuais locais
+.venv/
+venv/

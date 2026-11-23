@@ -41,25 +41,20 @@ import sys
 import time
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-os.environ.setdefault("HF_HOME", "/root/.cache/huggingface")
-os.environ.setdefault("HF_HUB_CACHE", "/root/.cache/huggingface/hub")
-os.environ.setdefault("HF_DATASETS_CACHE", "/root/.cache/huggingface/datasets")
-os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
-DRIVE_ROOT = Path(os.environ.get("CODER_DRIVE_ROOT", "/content/drive/MyDrive/coder-comprimido"))
-OUT = DRIVE_ROOT / "results" / "t4_validation"
-F1A_DIR = DRIVE_ROOT / "data" / "f1a"
-REF_SAMPLES = F1A_DIR / "samples_efficient_L2_n8_t1_p0.95_m8192.jsonl"  # A100, BF16
-PROBLEMS = F1A_DIR / "problems_v2.jsonl"
-INT8_DIR = Path(os.environ.get("DORY_INT8_DIR", "/content/dory_int8_gptq"))
-INT8_DRIVE = DRIVE_ROOT / "checkpoints" / "dory_int8_gptq_rtn_g128"
-
+# Caminhos e valores dependentes de ambiente começam vazios (None) e são resolvidos por `_configure_runtime()`
+# em tempo de execução (main()/cmd_*), nunca no import: importar este módulo não pode mexer em sys.path/os.environ.
+REPO_ROOT = None
+DRIVE_ROOT = None
+OUT = None
+F1A_DIR = None
+REF_SAMPLES = None  # A100, BF16: F1A_DIR / REF_SAMPLES_NAME
+PROBLEMS = None
+INT8_DIR = None
+INT8_DRIVE = None
+REF_SAMPLES_NAME = "samples_efficient_L2_n8_t1_p0.95_m8192.jsonl"
 # VRAM que o vLLM pode usar numa 2060S (8 GiB menos o que o Ubuntu/driver ocupa). Na T4 isso vira
 # gpu_memory_utilization = LAB_VRAM_GIB / VRAM_total, para o INT8 rodar aqui com o aperto de lá.
-LAB_VRAM_GIB = float(os.environ.get("LAB_VRAM_GIB", "7.4"))
+LAB_VRAM_GIB = None  # float(env LAB_VRAM_GIB, padrão 7.4); resolvido em _configure_runtime()
 GROUP_SIZE = 128
 BITS = 8
 # Em sm_75, quantization="gptq" é redirecionado para AutoGPTQ e o kernel escolhido é Marlin (uint8b128
@@ -67,7 +62,8 @@ BITS = 8
 # (formato v1). Guardar zero = 127 (zero_offset = 1) atende aos dois caminhos.
 ZERO_OFFSET = 1
 # Lineares das subcamadas de atenção (q, k, v, gate de saída g, o) e de MLP. Embeddings e lm_head ficam em FP16.
-LINEAR_RE = re.compile(r"\.(q|k|v|g|o|gate|up|down)_proj\.weight$")
+LINEAR_PATTERN = r"\.(q|k|v|g|o|gate|up|down)_proj\.weight$"
+LINEAR_RE = None  # re.compile(LINEAR_PATTERN); resolvido em _configure_runtime()
 DIV_LIMIT = {"fp16": 0.02, "int8": 0.05}  # fp16: critério do F0b; int8: só informativo, quem decide é o `quality`
 QUALITY_MAX_DROP = 0.05  # queda máxima aceita em pass@1 médio e em fração de problemas resolvidos
 
@@ -76,6 +72,44 @@ QUALITY_EST_TOKENS_PER_SAMPLE = 6300
 SMOKE_N_SEQS = 16
 SMOKE_MAX_TOKENS = 512
 T4_CU_PER_HOUR = 2.0
+
+
+def _configure_runtime() -> None:
+    """Resolve caminhos, variáveis de ambiente e `sys.path` em tempo de execução (idempotente).
+
+    Roda em `main()` e no início de cada entrada pública (`cmd_*`, `_variant_kwargs`, ...) antes de importar
+    torch/vLLM. Só preenche o que ainda está `None`: valores já definidos (ex.: monkeypatch em testes ou
+    `lab/*.py` ajustando `LAB_VRAM_GIB` no ambiente antes do import) são respeitados.
+    """
+    global REPO_ROOT, DRIVE_ROOT, OUT, F1A_DIR, REF_SAMPLES, PROBLEMS, INT8_DIR, INT8_DRIVE, LAB_VRAM_GIB, LINEAR_RE
+
+    if REPO_ROOT is None:
+        REPO_ROOT = Path(__file__).resolve().parent.parent
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    os.environ.setdefault("HF_HOME", "/root/.cache/huggingface")
+    os.environ.setdefault("HF_HUB_CACHE", "/root/.cache/huggingface/hub")
+    os.environ.setdefault("HF_DATASETS_CACHE", "/root/.cache/huggingface/datasets")
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
+    if DRIVE_ROOT is None:
+        DRIVE_ROOT = Path(os.environ.get("CODER_DRIVE_ROOT", "/content/drive/MyDrive/coder-comprimido"))
+    if OUT is None:
+        OUT = DRIVE_ROOT / "results" / "t4_validation"
+    if F1A_DIR is None:
+        F1A_DIR = DRIVE_ROOT / "data" / "f1a"
+    if REF_SAMPLES is None:
+        REF_SAMPLES = F1A_DIR / REF_SAMPLES_NAME
+    if PROBLEMS is None:
+        PROBLEMS = F1A_DIR / "problems_v2.jsonl"
+    if INT8_DIR is None:
+        INT8_DIR = Path(os.environ.get("DORY_INT8_DIR", "/content/dory_int8_gptq"))
+    if INT8_DRIVE is None:
+        INT8_DRIVE = DRIVE_ROOT / "checkpoints" / "dory_int8_gptq_rtn_g128"
+    if LAB_VRAM_GIB is None:
+        LAB_VRAM_GIB = float(os.environ.get("LAB_VRAM_GIB", "7.4"))
+    if LINEAR_RE is None:
+        LINEAR_RE = re.compile(LINEAR_PATTERN)
 
 
 def _load_json(p: Path, default=None):
@@ -98,6 +132,7 @@ def _ram_gib() -> float:
 
 def _require_dory_patch() -> None:
     """Garante antes de subir o vLLM que o patch GPTQ/SupportsQuant em dory.py está aplicado."""
+    _configure_runtime()
     from scripts.patch_vllm_dory import check_installed
 
     try:
@@ -113,6 +148,7 @@ def _require_dory_patch() -> None:
 
 # --------------------------------------------------------------------------------------------- env
 def cmd_env(_a) -> None:
+    _configure_runtime()
     import torch
 
     info = {"torch": torch.__version__, "ram_gib": round(_ram_gib(), 1)}
@@ -184,6 +220,7 @@ def quantize_rtn_int8(w, group_size: int = GROUP_SIZE, zero_offset: int = ZERO_O
 
 
 def cmd_quantize(a) -> None:
+    _configure_runtime()
     import torch
     from huggingface_hub import snapshot_download
     from safetensors import safe_open
@@ -311,6 +348,7 @@ def cmd_quantize(a) -> None:
 
 # ------------------------------------------------------------------------------- motor vLLM (T4)
 def _variant_kwargs(variant: str, *, enforce_eager: bool = True) -> dict:
+    _configure_runtime()
     import torch
 
     from lib.dory import DORY_HF_REPO
@@ -383,6 +421,7 @@ def _formatted_prompts(tok, prompts) -> list[str]:
 
 
 def cmd_dump(a) -> None:
+    _configure_runtime()
     _require_dory_patch()
     from vllm import LLM, SamplingParams
 
@@ -484,6 +523,7 @@ def _extract_kv_capacity(llm, log_lines: list[str], max_model_len: int) -> dict:
 
 
 def cmd_smoke(a) -> None:
+    _configure_runtime()
     _require_dory_patch()
     from vllm import LLM, SamplingParams
 
@@ -569,6 +609,7 @@ def _free_gpu() -> None:
 
 
 def cmd_compare(a) -> None:
+    _configure_runtime()
     import torch
 
     from lib.dory import DORY_HF_REPO, load_dory, verify_vllm_hf_equivalence
@@ -631,6 +672,7 @@ def cmd_compare(a) -> None:
 
 # ------------------------------------------------------------------------------ qualidade F1a
 def cmd_quality(a) -> None:
+    _configure_runtime()
     if not PROBLEMS.exists():
         sys.exit(f"Arquivo de problemas não encontrado no Drive: {PROBLEMS}")
     if not REF_SAMPLES.exists():
@@ -710,6 +752,7 @@ def _paired(ref: list[float], cand: list[float], n_boot: int = 4000) -> dict:
 
 
 def cmd_report(_a) -> None:
+    _configure_runtime()
     from lib.io import ResumableProgress
 
     rep: dict = {"env": _load_json(OUT / "env.json"), "quantize": _load_json(OUT / "quantize.json"),
@@ -777,6 +820,7 @@ def _add_eager_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def main() -> None:
+    _configure_runtime()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("env")

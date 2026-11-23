@@ -34,6 +34,21 @@ RESULT_FIELDS: tuple[str, ...] = (
 DEFAULT_RESULTS_PATH = Path("results") / "results.jsonl"
 
 
+# Campos opcionais (só gravados quando informados; registros antigos continuam válidos).
+OPTIONAL_RESULT_FIELDS: tuple[str, ...] = ("n_problems", "se_pass1", "seed")
+
+
+def _acerto_por_1k(pass1: float, tokens_cot_mean: float, tokens_total_mean: float) -> float:
+    """pass@1 por 1k tokens TOTAIS gerados (CoT + resposta); cai para CoT só se o total faltar/for 0.
+
+    Espelha `lib.metrics.acerto_por_1k_tokens` (este módulo é carregado isolado nos testes, sem imports relativos).
+    """
+    denom = tokens_total_mean if tokens_total_mean and tokens_total_mean > 0 else tokens_cot_mean
+    if not denom or denom <= 0:
+        return 0.0
+    return float(pass1) / (float(denom) / 1000.0)
+
+
 def run_results_path(results_path: str | Path, run_id: str) -> Path:
     """Arquivo de um run: `<pasta de results_path>/runs/<run_id>.jsonl`."""
     safe = re.sub(r"[^\w.+-]", "_", str(run_id))  # fora da f-string: Python < 3.12 não aceita \ nela
@@ -75,14 +90,17 @@ def append_result(
     results_path: str | Path = DEFAULT_RESULTS_PATH,
     git_sha: str | None = None,
     timestamp: str | None = None,
+    n_problems: int | None = None,
+    se_pass1: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Append a standardized benchmark result line to `results/runs/<run_id>.jsonl`.
 
-    Automatically computes `acerto_por_1k_tokens = pass1 / max(tokens_cot_mean / 1000.0, 1e-6)`
-    (using `tokens_total_mean` as fallback only when `tokens_cot_mean <= 0`).
+    Automatically computes `acerto_por_1k_tokens = pass1 / (tokens_total_mean / 1000.0)` (tokens TOTAIS,
+    CoT + resposta; usa `tokens_cot_mean` só se `tokens_total_mean` faltar/for 0).
+    `n_problems`, `se_pass1` e `seed` são opcionais e só entram no registro quando informados.
     """
-    denom_tokens = tokens_cot_mean if tokens_cot_mean > 0 else max(tokens_total_mean, 1.0)
-    acerto_1k = float(pass1) / (denom_tokens / 1000.0) if denom_tokens > 0 else 0.0
+    acerto_1k = _acerto_por_1k(pass1, tokens_cot_mean, tokens_total_mean)
 
     record: dict[str, Any] = {
         "run_id": str(run_id),
@@ -101,6 +119,12 @@ def append_result(
         "git_sha": git_sha or get_git_sha(),
         "timestamp": timestamp or dt.datetime.now(dt.timezone.utc).isoformat(),
     }
+    if n_problems is not None:
+        record["n_problems"] = int(n_problems)
+    if se_pass1 is not None:
+        record["se_pass1"] = round(float(se_pass1), 6)
+    if seed is not None:
+        record["seed"] = int(seed)
 
     path = run_results_path(results_path, run_id)
     path.parent.mkdir(parents=True, exist_ok=True)

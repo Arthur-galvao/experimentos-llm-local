@@ -6,6 +6,7 @@ Compatible with both `pytest tests/` (Colab) and `python -m unittest -v tests/te
 from __future__ import annotations
 
 import math
+import sys
 import tempfile
 import time
 import unittest
@@ -254,10 +255,18 @@ def test_reward_synthetic_cases() -> None:
     assert r_short.n_cot_tokens == 4
     assert r_long.n_cot_tokens == 110
 
-    # Exact formula: r = passed * exp(-lam * max(0, n_cot - free) / l_ref); abaixo de free não há penalidade
-    assert abs(r_short.total_reward - 1.0) < 1e-9
-    assert abs(r_long.total_reward - math.exp(-0.2 * (110 - 10) / 100.0)) < 1e-9
+    # Default length_mode="total": r = passed * exp(-lam * max(0, n_cot + n_answer - free) / l_ref)
+    assert r_short.n_answer_tokens == 9 and r_short.n_total_tokens == 13
+    assert r_long.n_answer_tokens == 9 and r_long.n_total_tokens == 119
+    assert abs(r_short.total_reward - math.exp(-0.2 * (13 - 10) / 100.0)) < 1e-9
+    assert abs(r_long.total_reward - math.exp(-0.2 * (119 - 10) / 100.0)) < 1e-9
     assert r_wrong.total_reward == 0.0
+
+    # length_mode="cot" preserves the legacy formula: r = passed * exp(-lam * max(0, n_cot - free) / l_ref)
+    c_short = compute_reward(short_correct, length_mode="cot", **kw)
+    c_long = compute_reward(long_correct, length_mode="cot", **kw)
+    assert abs(c_short.total_reward - 1.0) < 1e-9  # n_cot=4 abaixo de free: sem penalidade
+    assert abs(c_long.total_reward - math.exp(-0.2 * (110 - 10) / 100.0)) < 1e-9
 
     # Ordering: correct/short > correct/long > wrong
     assert r_short.total_reward > r_long.total_reward > r_wrong.total_reward
@@ -277,6 +286,16 @@ def test_reward_synthetic_cases() -> None:
     )
     assert len(batch_rewards) == 3
     assert batch_rewards[0] > batch_rewards[1] > batch_rewards[2]
+    # Default wrapper uses length_mode="total": short completion pays the 3 over-free tokens
+    assert abs(batch_rewards[0] - math.exp(-0.2 * 3 / 100.0)) < 1e-9
+    grpo_cot = make_grpo_reward_fn(tokenizer=tokenizer, lam=0.2, l_ref=100.0, free_tokens=10, length_mode="cot")
+    cot_rewards = grpo_cot(
+        prompts=[chat_prompt] * 3,
+        completions=[short_correct, long_correct, wrong_completion],
+        test_code=[test_suite, test_suite, test_suite],
+    )
+    assert abs(cot_rewards[0] - 1.0) < 1e-9
+    assert abs(cot_rewards[1] - math.exp(-0.2 * 100 / 100.0)) < 1e-9
 
     # Raciocínio longo com código correto mas sem </think> vale 0; correto curto > correto longo
     code_block = "```python\ndef add(a, b):\n    return a + b\n```"
@@ -317,6 +336,8 @@ def test_sandbox_timeout_and_memory_limit() -> None:
     assert elapsed < 4.0
 
     # 3c. Excessive allocation triggers memory limit failure
+    if sys.platform == "win32":
+        raise unittest.SkipTest("POSIX RLIMIT_AS/DATA not available on Windows")
     mem_hog_code = "x = bytearray(300 * 1024 * 1024)\nprint(len(x))\n"
     mem_res = run_code_in_sandbox(
         mem_hog_code,
@@ -486,7 +507,8 @@ def test_registry_and_pareto_and_phase_gate() -> None:
             results_path=results_file,
         )
         assert tuple(r1.keys()) == RESULT_FIELDS
-        assert abs(r1["acerto_por_1k_tokens"] - 0.45) < 1e-6
+        # acerto/1k usa TOKENS TOTAIS: 0.45 / (1200 / 1000) = 0.375 (não os 1000 de CoT)
+        assert abs(r1["acerto_por_1k_tokens"] - 0.375) < 1e-6
 
         r2 = append_result(
             run_id="F1_grpo_lam0.1",
@@ -575,7 +597,7 @@ def test_hw_config_and_lcb_quick_split() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         profile = detect_hardware_profile()
-        assert profile in ("a100_80", "a100_40")
+        assert profile in ("a100_80", "a100_40", "t4_16")
         cfg_80 = get_hw_config("grpo", profile="a100_80")
         cfg_40 = get_hw_config("grpo", profile="a100_40")
         assert cfg_80["num_generations"] == 8
@@ -818,17 +840,42 @@ def test_hf_cache_never_points_to_drive_and_ensure_model_files() -> None:
         # do `local_fallback_root` temporário. Força o ramo local e restaura as variáveis de ambiente ao sair.
         import unittest.mock as _mock
 
+        hf_cache_vars = ("HF_HOME", "HF_HUB_CACHE", "HF_DATASETS_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE")
+        real_isdir = os.path.isdir
+
+        def _fake_colab_isdir(p: Any) -> bool:
+            return True if str(p).replace("\\", "/") == "/content" else real_isdir(p)
+
+        def _fake_local_isdir(p: Any) -> bool:
+            return False if str(p).replace("\\", "/") == "/content" else real_isdir(p)
+
+        # Fora do Colab (sem /content): as variáveis do HF já definidas pelo usuário NÃO são tocadas.
         with _mock.patch("lib.io.is_colab", return_value=False), _mock.patch.dict(os.environ):
-            paths = setup_drive_and_cache(
-                drive_root="/content/drive/MyDrive/coder-comprimido",
-                local_fallback_root=tmp_path,
-            )
+            for var in hf_cache_vars:
+                os.environ.pop(var, None)
+            os.environ["HF_HOME"] = "/meu/cache/hf"
+            with _mock.patch("lib.io.os.path.isdir", side_effect=_fake_local_isdir):
+                setup_drive_and_cache(
+                    drive_root="/content/drive/MyDrive/coder-comprimido",
+                    local_fallback_root=tmp_path,
+                )
+            assert os.environ["HF_HOME"] == "/meu/cache/hf"
+            assert "HF_HUB_CACHE" not in os.environ and "HF_DATASETS_CACHE" not in os.environ
+
+        # Simula o Colab (/content existe): HF_HOME vai para o disco local, jamais para o Drive.
+        with _mock.patch("lib.io.is_colab", return_value=False), _mock.patch.dict(os.environ):
+            for var in hf_cache_vars:
+                os.environ.pop(var, None)
+            with _mock.patch("lib.io.os.path.isdir", side_effect=_fake_colab_isdir):
+                paths = setup_drive_and_cache(
+                    drive_root="/content/drive/MyDrive/coder-comprimido",
+                    local_fallback_root=tmp_path,
+                )
 
             assert "hf_cache" not in paths
             for key, val in paths.items():
                 assert "hf_cache" not in str(val), f"Caminho '{key}' não pode conter hf_cache: {val}"
 
-            hf_cache_vars = ("HF_HOME", "HF_HUB_CACHE", "HF_DATASETS_CACHE", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE")
             for var in hf_cache_vars:
                 val_str = os.environ.get(var, "")
                 assert "/content/drive" not in val_str.replace("\\", "/"), (
@@ -981,6 +1028,31 @@ def test_verify_vllm_hf_equivalence_params_and_vllm_batches_of_128() -> None:
         tree = ast.parse(sf.read_text(encoding="utf-8"), filename=str(sf))
         has_main_def = False
         has_main_guard = False
+        pure_names: set[str] = set()  # nomes de módulo já definidos por atribuições puras
+
+        def _pure(n: ast.AST) -> bool:
+            # literal, container de literais, f-string/+ de constantes ou nomes de constantes anteriores;
+            # qualquer chamada, atributo ou subscript é rejeitado (efeito colateral possível)
+            if isinstance(n, ast.Constant):
+                return True
+            if isinstance(n, (ast.Tuple, ast.List, ast.Set)):
+                return all(_pure(e) for e in n.elts)
+            if isinstance(n, ast.Dict):
+                return all(k is not None and _pure(k) and _pure(v) for k, v in zip(n.keys, n.values))
+            if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+                return _pure(n.operand)
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+                return _pure(n.left) and _pure(n.right)
+            if isinstance(n, ast.JoinedStr):
+                return all(
+                    isinstance(v, ast.Constant)
+                    or (isinstance(v, ast.FormattedValue) and v.format_spec is None and _pure(v.value))
+                    for v in n.values
+                )
+            if isinstance(n, ast.Name):
+                return n.id in pure_names
+            return False
+
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name == "main":
                 has_main_def = True
@@ -995,6 +1067,15 @@ def test_verify_vllm_hf_equivalence_params_and_vllm_batches_of_128() -> None:
                 # Module docstring is allowed
                 continue
             elif isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and (
+                all(isinstance(t, ast.Name) for t in (node.targets if isinstance(node, ast.Assign) else [node.target]))
+                and (node.value is None or _pure(node.value))
+            ):
+                # constante de módulo pura: sem efeito colateral, então é permitida
+                pure_names.update(
+                    t.id for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+                )
                 continue
             else:
                 raise AssertionError(
@@ -1395,9 +1476,10 @@ def test_lcb_stdin_functional_and_all_tests() -> None:
     assert check_solution(sleeper, io_examples=slow_after_fail, timeout_s=6.0).passed is False
     assert time.perf_counter() - t0 < 5.0
     t0 = time.perf_counter()
+    tle_limit = 10.0 if sys.platform == "win32" else 6.0  # taskkill no Windows adiciona overhead
     tle = check_solution("```python\nwhile True:\n    pass\n```", io_examples=_lcb_io([("", "1")]), timeout_s=1.0)
     assert tle.passed is False and tle.timed_out is True and tle.error_type == "TimeoutError"
-    assert time.perf_counter() - t0 < 6.0
+    assert time.perf_counter() - t0 < tle_limit
     # limite global por problema
     from lib.sandbox import run_io_tests_in_sandbox
 
@@ -1531,6 +1613,8 @@ def test_sandbox_has_no_line_tracing_and_runs_cpu_heavy_code_fast() -> None:
     assert time.perf_counter() - t0 < 8.0
 
     # estouro de memória continua sendo detectado (RLIMIT_AS): MemoryError no stderr
+    if sys.platform == "win32":
+        raise unittest.SkipTest("POSIX RLIMIT_AS/DATA not available on Windows")
     mem = run_code_in_sandbox("x = bytearray(400 * 1024 * 1024)\n", timeout_s=5.0, max_memory_mb=64)
     assert mem.passed is False and mem.memory_exceeded is True and mem.error_type == "MemoryError"
 
@@ -1851,81 +1935,12 @@ def test_truncated_fraction_is_recorded_and_not_confused_with_closed_think() -> 
         assert smoke["truncated_frac"] == 0.5 and smoke["config"]["truncated_frac"] == 0.5
 
 
-class CriticalModulesTestSuite(unittest.TestCase):
-    """Unittest wrapper so tests can also be run via `python -m unittest` if pytest is absent."""
-
-    def test_1_cot_token_counting_known_example(self) -> None:
-        test_cot_token_counting_known_example()
-
-    def test_2_reward_synthetic_cases(self) -> None:
-        test_reward_synthetic_cases()
-
-    def test_3_sandbox_timeout_and_memory_limit(self) -> None:
-        test_sandbox_timeout_and_memory_limit()
-
-    def test_4_dory_n_loops_changes_output_and_runtime(self) -> None:
-        test_dory_n_loops_changes_output_and_runtime()
-
-    def test_5_gradient_checkpointing_and_masked_loss(self) -> None:
-        test_gradient_checkpointing_and_masked_loss_match_reference()
-
-    def test_6_registry_and_pareto_and_phase_gate(self) -> None:
-        test_registry_and_pareto_and_phase_gate()
-
-    def test_7_checkpoint_manager_and_resumable_progress(self) -> None:
-        test_checkpoint_manager_and_resumable_progress()
-
-    def test_8_hw_config_and_lcb_quick_split(self) -> None:
-        test_hw_config_and_lcb_quick_split()
-
-    def test_9_hf_overrides_keys_match_dory_config(self) -> None:
-        test_hf_overrides_keys_match_dory_config()
-
-    def test_10_cot_token_counting_exact_from_token_ids(self) -> None:
-        test_cot_token_counting_exact_from_token_ids()
-
-    def test_11_vllm_failure_raises_when_allow_hf_fallback_false(self) -> None:
-        test_vllm_failure_raises_when_allow_hf_fallback_false()
-
-    def test_12_hf_cache_never_points_to_drive_and_ensure_model_files(self) -> None:
-        test_hf_cache_never_points_to_drive_and_ensure_model_files()
-
-    def test_13_verify_vllm_hf_equivalence_params_and_vllm_batches_of_128(self) -> None:
-        test_verify_vllm_hf_equivalence_params_and_vllm_batches_of_128()
-
-    def test_14_tokenizer_20_texts_hf_vs_vllm_and_fix_mistral_regex(self) -> None:
-        test_tokenizer_20_texts_hf_vs_vllm_and_fix_mistral_regex()
-
-    def test_15_scicode_official_protocol_with_h5_targets(self) -> None:
-        test_scicode_official_protocol_with_h5_targets()
-
-    def test_16_scicode_gold_check_and_loop_waves_and_cache(self) -> None:
-        test_scicode_gold_check_and_loop_waves_and_cache()
-
-    def test_17_scicode_ensure_test_data(self) -> None:
-        test_scicode_ensure_test_data_errors_clearly_and_accepts_valid_file()
-
-    def test_18_lcb_stdin_functional_and_all_tests(self) -> None:
-        test_lcb_stdin_functional_and_all_tests()
-
-    def test_19_lcb_loader_decodes_private_tests(self) -> None:
-        test_lcb_loader_decodes_private_tests_and_keeps_all_of_them()
-
-    def test_20_tokenizer_unverified_when_vllm_missing(self) -> None:
-        test_tokenizer_report_is_unverified_when_vllm_missing()
-
-    def test_21_new_sandbox_evalplus_lcb_cost_and_truncation(self) -> None:
-        test_sandbox_has_no_line_tracing_and_runs_cpu_heavy_code_fast()
-        test_evalplus_differential_base_and_plus_semantics()
-        test_evalplus_loader_uses_plus_inputs_not_base_only_test()
-        test_lcb_prompt_matches_official_template_and_uses_system_message()
-        test_lcb_pro_keeps_all_test_cases()
-        test_enforce_tokenizer_report_policy_and_scripts_use_it()
-        test_cost_estimate_by_tokens_and_aggregate_throughput()
-        test_truncated_fraction_is_recorded_and_not_confused_with_closed_think()
-        test_callable_and_hf_model_never_become_vllm_model_name()
-        test_logit_lens_last_loop_with_output_block_matches_forward()
-
-
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    # Execução direta sem pytest: cada test_* roda uma única vez, na ordem de definição.
+    for _name, _fn in list(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print(f"PASSED {_name}")
+            except unittest.SkipTest as _exc:
+                print(f"SKIPPED {_name}: {_exc}")

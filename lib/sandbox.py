@@ -16,7 +16,30 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-_CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+# Cercas markdown, analisadas linha a linha: uma cerca de fechamento (```) nunca é tratada como abertura.
+_FENCE_OPEN_RE = re.compile(r"^\s*```([a-zA-Z0-9_+-]*)\s*$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*```\s*$")
+_PYTHON_LANGS = {"python", "py", "python3", "py3"}
+
+
+def _iter_fenced_blocks(text: str) -> list[tuple[str, str, bool]]:
+    """Devolve `(linguagem, conteudo, fechado)` de cada bloco com cerca, na ordem do texto."""
+    blocks: list[tuple[str, str, bool]] = []
+    lang: str | None = None
+    buf: list[str] = []
+    for line in text.splitlines():
+        if lang is None:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                lang, buf = m.group(1).lower(), []
+        elif _FENCE_CLOSE_RE.match(line):
+            blocks.append((lang, "\n".join(buf), True))
+            lang, buf = None, []
+        else:
+            buf.append(line)
+    if lang is not None:  # cerca final sem fechamento (saida truncada)
+        blocks.append((lang, "\n".join(buf), False))
+    return blocks
 
 
 @dataclass
@@ -50,11 +73,19 @@ def extract_python_code(text: str, entry_point: str | None = None) -> str:
         # Unclosed think block -> no final answer produced
         return ""
 
-    matches = _CODE_BLOCK_RE.findall(text)
+    blocks = _iter_fenced_blocks(text)
+    tagged = [c for lang, c, _ in blocks if lang in _PYTHON_LANGS]
+    untagged = [c for lang, c, _ in blocks if lang == ""]
+    matches = tagged + untagged
     if matches:
         if entry_point:
-            matches = [m for m in matches if re.search(rf"\bdef\s+{re.escape(entry_point)}\b", m)] or matches
-        return matches[-1].strip()
+            pat = re.compile(rf"\bdef\s+{re.escape(entry_point)}\b")
+            with_def = [c for c in matches if pat.search(c)]
+            if with_def:
+                # preferimos blocos marcados como python; entre os que definem a funcao, o ultimo
+                tagged_def = [c for c in tagged if pat.search(c)]
+                return (tagged_def or with_def)[-1].strip()
+        return (tagged or untagged)[-1].strip()
     return text.strip()
 
 
@@ -66,11 +97,8 @@ def _child_env() -> dict[str, str]:
 _RUNNER_TEMPLATE = r'''import os
 import sys
 
-MAX_MEM_BYTES = int(sys.argv[1])
-TARGET_SCRIPT = sys.argv[2]
 
-
-def _apply_memory_limit(limit_bytes: int) -> None:
+def _apply_memory_limit(limit_bytes):
     # Mesmo mecanismo do EvalPlus oficial (`reliability_guard` em evalplus/eval/utils.py): limites
     # do SO via `resource`, SEM rastreamento por linha (isso deixava o codigo dezenas de vezes
     # mais lento e reprovava solucoes corretas por timeout).
@@ -92,22 +120,50 @@ def _apply_memory_limit(limit_bytes: int) -> None:
         pass  # sem `resource` (Windows): so o timeout de processo do pai vale
 
 
-_apply_memory_limit(MAX_MEM_BYTES)
+def _main():
+    limit_bytes = int(sys.argv[1])
+    target = sys.argv[2]
+    tests_path = sys.argv[3] if len(sys.argv) > 3 else None
+    # O nonce vem do pai pelo ambiente e fica so numa variavel local: o candidato nao o encontra em
+    # os.environ nem no arquivo do candidato, entao nao consegue imprimir o marcador de "testes ok".
+    nonce = os.environ.pop("_SBX_NONCE", "")
+    _apply_memory_limit(limit_bytes)
 
-with open(TARGET_SCRIPT, "rb") as _f:
-    _code_bytes = _f.read()
+    with open(target, "rb") as f:
+        code_bytes = f.read()
+    tests_bytes = None
+    if tests_path:
+        with open(tests_path, "rb") as f:
+            tests_bytes = f.read()
+        try:
+            os.unlink(tests_path)  # o candidato nao pode ler os testes pelo disco
+        except OSError:
+            pass
+    try:
+        os.unlink(target)
+    except OSError:
+        pass
 
-_globals = {
-    "__name__": "__main__",
-    "__file__": TARGET_SCRIPT,
-    "__builtins__": __builtins__,
-}
-exec(compile(_code_bytes, TARGET_SCRIPT, "exec"), _globals)
+    ns = {"__name__": "__main__", "__file__": target, "__builtins__": __builtins__}
+    sys.argv = [target]
+    exec(compile(code_bytes, target, "exec"), ns)
+    if tests_bytes is not None:
+        exec(compile(tests_bytes, tests_path, "exec"), ns)
+        sys.stdout.write("\n__tests_done_%s__\n" % nonce)
+        sys.stdout.flush()
+
+
+_main()
 '''
 
 
+_CAPTURE_HEAD_BYTES = 2 * 1024 * 1024  # teto de stdout/stderr guardado no pai (evita OOM do pai)
+_CAPTURE_TAIL_BYTES = 64 * 1024        # o fim da saida e sempre preservado (marcadores finais)
+_CHILD_NONCE_ENV = "_SBX_NONCE"
+
+
 def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
-    """Forcefully terminate a timed-out child process and any grandchildren."""
+    """Forcefully terminate a child process and any grandchildren."""
     try:
         if sys.platform == "win32":
             subprocess.run(
@@ -128,56 +184,155 @@ def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
             pass
 
 
-def run_code_in_sandbox(
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """POSIX: mata o grupo do processo (netos que sobraram) mesmo apos saida normal. No-op no Windows."""
+    if sys.platform == "win32":
+        return
+    try:
+        os.killpg(proc.pid, 9)
+    except Exception:
+        pass
+
+
+def _communicate_capped(
+    proc: subprocess.Popen[Any],
+    *,
+    stdin_data: str | None = None,
+    timeout: float | None = None,
+    head_bytes: int = _CAPTURE_HEAD_BYTES,
+    tail_bytes: int = _CAPTURE_TAIL_BYTES,
+) -> tuple[str, str, bool]:
+    """Como `proc.communicate(timeout=...)`, mas guarda no maximo `head_bytes` (+ `tail_bytes` do fim) de
+    cada fluxo. Em timeout mata a arvore de processos; em POSIX mata o grupo tambem na saida normal.
+    Devolve `(stdout, stderr, timed_out)` com quebras de linha universais (como `text=True`)."""
+    import threading
+
+    heads = {"out": bytearray(), "err": bytearray()}
+    tails = {"out": bytearray(), "err": bytearray()}
+
+    def pump(stream: Any, key: str) -> None:
+        head, tail = heads[key], tails[key]
+        try:
+            while True:
+                chunk = stream.read1(65536)
+                if not chunk:
+                    break
+                room = head_bytes - len(head)
+                if room > 0:
+                    head += chunk[:room]
+                    chunk = chunk[room:]
+                if chunk:
+                    tail += chunk
+                    if len(tail) > tail_bytes:
+                        del tail[: len(tail) - tail_bytes]
+        except Exception:
+            pass
+
+    def feed() -> None:
+        try:
+            if proc.stdin is not None:
+                if stdin_data:
+                    proc.stdin.write(stdin_data.encode("utf-8"))
+                proc.stdin.close()
+        except Exception:
+            pass
+
+    threads = []
+    for stream, key in ((proc.stdout, "out"), (proc.stderr, "err")):
+        if stream is not None:
+            th = threading.Thread(target=pump, args=(stream, key), daemon=True)
+            th.start()
+            threads.append(th)
+    if proc.stdin is not None:
+        th = threading.Thread(target=feed, daemon=True)
+        th.start()
+        threads.append(th)
+
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_tree(proc)
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+    finally:
+        _kill_process_group(proc)  # netos nao sobrevivem nem na saida normal
+    for th in threads:
+        th.join(timeout=2.0)
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+
+    def render(key: str) -> str:
+        data = bytes(heads[key])
+        if tails[key]:
+            data += b"\n...(saida truncada)...\n" + bytes(tails[key])
+        return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+    return render("out"), render("err"), timed_out
+
+
+def _popen_sandboxed(argv: list[str], *, cwd: str, env: dict[str, str], stdin: Any, stdout: Any) -> subprocess.Popen[Any]:
+    return subprocess.Popen(
+        argv,
+        cwd=cwd,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=(sys.platform != "win32"),
+    )
+
+
+def _run_script_in_sandbox(
     code: str,
     *,
+    tests_code: str | None = None,
+    nonce: str | None = None,
     stdin_data: str | None = None,
     timeout_s: float = 4.0,
     max_memory_mb: int = 512,
 ) -> SandboxResult:
-    """Execute Python `code` in an isolated temporary directory and subprocess
-    with strict `timeout_s` and `max_memory_mb` limits.
-    """
     limit_bytes = int(max_memory_mb) * 1024 * 1024 if max_memory_mb > 0 else 0
 
     with tempfile.TemporaryDirectory(prefix="sandbox_") as tmpdir:
         tmp_path = Path(tmpdir)
         runner_path = tmp_path / "_runner.py"
-        target_path = tmp_path / "solution.py"
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        target_path = work_dir / "cand.py"
+        tests_path = work_dir / "tests_payload.py"
 
         runner_path.write_text(_RUNNER_TEMPLATE, encoding="utf-8")
         target_path.write_text(code, encoding="utf-8")
+        argv = [sys.executable, "-I", str(runner_path), str(limit_bytes), str(target_path)]
+        if tests_code is not None:
+            tests_path.write_text(tests_code, encoding="utf-8")
+            argv.append(str(tests_path))
 
         env = _child_env()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         env["OMP_NUM_THREADS"] = "1"  # como o EvalPlus oficial (evita estourar RLIMIT_AS com threads de BLAS)
         env["OPENBLAS_NUM_THREADS"] = "1"
+        if nonce:
+            env[_CHILD_NONCE_ENV] = nonce
 
         t0 = time.perf_counter()
-        proc = subprocess.Popen(
-            [sys.executable, "-I", str(runner_path), str(limit_bytes), str(target_path)],
-            cwd=str(tmp_path),
+        proc = _popen_sandboxed(
+            argv,
+            cwd=str(work_dir),
+            env=env,
             stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            start_new_session=(sys.platform != "win32"),
         )
-
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(input=stdin_data, timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc)
-            try:
-                stdout, stderr = proc.communicate(timeout=1.0)
-            except Exception:
-                stdout, stderr = "", "TimeoutExpired"
+        stdout, stderr, timed_out = _communicate_capped(proc, stdin_data=stdin_data, timeout=timeout_s)
 
         elapsed = time.perf_counter() - t0
         exit_code = proc.returncode if proc.returncode is not None else -1
@@ -187,6 +342,8 @@ def run_code_in_sandbox(
             or exit_code in (-9, 137)  # SIGKILL from OOM
             or (sys.platform == "win32" and exit_code in (-1073741801, 3221225495))  # STATUS_NO_MEMORY
         )
+        if timed_out:
+            mem_exceeded = "MemoryError" in (stderr or "")
 
         error_type: str | None = None
         if timed_out:
@@ -207,6 +364,21 @@ def run_code_in_sandbox(
             elapsed_s=elapsed,
             error_type=error_type,
         )
+
+
+def run_code_in_sandbox(
+    code: str,
+    *,
+    stdin_data: str | None = None,
+    timeout_s: float = 4.0,
+    max_memory_mb: int = 512,
+) -> SandboxResult:
+    """Execute Python `code` in an isolated temporary directory and subprocess
+    with strict `timeout_s` and `max_memory_mb` limits.
+    """
+    return _run_script_in_sandbox(
+        code, stdin_data=stdin_data, timeout_s=timeout_s, max_memory_mb=max_memory_mb
+    )
 
 
 # --- Execução de testes de entrada/saída no estilo do LiveCodeBench oficial ----------------------
@@ -230,13 +402,8 @@ _LCB_IMPORT_STRING = (
 # Teto para o limite global por problema (evita que dezenas de testes lentos explodam o tempo total).
 LCB_MAX_TOTAL_TIMEOUT_S = 300.0
 
-_IO_RUNNER_TEMPLATE = r"""import contextlib, faulthandler, io, json, os, signal, sys
+_IO_RUNNER_TEMPLATE = r"""import contextlib, faulthandler, io, json, os, signal, subprocess, sys, threading
 from decimal import Decimal
-
-SPEC = json.load(open(sys.argv[1], encoding="utf-8"))
-RESULT_PATH = sys.argv[2]
-STDIN_PATH = sys.argv[3]
-TIMEOUT = float(SPEC["timeout"])
 
 
 class _Timeout(BaseException):  # BaseException: `except Exception` do usuário não engole o timeout
@@ -247,14 +414,14 @@ def _on_alarm(signum, frame):
     raise _Timeout()
 
 
-_HAS_ALARM = hasattr(signal, "setitimer")
+_HAS_ALARM = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
 if _HAS_ALARM:
     signal.signal(signal.SIGALRM, _on_alarm)
 
 
-def _arm():
+def _arm(timeout):
     if _HAS_ALARM:
-        signal.setitimer(signal.ITIMER_REAL, TIMEOUT)
+        signal.setitimer(signal.ITIMER_REAL, timeout)
 
 
 def _disarm():
@@ -272,27 +439,9 @@ def _limit_memory(limit_bytes):
         pass
 
 
-def _finish(status, **extra):
-    extra["status"] = status
-    with open(RESULT_PATH, "w", encoding="utf-8") as fh:
-        json.dump(extra, fh)
-    sys.stdout.flush()
-    os._exit(0)
-
-
 def _trunc(x, n=300):
     x = x if isinstance(x, str) else repr(x)
     return x if len(x) <= n else x[: n // 2] + "...(truncado)..." + x[-n // 2:]
-
-
-def _set_stdin(data):
-    # stdin real (fd 0) por teste: funciona com sys.stdin, input(), open(0), os.read(0) etc.
-    fd = os.open(STDIN_PATH, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
-    os.write(fd, data.encode("utf-8"))
-    os.lseek(fd, 0, 0)
-    os.dup2(fd, 0)
-    os.close(fd)
-    sys.stdin = io.TextIOWrapper(io.BufferedReader(io.FileIO(0, closefd=False)), encoding="utf-8")
 
 
 def _stripped_lines(val):
@@ -322,76 +471,203 @@ def _outputs_match(pred, expected):
     return True
 
 
-_limit_memory(int(SPEC["max_mem_bytes"]))
-faulthandler.disable()
-code = SPEC["import_string"] + "\n\n" + SPEC["code"]
-fn_name = SPEC.get("fn_name")
-inputs, outputs = SPEC["inputs"], SPEC["outputs"]
+def _kill_tree(proc):
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=3)
+        else:
+            os.killpg(proc.pid, 9)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
-try:
-    code_obj = compile(code, "<solucao>", "exec")
-except BaseException as exc:
-    _finish("CompileError", message=_trunc(repr(exc)))
 
-if fn_name:
-    # Estilo funcional / LeetCode: uma chamada por teste; entradas são JSON (um argumento por linha).
-    ns = {"__name__": "tmp_sol"}
+def _run_child(argv, stdin_path, timeout, cwd, env, cap=8 * 1024 * 1024):
+    # Candidato stdin/stdout roda num processo filho limpo: ele nao compartilha memoria, argv nem
+    # descritores com o runner (que guarda o canal de veredito).
+    chunks = {"out": bytearray(), "err": bytearray()}
+
+    def pump(stream, key):
+        buf = chunks[key]
+        try:
+            while True:
+                data = stream.read1(65536)
+                if not data:
+                    break
+                room = cap - len(buf)
+                if room > 0:
+                    buf += data[:room]
+        except Exception:
+            pass
+
+    with open(stdin_path, "rb") as stdin_fh:
+        proc = subprocess.Popen(
+            argv, stdin=stdin_fh, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=env,
+            start_new_session=(sys.platform != "win32"),
+        )
+        threads = [threading.Thread(target=pump, args=(proc.stdout, "out"), daemon=True),
+                   threading.Thread(target=pump, args=(proc.stderr, "err"), daemon=True)]
+        for th in threads:
+            th.start()
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(proc)
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        if sys.platform != "win32":
+            try:
+                os.killpg(proc.pid, 9)  # netos nao sobrevivem ao teste
+            except Exception:
+                pass
+        for th in threads:
+            th.join(timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+    out = bytes(chunks["out"]).decode("utf-8", errors="replace")
+    err = bytes(chunks["err"]).decode("utf-8", errors="replace")
+    return out, err, proc.returncode, timed_out
+
+
+def _run_functional(spec, code_obj, finish):
+    timeout = float(spec["timeout"])
+    fn_name = spec["fn_name"]
+    inputs, outputs = spec["inputs"], spec["outputs"]
+    ns = {"__name__": "tmp_sol", "__file__": spec["cand_path"]}
     sink = io.StringIO()
     try:
-        _arm()
+        _arm(timeout)
         with contextlib.redirect_stdout(sink):
             exec(code_obj, ns)
         _disarm()
-        sol = ns["Solution"]() if "class Solution" in SPEC["code"] else None
+        sol = ns["Solution"]() if "class Solution" in spec["code"] else None
         method = getattr(sol, fn_name) if sol is not None else ns.get(fn_name)
         assert method is not None, "funcao %r nao encontrada" % fn_name
     except _Timeout:
-        _finish("TimeLimit", failed_test=-1, message="timeout ao carregar a solucao")
+        finish("TimeLimit", failed_test=-1, message="timeout ao carregar a solucao")
     except BaseException as exc:
         _disarm()
-        _finish("RuntimeError", failed_test=-1, message=_trunc(repr(exc)))
+        finish("RuntimeError", failed_test=-1, message=_trunc(repr(exc)))
     for idx, (raw_in, raw_out) in enumerate(zip(inputs, outputs)):
         try:
             args = [json.loads(line) for line in raw_in.split("\n")]
             expected = json.loads(raw_out)
-            _arm()
+            _arm(timeout)
             with contextlib.redirect_stdout(sink):
                 pred = method(*args)
             _disarm()
         except _Timeout:
-            _finish("TimeLimit", failed_test=idx, message="Time Limit Exceeded")
+            finish("TimeLimit", failed_test=idx, message="Time Limit Exceeded")
         except BaseException as exc:
             _disarm()
-            _finish("RuntimeError", failed_test=idx, message=_trunc(repr(exc)))
+            finish("RuntimeError", failed_test=idx, message=_trunc(repr(exc)))
         if isinstance(pred, tuple):  # oficial: não penaliza tuplas no lugar de listas
             pred = list(pred)
         if pred != expected:
-            _finish("WrongAnswer", failed_test=idx,
-                    message="esperado %s, obtido %s" % (_trunc(expected), _trunc(pred)))
-else:
-    # Estilo stdin/stdout (Codeforces / AtCoder).
-    for idx, (raw_in, raw_out) in enumerate(zip(inputs, outputs)):
-        out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
-        try:
-            _set_stdin(raw_in)
-            _arm()
-            with contextlib.redirect_stdout(out):
-                try:
-                    exec(code_obj, {"__name__": "__main__"})
-                except SystemExit:
-                    pass
-            _disarm()
-        except _Timeout:
-            _finish("TimeLimit", failed_test=idx, message="Time Limit Exceeded")
-        except BaseException as exc:
-            _disarm()
-            _finish("RuntimeError", failed_test=idx, message=_trunc(repr(exc)))
-        pred = out.buffer.getvalue().decode("utf-8", errors="replace")
-        if not _outputs_match(pred, raw_out):
-            _finish("WrongAnswer", failed_test=idx,
-                    message="esperado %s, obtido %s" % (_trunc(raw_out), _trunc(pred)))
+            finish("WrongAnswer", failed_test=idx,
+                   message="esperado %s, obtido %s" % (_trunc(expected), _trunc(pred)))
+    finish("Passed", n_tests=len(inputs))
 
-_finish("Passed", n_tests=len(inputs))
+
+def _run_stdio(spec, finish):
+    timeout = float(spec["timeout"])
+    inputs, outputs = spec["inputs"], spec["outputs"]
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    argv = [sys.executable, "-I", spec["child_path"], spec["cand_path"]]
+    for idx, (raw_in, raw_out) in enumerate(zip(inputs, outputs)):
+        with open(spec["stdin_path"], "wb") as fh:
+            fh.write(raw_in.encode("utf-8"))
+        out, err, rc, timed_out = _run_child(argv, spec["stdin_path"], timeout, spec["work_dir"], env)
+        if timed_out:
+            finish("TimeLimit", failed_test=idx, message="Time Limit Exceeded")
+        if rc in (-9, 137, -1073741801, 3221225495) and "MemoryError" not in err:
+            finish("RuntimeError", failed_test=idx, message="MemoryError: processo encerrado pelo SO (memoria)")
+        if rc != 0:
+            finish("RuntimeError", failed_test=idx, message=_trunc(err.strip()[-400:] or "exit=%s" % rc))
+        if not _outputs_match(out, raw_out):
+            finish("WrongAnswer", failed_test=idx,
+                   message="esperado %s, obtido %s" % (_trunc(raw_out), _trunc(out)))
+    finish("Passed", n_tests=len(inputs))
+
+
+def _main():
+    spec_path, result_path = sys.argv[1], sys.argv[2]
+    with open(spec_path, encoding="utf-8") as fh:
+        spec = json.load(fh)
+    try:
+        os.unlink(spec_path)  # o candidato nao pode ler os testes esperados pelo disco
+    except OSError:
+        pass
+    # Nonce so em variavel local/closure: o candidato nao o ve em os.environ nem em arquivos.
+    nonce = os.environ.pop("_SBX_NONCE", "")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    result_fd = os.open(result_path, flags)
+    write, exit_, dumps = os.write, os._exit, json.dumps
+
+    def finish(status, **extra):
+        extra["status"] = status
+        extra["nonce"] = nonce
+        write(result_fd, dumps(extra).encode("utf-8"))
+        exit_(0)
+
+    _limit_memory(int(spec["max_mem_bytes"]))
+    faulthandler.disable()
+    with open(spec["cand_path"], "rb") as fh:
+        cand_bytes = fh.read()
+    sys.argv = [spec["cand_path"]]  # argv do candidato nao revela caminhos do runner/resultado
+    try:
+        code_obj = compile(cand_bytes, spec["cand_path"], "exec")
+    except BaseException as exc:
+        finish("CompileError", message=_trunc(repr(exc)))
+    if spec.get("fn_name"):
+        try:
+            os.unlink(spec["cand_path"])
+        except OSError:
+            pass
+        _run_functional(spec, code_obj, finish)
+    else:
+        _run_stdio(spec, finish)
+
+
+_main()
+"""
+
+_STDIO_CHILD_TEMPLATE = r"""import os
+import sys
+import traceback
+
+
+def _main():
+    path = sys.argv[1]
+    with open(path, "rb") as fh:
+        data = fh.read()
+    sys.argv = [path]
+    ns = {"__name__": "__main__", "__file__": path}
+    try:
+        exec(compile(data, path, "exec"), ns)
+    except SystemExit:
+        pass
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        sys.stdout.flush()
+        os._exit(1)
+    sys.stdout.flush()
+
+
+_main()
 """
 
 
@@ -409,11 +685,13 @@ def run_io_tests_in_sandbox(
     primeiro teste que falha (como o LiveCodeBench oficial).
 
     - `fn_name=None`: modo stdin/stdout. Saída comparada linha a linha após `strip` (e igualdade
-      numérica em `Decimal` quando ambas as linhas forem números), igual ao oficial.
+      numérica em `Decimal` quando ambas as linhas forem números), igual ao oficial. Cada teste roda o
+      candidato num processo filho limpo (sem acesso ao canal de veredito do runner).
     - `fn_name="metodo"`: modo funcional/LeetCode. Entradas são JSON (um argumento por linha),
       chama `Solution().metodo(*args)` (ou a função de módulo) e compara com `==`.
     - `timeout_s`: limite POR TESTE (oficial: 6 s). `total_timeout_s`: limite global do problema;
       padrão = min((timeout_s + 1) * n_testes + 5, LCB_MAX_TOTAL_TIMEOUT_S).
+    - O veredito só vale se o resultado trouxer o nonce aleatório desta execução (anti-forja).
     """
     n_tests = len(inputs)
     if total_timeout_s is None:
@@ -422,23 +700,33 @@ def run_io_tests_in_sandbox(
 
     import json as _json
 
+    nonce = secrets.token_hex(16)
     with tempfile.TemporaryDirectory(prefix="sandbox_io_") as tmpdir:
         tmp_path = Path(tmpdir)
         runner_path = tmp_path / "_io_runner.py"
+        child_path = tmp_path / "_stdio_child.py"
         spec_path = tmp_path / "spec.json"
         result_path = tmp_path / "result.json"
         stdin_path = tmp_path / "stdin.txt"
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        cand_path = work_dir / "cand.py"
         runner_path.write_text(_IO_RUNNER_TEMPLATE, encoding="utf-8")
+        child_path.write_text(_STDIO_CHILD_TEMPLATE, encoding="utf-8")
+        cand_path.write_text(_LCB_IMPORT_STRING + "\n\n" + code, encoding="utf-8")
         spec_path.write_text(
             _json.dumps(
                 {
                     "code": code,
-                    "import_string": _LCB_IMPORT_STRING,
                     "inputs": [str(x) for x in inputs],
                     "outputs": [str(x) for x in outputs],
                     "fn_name": fn_name,
                     "timeout": float(timeout_s),
                     "max_mem_bytes": limit_bytes,
+                    "cand_path": str(cand_path),
+                    "child_path": str(child_path),
+                    "stdin_path": str(stdin_path),
+                    "work_dir": str(work_dir),
                 }
             ),
             encoding="utf-8",
@@ -447,40 +735,30 @@ def run_io_tests_in_sandbox(
         env = _child_env()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["OMP_NUM_THREADS"] = "1"
+        env[_CHILD_NONCE_ENV] = nonce
 
         t0 = time.perf_counter()
-        proc = subprocess.Popen(
-            [sys.executable, "-I", str(runner_path), str(spec_path), str(result_path), str(stdin_path)],
-            cwd=str(tmp_path),
+        proc = _popen_sandboxed(
+            [sys.executable, "-I", str(runner_path), str(spec_path), str(result_path)],
+            cwd=str(work_dir),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            start_new_session=(sys.platform != "win32"),
         )
-        timed_out = False
-        try:
-            _, stderr = proc.communicate(timeout=total_timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc)
-            try:
-                _, stderr = proc.communicate(timeout=1.0)
-            except Exception:
-                stderr = "TimeoutExpired"
+        _, stderr, timed_out = _communicate_capped(proc, timeout=total_timeout_s)
         elapsed = time.perf_counter() - t0
         exit_code = proc.returncode if proc.returncode is not None else -1
         stderr = (stderr or "")[-2000:]
 
         result: dict[str, Any] | None = None
+        forged = False
         if result_path.exists():
             try:
                 result = _json.loads(result_path.read_text(encoding="utf-8"))
             except Exception:
                 result = None
+        if result is not None and (not isinstance(result, dict) or result.get("nonce") != nonce):
+            result, forged = None, True  # veredito sem o nonce desta execução: forjado pelo candidato
 
         def _res(passed: bool, error_type: str | None, msg: str, *, timeout: bool = False, mem: bool = False):
             return SandboxResult(
@@ -496,6 +774,8 @@ def run_io_tests_in_sandbox(
 
         if result is None:
             # Sem resultado: estourou o limite global, foi morto (ex.: OOM) ou o interpretador caiu.
+            if forged:
+                return _res(False, "ForgedVerdict", "resultado sem o nonce desta execução (descartado)")
             if timed_out:
                 return _res(False, "TimeoutError", f"limite global de {total_timeout_s:.0f}s excedido", timeout=True)
             if "MemoryError" in stderr or exit_code in (-9, 137):
@@ -546,6 +826,7 @@ import os
 import pickle
 import signal
 import sys
+import threading
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -555,19 +836,61 @@ try:
 except Exception:
     np = None
 
-SPEC = pickle.load(open(sys.argv[1], "rb"))
-RESULT_PATH = sys.argv[2]
-_RESULT_FD = os.open(RESULT_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)  # aberto antes do guard (open fica None)
-_write, _exit = os.write, os._exit
+try:
+    import ctypes
+except Exception:
+    ctypes = None
 
-
-def _finish(payload):
-    _write(_RESULT_FD, json.dumps(payload).encode("utf-8"))
-    _exit(0)
+_exit = os._exit
 
 
 class TimeoutException(BaseException):  # BaseException: `except Exception` do candidato nao engole
     pass
+
+
+# Windows nao tem SIGALRM/setitimer: sem este guard o runner morria com AttributeError e todo candidato
+# virava "WrongAnswer" (0%). Nesse caso usamos um threading.Timer que injeta TimeoutException na thread
+# principal (PyThreadState_SetAsyncExc); o timeout do processo pai continua valendo como rede de seguranca.
+_HAS_ALARM = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+_MAIN_TID = threading.get_ident()
+_SET_ASYNC_EXC = ctypes.pythonapi.PyThreadState_SetAsyncExc if (ctypes is not None and not _HAS_ALARM) else None
+_C_ULONG = ctypes.c_ulong if ctypes is not None else None
+_PY_OBJECT = ctypes.py_object if ctypes is not None else None
+
+
+class _Alarm:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._live = False
+        self._timer = None
+
+    def _fire(self):
+        with self._lock:
+            if self._live:
+                self._live = False
+                _SET_ASYNC_EXC(_C_ULONG(_MAIN_TID), _PY_OBJECT(TimeoutException))
+
+    def arm(self, seconds):
+        if _HAS_ALARM:
+            signal.setitimer(signal.ITIMER_REAL, seconds)
+        elif _SET_ASYNC_EXC is not None:
+            with self._lock:
+                self._live = True
+            self._timer = threading.Timer(seconds, self._fire)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def disarm(self):
+        if _HAS_ALARM:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        elif self._timer is not None:
+            with self._lock:
+                self._live = False
+            self._timer.cancel()
+            self._timer = None
+
+
+_ALARM = _Alarm()
 
 
 class _WriteOnly(io.StringIO):
@@ -680,8 +1003,8 @@ def _poly(xs, x):
     return sum([coeff * math.pow(x, i) for i, coeff in enumerate(xs)])
 
 
-def _run_groundtruth():
-    # evalplus/gen/util/__init__.py::trusted_exec
+def _run_groundtruth(SPEC, RESULT_PATH):
+    # evalplus/gen/util/__init__.py::trusted_exec (codigo canonico, confiavel)
     g = {}
     exec(SPEC["code"], g)
     fn = g[SPEC["entry_point"]]
@@ -702,29 +1025,31 @@ def _run_groundtruth():
     _exit(0)
 
 
-def _run_check():
+def _run_check(SPEC, finish, code_bytes, cand_path):
     dataset, entry_point = SPEC["dataset"], SPEC["entry_point"]
     inputs, expected, time_limits = SPEC["inputs"], SPEC["expected"], SPEC["time_limits"]
     atol, fast_check = SPEC["atol"], SPEC["fast_check"]
-    code = SPEC["code"]
     details = [False] * len(inputs)
     progress = 0
     _limit_memory(int(SPEC["max_mem_bytes"]))
     _reliability_guard()
-    signal.signal(signal.SIGALRM, _on_alarm)
-    exec_globals = {}
+    if _HAS_ALARM:
+        signal.signal(signal.SIGALRM, _on_alarm)
+    alarm = _ALARM
+    # Namespace limpo do candidato; `__file__` aponta para cand.py (so o codigo do candidato).
+    exec_globals = {"__file__": cand_path}
     try:
         with _Quiet():
-            exec(code, exec_globals)
+            exec(compile(code_bytes, cand_path, "exec"), exec_globals)
             fn = exec_globals[entry_point]
         for i, inp in enumerate(inputs):
             try:
-                signal.setitimer(signal.ITIMER_REAL, time_limits[i])
+                alarm.arm(time_limits[i])
                 try:
                     with _Quiet():
                         out = fn(*inp)
                 finally:
-                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    alarm.disarm()
                 exp = expected[i]
                 exact_match = out == exp
 
@@ -775,13 +1100,43 @@ def _run_check():
         stat = "timeout"
     except BaseException:
         stat = "fail"
-    _finish({"stat": stat, "details": details[:progress]})
+    finish({"stat": stat, "details": details[:progress]})
 
 
-if SPEC["mode"] == "groundtruth":
-    _run_groundtruth()
-else:
-    _run_check()
+def _main():
+    spec_path, result_path = sys.argv[1], sys.argv[2]
+    with open(spec_path, "rb") as fh:
+        spec = pickle.load(fh)
+    # Nonce so em variavel local/closure (nunca em os.environ nem em globais do __main__).
+    nonce = os.environ.pop("_SBX_NONCE", "")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    result_fd = os.open(result_path, flags)  # aberto antes do guard (open fica None)
+    write, exit_, dumps = os.write, os._exit, json.dumps
+
+    def finish(payload):
+        payload = dict(payload)
+        payload["nonce"] = nonce
+        write(result_fd, dumps(payload).encode("utf-8"))
+        exit_(0)
+
+    cand_path = spec.get("cand_path")
+    code_bytes = b""
+    if cand_path:
+        with open(cand_path, "rb") as fh:
+            code_bytes = fh.read()
+    for path in (spec_path, cand_path):  # candidato nao le testes nem o proprio arquivo pelo disco
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    if spec["mode"] == "groundtruth":
+        _run_groundtruth(spec, result_path)
+    else:
+        _run_check(spec, finish, code_bytes, cand_path)
+
+
+_main()
 '''
 
 
@@ -790,48 +1145,59 @@ def _run_evalplus_runner(
 ) -> tuple[bool, str, dict[str, Any]]:
     """Roda `_EVALPLUS_RUNNER_TEMPLATE` num subprocesso descartável. Retorna `(timed_out, stderr, spec)`;
     o conteúdo do arquivo de resultado (bytes ou None) e o exit code voltam em `spec['_result']` e
-    `spec['_exit_code']`, pois o diretório temporário é apagado ao sair."""
+    `spec['_exit_code']`, pois o diretório temporário é apagado ao sair.
+
+    Modo `check`: o candidato vai para `cand.py` (fora do pickle do spec) e o resultado só vale se trouxer o
+    nonce aleatório desta execução (`spec['_result']` fica `None` caso contrário e `spec['_forged']` = True)."""
+    import json as _json
     import pickle as _pickle
 
     limit_bytes = int(max_memory_mb) * 1024 * 1024 if max_memory_mb > 0 else 0
     spec = dict(spec)
     spec["max_mem_bytes"] = limit_bytes
+    nonce = secrets.token_hex(16)
+    is_check = spec.get("mode") == "check"
     with tempfile.TemporaryDirectory(prefix="sandbox_ep_") as tmpdir:
         tmp_path = Path(tmpdir)
         runner_path = tmp_path / "_ep_runner.py"
         spec_path = tmp_path / "spec.pkl"
         result_path = tmp_path / "result.bin"
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
         runner_path.write_text(_EVALPLUS_RUNNER_TEMPLATE, encoding="utf-8")
+        disk_spec = dict(spec)
+        if is_check:
+            cand_path = work_dir / "cand.py"
+            cand_path.write_text(str(spec["code"]), encoding="utf-8")
+            disk_spec.pop("code", None)
+            disk_spec["cand_path"] = str(cand_path)
         with spec_path.open("wb") as fh:
-            _pickle.dump(spec, fh)
+            _pickle.dump(disk_spec, fh)
         env = _child_env()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["OMP_NUM_THREADS"] = "1"
         env["OPENBLAS_NUM_THREADS"] = "1"
-        proc = subprocess.Popen(
+        env[_CHILD_NONCE_ENV] = nonce
+        proc = _popen_sandboxed(
             [sys.executable, "-I", str(runner_path), str(spec_path), str(result_path)],
-            cwd=str(tmp_path),
+            cwd=str(work_dir),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            start_new_session=(sys.platform != "win32"),
         )
-        timed_out = False
-        try:
-            _, stderr = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc)
-            try:
-                _, stderr = proc.communicate(timeout=1.0)
-            except Exception:
-                stderr = "TimeoutExpired"
+        _, stderr, timed_out = _communicate_capped(proc, timeout=timeout_s)
         spec["_exit_code"] = proc.returncode
-        spec["_result"] = result_path.read_bytes() if result_path.exists() else None
+        raw = result_path.read_bytes() if result_path.exists() else None
+        spec["_forged"] = False
+        if is_check and raw:
+            try:
+                parsed = _json.loads(raw.decode("utf-8"))
+                valid = isinstance(parsed, dict) and parsed.get("nonce") == nonce
+            except Exception:
+                valid = False
+            if not valid:
+                raw, spec["_forged"] = None, True
+        spec["_result"] = raw
         return timed_out, (stderr or "")[-2000:], spec
 
 
@@ -913,6 +1279,8 @@ def evalplus_untrusted_check(
     raw = spec.get("_result")
     exit_code = spec.get("_exit_code")
     mem = "MemoryError" in stderr or exit_code in (-9, 137)
+    if spec.get("_forged"):
+        return "fail", [], mem
     if not raw:
         # Sem resultado: estourou o tempo (oficial: stat desconhecido -> TIMEOUT) ou o processo morreu.
         return ("timeout" if timed_out else "fail"), [], mem
@@ -940,7 +1308,7 @@ def check_evalplus_solution(
     """Avalia um candidato como `check_correctness` do EvalPlus: passa só se TODOS os testes base E plus
     passam. Para economizar tempo, os testes plus são pulados quando os base já falharam (o resultado
     final, pass/fail, é idêntico). `dataset` é "humaneval" ou "mbpp"."""
-    code = extract_python_code(candidate_text_or_code)
+    code = extract_python_code(candidate_text_or_code, entry_point=entry_point)
     t0 = time.perf_counter()
     if not code.strip():
         return SandboxResult(False, False, False, 1, "", "Empty solution code", 0.0, "EmptyCode")
@@ -1010,13 +1378,18 @@ def check_solution(
             max_memory_mb=max_memory_mb,
         )
 
-    full_script = f"{code}\n\n{test_code}\n"
+    tests_script = f"{test_code}\n"
     if entry_point and f"check({entry_point})" not in test_code and "def check(" in test_code:
-        full_script += f"\ncheck({entry_point})\n"
+        tests_script += f"\ncheck({entry_point})\n"
     # Código 0 não basta: a solução pode encerrar o processo antes dos testes (sys.exit no bloco __main__).
-    marker = f"__tests_done_{secrets.token_hex(8)}__"
-    res = run_code_in_sandbox(
-        full_script + f'\nprint("{marker}")\n',
+    # O candidato roda em `cand.py` (namespace limpo, `__file__` sem os testes) e o marcador de "testes ok"
+    # leva um nonce aleatório que só o runner conhece (via ambiente, descartado antes do candidato).
+    nonce = secrets.token_hex(16)
+    marker = f"__tests_done_{nonce}__"
+    res = _run_script_in_sandbox(
+        code,
+        tests_code=tests_script,
+        nonce=nonce,
         timeout_s=timeout_s,
         max_memory_mb=max_memory_mb,
     )

@@ -5,7 +5,6 @@ HOSTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hosts.jso
 def load_hosts():
     with open(HOSTS_FILE, encoding="utf-8") as f:
         return json.load(f)
-HOSTS = load_hosts()
 KEY = os.path.expanduser(r"~\.ssh\id_ed25519_lab")
 SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
 PORT = int(os.environ.get("DASH_PORT", "8765"))
@@ -50,5 +49,7 @@ def watch_hosts():
         except Exception:
             pass
         time.sleep(10)
+if not os.path.exists(HOSTS_FILE):
+    raise SystemExit(f"hosts.json não encontrado em {HOSTS_FILE}. Copie hosts.example.json para hosts.json e ajuste os IPs.")
 threading.Thread(target=watch_hosts, daemon=True).start()
 ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

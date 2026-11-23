@@ -16,12 +16,12 @@ while IFS= read -r line; do
   for _ in $(seq 1 60); do
     used="$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -n1)"
     [ "${used:-9999}" -lt 1200 ] && break
-    pkill -f "VLLM::EngineCore" 2>/dev/null; sleep 2
+    pkill -u "${USER:-$(id -un)}" -f "VLLM::EngineCore" 2>/dev/null; sleep 2
   done
   export LAB_VRAM_GIB="${FIXED_LAB_VRAM_GIB:-$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -n1 | awk '{printf "%.2f", $1/1024-0.35}')}"
   echo "=== [tune] $label === $(date +%H:%M:%S) (VRAM em uso antes: ${used} MiB)"
-  # shellcheck disable=SC2086
-  timeout 45m "$PY" lab/tune_vllm.py $line 2>&1
+  read -r -a args <<< "$line"  # palavras separadas sem globbing; stdin do python não é a fila
+  timeout 45m "$PY" lab/tune_vllm.py "${args[@]}" 2>&1 < /dev/null
   sleep 5
 done < "$Q"
 echo "=== [tune] fila concluída $(date +%H:%M:%S) ==="

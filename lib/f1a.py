@@ -40,7 +40,7 @@ from pathlib import Path
 DATASET = ("agentica-org/DeepCoder-Preview-Dataset", "taco")
 # O task_id é o índice da linha: sem fixar o commit, uma mudança no Hub trocaria os problemas das amostras guardadas.
 DATASET_REV = "177913a7bd43791646ef6a43645caa3c871ab3db"
-SELECTION_ID = "v2"  # subir ao mudar os filtros de select_problems (o arquivo de problemas é um cache)
+SELECTION_ID = "v3"  # subir ao mudar os filtros de select_problems (o arquivo de problemas é um cache)
 SEED = 42
 NGRAM = 13
 OVERLAP_THRESHOLD = 0.3  # fração dos 13-gramas em comum com UM problema de benchmark que já conta como cópia
@@ -97,13 +97,51 @@ def _ngrams(text: str) -> set[tuple[str, ...]]:
     return {tuple(words[i : i + NGRAM]) for i in range(len(words) - NGRAM + 1)}
 
 
+def _custom_bench_texts() -> dict[str, str]:
+    """Enunciados do bench custom (504 instâncias `full`, geradas localmente e sem rede)."""
+    from lib.custom_bench import build_custom_suite
+
+    return {f"custom/{p['task_id']}": p["prompt"] for p in build_custom_suite("full")}
+
+
+def _scicode_texts() -> dict[str, str]:
+    """Enunciados do SciCode SE o `problems_test.jsonl` já estiver no cache local do Hub (nunca baixa nada)."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        path = try_to_load_from_cache("SciCode1/SciCode", "problems_test.jsonl", repo_type="dataset")
+    except Exception:  # noqa: BLE001 - sem huggingface_hub / cache ilegível: SciCode fica de fora
+        return {}
+    if not isinstance(path, (str, os.PathLike)) or not Path(path).exists():
+        return {}
+    texts: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                row = json.loads(ln)
+                parts = [str(row.get("problem_description_main") or "")]
+                parts += [str(s.get("step_description_prompt") or "") for s in row.get("sub_steps") or []]
+                texts[f"scicode/{row.get('problem_id')}"] = "\n".join(x for x in parts if x)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return texts
+
+
 def _bench_texts() -> dict[str, str]:
-    """Enunciados dos benchmarks públicos (LCB v6, HumanEval+, MBPP+); o custom não entra na dedup."""
+    """Enunciados dos benchmarks da avaliação para a dedup: LCB v6, HumanEval+, MBPP+, o bench custom e, quando
+    já está no cache local, o SciCode."""
     from lib.evals import _load_evalplus_problems, load_lcb_v6_dataset
 
     texts = {f"lcb/{p['question_id']}": p["question_content"] for p in load_lcb_v6_dataset("release_v6")}
     for bench in ("humaneval+", "mbpp+"):
         texts.update({f"{bench}/{p['task_id']}": p["prompt"] for p in _load_evalplus_problems(bench)})
+    texts.update(_custom_bench_texts())
+    sci = _scicode_texts()
+    if not sci:
+        print("[f1a] AVISO: SciCode não está no cache local; fora da dedup 13-gram.")
+    texts.update(sci)
     return texts
 
 
@@ -351,6 +389,34 @@ def build_sft(problems: list[dict], rows: dict[str, dict[str, dict]], empty_frac
     return [e for e in examples if e["task_id"] not in cut], len(cut)
 
 
+def check_sft_truncation(examples: list[dict], max_seq_length: int, *, tok=None, prompt_overhead: int = 600) -> dict:
+    """Avisa quando exemplos do SFT passam de `max_seq_length` (o trainer cortaria calado a resposta final).
+
+    Comprimento do exemplo = prompt + CoT + resposta. Com `tok`, o prompt (sistema + enunciado) é tokenizado de
+    verdade; sem ele usa-se `prompt_overhead` tokens fixos. Devolve `{n_over, frac_over, max_seq_length, max_len}`.
+    """
+    lens = []
+    for e in examples:
+        if tok is not None:
+            prompt_len = len(tok.encode(str(e.get("system", "")) + str(e["problem"]), add_special_tokens=False))
+        else:
+            prompt_len = prompt_overhead
+        lens.append(prompt_len + int(e["n_total_tokens"]))
+    n_over = sum(n > int(max_seq_length) for n in lens)
+    report = {
+        "n_over": n_over,
+        "frac_over": round(n_over / len(lens), 4) if lens else 0.0,
+        "max_seq_length": int(max_seq_length),
+        "max_len": max(lens) if lens else 0,
+    }
+    if n_over:
+        print(
+            f"[f1a] AVISO: {n_over}/{len(lens)} exemplos do SFT passam de max_seq_length={max_seq_length} "
+            f"(maior: {report['max_len']} tokens) e seriam truncados. Suba max_seq_length ou filtre os traces."
+        )
+    return report
+
+
 def sft_stats(problems: list[dict], rows: dict[str, dict[str, dict]], examples: list[dict], n_cut: int) -> dict:
     stages = {}
     for stage in STAGES:
@@ -379,7 +445,9 @@ def sft_stats(problems: list[dict], rows: dict[str, dict[str, dict]], examples: 
         # serve para calibrar o L_ref da recompensa da F1c
         "cot_median_kept": statistics.median(cots) if cots else 0,
         "n_over_4096_total_tokens": sum(e["n_total_tokens"] > 4096 for e in thinking),  # não cabem no rollout da F1c
-        # trace escolhido vs média das amostras CORRETAS do mesmo problema (só problemas com 2 ou mais)
+        # REDUÇÃO DE SELEÇÃO, não ganho do modelo: 1 - tokens do trace escolhido (o mais curto) / média das
+        # amostras CORRETAS do mesmo problema e estágio (só problemas com 2+). Escolher o mínimo de n amostras
+        # reduz por construção; é o que o SFT ganha em dados, não prova que o modelo ficou mais curto.
         "reduction_vs_correct_samples": round(statistics.mean(paired), 4) if paired else 0.0,
         "stages": stages,
     }
@@ -450,6 +518,10 @@ def main() -> None:
     progress = {s: ResumableProgress(out_dir / f"samples_{tag}.jsonl") for s, tag in tags.items()}
 
     ensure_model_files(DORY_HF_REPO)
+    if args.stage and not args.build_only:
+        # verify_tokenizer_equivalence decide o `fix_mistral_regex`: tem de rodar ANTES de carregar o tokenizer
+        # usado nos prompts, senão o HF tokeniza diferente do vLLM que vai gerar.
+        enforce_tokenizer_report(verify_tokenizer_equivalence(DORY_HF_REPO))
     tok = load_dory_tokenizer(DORY_HF_REPO)
     problems = select_problems(args.n_problems, tok, out_dir / f"problems_{SELECTION_ID}.jsonl")
     if args.prepare_only:
@@ -457,12 +529,19 @@ def main() -> None:
     if args.stage and not args.build_only:
         pending = stage_pending(problems, args.stage, progress)
         if pending:
-            enforce_tokenizer_report(verify_tokenizer_equivalence(DORY_HF_REPO))
             generate_samples(pending, tok, progress[args.stage], args.stage, temperature=temperature, top_p=top_p)
 
     rows = {s: {p["task_id"]: pr.get(p["task_id"]) for p in problems if pr.is_done(p["task_id"])}
             for s, pr in progress.items()}
     examples, n_cut = build_sft(problems, rows)
+    try:
+        from lib.hw import get_hw_config
+
+        sft_max_len = int(get_hw_config("sft")["max_seq_length"])
+    except Exception:  # noqa: BLE001 - sem GPU/hw: só não checa
+        sft_max_len = None
+    if sft_max_len:
+        check_sft_truncation(examples, sft_max_len, tok=tok)
     sft_path = paths["data"] / "short_cot_sft.jsonl"
     with sft_path.open("w", encoding="utf-8") as f:
         for e in examples:

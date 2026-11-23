@@ -461,7 +461,7 @@ def _generate_hf(
             if n_loops is not None:
                 gen_kwargs["n_loops"] = int(n_loops)
 
-            if torch.cuda.is_available() and device.type == "cuda":
+            if torch is not None and torch.cuda.is_available() and device.type == "cuda":
                 torch.cuda.synchronize(device)
             t0 = time.perf_counter()
             with torch.no_grad():
@@ -484,7 +484,7 @@ def _generate_hf(
                         attention_mask=attention_mask,
                         **gen_kwargs,
                     )
-            if torch.cuda.is_available() and device.type == "cuda":
+            if torch is not None and torch.cuda.is_available() and device.type == "cuda":
                 torch.cuda.synchronize(device)
             batch_elapsed = time.perf_counter() - t0
             per_item_latency = batch_elapsed / max(1, len(batch_prompts))
@@ -570,6 +570,15 @@ def _is_vllm_engine_instance(obj: Any) -> bool:
 _HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*/[\w.\-]+$")
 
 
+def _engine_model_name(llm: Any) -> str | None:
+    """Repo/caminho de um `vllm.LLM` já construído, se legível (`llm_engine.model_config.model`); senão None."""
+    try:
+        name = llm.llm_engine.model_config.model
+    except Exception:
+        return None
+    return name if isinstance(name, str) and name else None
+
+
 def _resolve_vllm_model_name(obj: Any) -> str:
     """Converte o argumento `model` de `generate(..., backend='vllm')` no nome/caminho que o vLLM carrega.
 
@@ -605,6 +614,36 @@ def _resolve_vllm_model_name(obj: Any) -> str:
 _CACHED_VLLM_ENGINE: tuple[tuple[Any, ...], Any] | None = None
 
 
+def _empty_cuda_cache() -> None:
+    """`torch.cuda.empty_cache()` seguro: sem torch/CUDA ou com contexto CUDA quebrado vira no-op."""
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # pragma: no cover - limpeza best-effort
+        pass
+
+
+def _release_vllm_engine(llm: Any) -> None:
+    """Derruba o motor vLLM antigo antes de criar outro (best-effort; nunca levanta)."""
+    import gc
+
+    try:
+        engine = getattr(llm, "llm_engine", None)
+        core = getattr(engine, "engine_core", None)
+        shutdown = getattr(core, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
+    except Exception:  # pragma: no cover - versões do vLLM diferem
+        pass
+    try:
+        gc.collect()
+    except Exception:  # pragma: no cover
+        pass
+    _empty_cuda_cache()
+
+
 def _get_or_create_vllm_engine(
     model_name: str,
     *,
@@ -629,11 +668,11 @@ def _get_or_create_vllm_engine(
         cached_key, cached_llm = _CACHED_VLLM_ENGINE
         if cached_key == engine_key:
             return cached_llm
-        del cached_llm
         _CACHED_VLLM_ENGINE = None
+        _release_vllm_engine(cached_llm)
+        del cached_llm
         gc.collect()
-        if torch is not None and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _empty_cuda_cache()
 
     llm_kwargs: dict[str, Any] = {
         "model": model_name,
@@ -667,8 +706,12 @@ def _generate_vllm(
     top_p: float = 0.95,
     recurrent_kv_cache_mode: Literal["per_loop", "last_loop"] = "per_loop",
     seed: int = 42,
+    model_name: str | None = None,
 ) -> list[Output]:
     """vLLM generation backend (PR #60149).
+
+    `model_name` (opcional) identifica o repo quando `vllm_engine_or_model_name` já é um motor construído, para
+    que a amostragem oficial (Qwen: top_k=20, presence_penalty=1.5) valha também nesse caso.
 
     In production (`scripts/`), each vLLM engine configuration (Dory L1, L2, L4, Qwen) runs in its
     own dedicated script subprocess and reuses the loaded `LLM` instance across batches of 128.
@@ -676,6 +719,8 @@ def _generate_vllm(
     if not _is_vllm_engine_instance(vllm_engine_or_model_name):
         # Valida o nome ANTES de importar o vllm/tocar a GPU: callables e mocks falham aqui (TypeError).
         model_name = _resolve_vllm_model_name(vllm_engine_or_model_name)
+    elif model_name is None:
+        model_name = _engine_model_name(vllm_engine_or_model_name)
     from vllm import SamplingParams  # type: ignore[import-not-found]
 
     if _is_vllm_engine_instance(vllm_engine_or_model_name):
@@ -716,9 +761,10 @@ def _generate_vllm(
 
     # top_k / presence_penalty vêm da amostragem oficial do modelo (Qwen: 20 / 1.5; Dory: desligados).
     # Motor já instanciado não diz o repo: usa a do Dory.
-    extra = official_sampling(None if _is_vllm_engine_instance(vllm_engine_or_model_name) else model_name)
+    # `model_name` vem do argumento, do repo do motor (se legível) ou, sem nada disso, cai no padrão do Dory.
+    extra = official_sampling(model_name)
     sampled = temperature > 1e-5
-    sampling_params = SamplingParams(
+    sp_kwargs: dict[str, Any] = dict(
         n=int(n_samples),
         temperature=float(temperature),
         top_p=float(top_p) if sampled else 1.0,
@@ -727,6 +773,12 @@ def _generate_vllm(
         max_tokens=int(max_new_tokens),
         seed=int(seed),
     )
+    # HF decodifica com skip_special_tokens=False; o vLLM por padrão remove tokens especiais (`<think>` etc. se
+    # forem "special"), o que quebraria o split CoT/resposta de forma assimétrica entre os backends.
+    try:
+        sampling_params = SamplingParams(**sp_kwargs, skip_special_tokens=False)
+    except TypeError:  # versões do vLLM sem o campo
+        sampling_params = SamplingParams(**sp_kwargs)
     t0 = time.perf_counter()
     request_outputs = llm.generate(prompts, sampling_params)
     total_elapsed = time.perf_counter() - t0
@@ -787,6 +839,7 @@ def generate(
     batch_size: int = 4,
     top_p: float = 0.95,
     seed: int = 42,
+    model_name: str | None = None,
 ) -> list[Output]:
     """Unified generation wrapper across all notebooks and benchmarks (Section 1.3).
 
@@ -806,6 +859,7 @@ def generate(
         batch_size: Batch size for HF generation.
         top_p: Nucleus sampling top-p when `temperature > 0`.
         seed: Random seed for reproducible sampling (default 42).
+        model_name: Repo do modelo quando `model` já é um motor vLLM construído (para a amostragem oficial).
 
     Returns:
         List of `Output(text, cot_text, answer_text, n_cot_tokens, n_total_tokens, latency_s, backend)`
@@ -831,6 +885,7 @@ def generate(
                 top_p=top_p,
                 recurrent_kv_cache_mode=recurrent_kv_cache_mode,
                 seed=seed,
+                model_name=model_name,
             )
         except Exception as exc:
             if not allow_hf_fallback:
