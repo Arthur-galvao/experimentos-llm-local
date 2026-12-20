@@ -18,8 +18,11 @@ Cada resultado registra o `git_sha` do commit que o gerou, que é o elo entre o 
 | Fase | Estado | Onde ver mais |
 |---|---|---|
 | F0 (setup e baselines) | Concluída em 2026-11-12. Equivalência vLLM × HF aprovada. Controle e base ativa: **Dory L2**. A rodada da Qwen3.5-4B usou protocolo inválido; a válida está adiada. | [RESULTADOS_F0.md](RESULTADOS_F0.md) |
-| Benchmark custom (`custom_v4`) | v1–v3 medidos; v4 implementado. Os baselines da v4 rodam na primeira sessão de GPU da F1. | [BENCH_CUSTOM.md](BENCH_CUSTOM.md) |
-| F1 (CoT curta, F1a incluída) | Próxima fase do roadmap, com base Dory L2. | [VISAO_GERAL.md](VISAO_GERAL.md) |
+| Benchmark custom (`custom_v4`) | v1–v3 medidos; v4 implementado. Dev gates da F1 n = 18 cap 4.096 são censurados — não comparar níveis absolutos com 126/81.920. | [BENCH_CUSTOM.md](BENCH_CUSTOM.md) |
+| F1 (CoT curta) | F1a/F1b/F1c executados (2026-12-16); bateria OOD L4 2026-12-20: **Think-Guard 16 sobre F1c = PARETO DOMINANCE** — HE+ 91,46% (+1,22 pp vs Base) a 2,46× menos tokens, MBPP+ 78,57% (empate) a 2,39× menos, 0% empty/trunc, zero retreinamento. F1b OOD confirma que o `nothink` vem do SFT (43,9%/40,5%), não do GRPO. | [RESULTADOS_F1.md](RESULTADOS_F1.md) (§4.1), [VISAO_GERAL.md](VISAO_GERAL.md) |
+| F2 (loops adaptativos) | Probe direto **refutado** (0% de concordância); decider pós-output v2 com 39/39 testes. Move 37 `l1_think_l2_code`: 1,42× decode, `pass@1` OOD não demonstrável (0/9 a 2.048). | [RESULTADOS_F1.md](RESULTADOS_F1.md) (§5) |
+| F3 (DSL / linguagem) | Fundação 0-CU (poda estrutural −49,56%) + bateria 2026-12-20: prompt telegráfico zero-shot 88,41% HE+ a 3,42× com 0% empty; **LoRA estrutural = resultado negativo** (84,76%/70,11%, perde acurácia). | [RESULTADOS_F3.md](RESULTADOS_F3.md) |
+| Status corrente | Supersede `STATUS_2026-12-16.md`. Saldo Colab: última cifra oficial **161,65 CU** (conferir vs 157,79 local), 0 sessões ativas. Contaminação custom e HE+/MBPP+ limpas nas auditorias locais. | `docs/status/STATUS_2026-12-20.md` |
 | F1a, T4 e Lab | Saídas operacionais (geração, validação na T4, kit e painel do lab) e atualizações de status ficam no **Drive central** (pasta `docs/status/`, fora do repo). Vale o arquivo de data mais nova. | Drive central, `docs/status/` |
 
 ## Estrutura do repo
@@ -75,11 +78,11 @@ Estado em 2026-11-23 (Windows): **166 passed, 0 failed, 3 skips** (os 3 skips s�
 
 ## Roadmap e Próximos Passos
 
-Detalhes e gates por fase em [VISAO_GERAL.md](VISAO_GERAL.md) (§8, "Status e próximos passos"). Resumo em 2026-11-23:
+Detalhes e gates por fase em [VISAO_GERAL.md](VISAO_GERAL.md) (§8, "Status e próximos passos"). Resumo em 2026-12-20 ([RESULTADOS_F1.md](RESULTADOS_F1.md) §4.1, [RESULTADOS_F3.md](RESULTADOS_F3.md), `docs/status/STATUS_2026-12-20.md`):
 
-- **Concluído:** F0 (Dory L2 como controle ativo); F0b (equivalência vLLM × HF); benchmark custom v1–v3 medido e v4 implementado; validação T4 (FP16/INT8) e tuning no lab; auditoria técnica com correções de segurança, estatística e testes; 14 dos 15 PCs do lab provisionados (o 9.14 está com falha de driver NVIDIA).
-- **Imediato:** fechar o Job 1 (`quality`, Lab INT8 GPTQ × A100 BF16) e sincronizar os 14 PCs do lab antes dos jobs de produção.
-- **Depois:** F1a (geração no lab) → F1b (SFT LoRA, Colab A100) → F1c (GRPO) → controle Qwen3.5-4B com protocolo válido → F2 → F3 → F4 (condicional) → F5 → gate final.
+- **Concluído:** F0 (Dory L2 como controle ativo); F0b (equivalência vLLM × HF); benchmark custom v1–v3 medido e v4 implementado; validação T4 (FP16/INT8) e tuning no lab; Job 1 (`quality`) 32/32; F1a (339 solved/338 exemplos), F1b (SFT LoRA r = 16) e F1c (Dr. GRPO s10); gates dev censurados (n = 18, cap 4.096) e gate OOD oficial vLLM (HE+ 164, MBPP+ 378, cap 16.000); bateria OOD L4 de 2026-12-20 (F1b OOD, F3 prompt/LoRA, Think-Guard 16). Saldo Colab: última cifra oficial **161,65 CU**, 0 sessões ativas.
+- **Imediato:** levar a **Think-Guard 16** (Pareto nos dois benches: HE+ 91,46%/+1,22 pp a 2,46×, MBPP+ 78,57/= a 2,39×, 0% empty) ao gate pareado; retreinar a mistura SFT sem `nothink` (causa confirmada no F1b, não no GRPO); F3 com prompt telegráfico como supressor padrão (LoRA estrutural negativo).
+- **Depois:** fechar pendentes (`custom_quick` 126 não-censurado, Move 37 OOD com cap suficiente) → F2 refeita com cabeça de parada treinada (probe direto refutado: 0%) → F3 completa → F4 (condicional) → F5 → gate final. Controle Qwen3.5-4B com protocolo válido segue adiado.
 
 ## Regras
 

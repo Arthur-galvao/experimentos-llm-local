@@ -329,6 +329,20 @@ def _dory_decode(
     fwd_kwargs: dict[str, Any] = {}
     if n_loops is not None:
         fwd_kwargs["n_loops"] = int(n_loops)
+    # Decode só usa os logits da última posição (prefill incluso): evita materializar
+    # [B, T_prompt, V] em fp32. Modelos/wrappers sem o parâmetro (e sem **kwargs) ficam
+    # no caminho antigo, com `out.logits[:, -1, :]` cobrindo os dois formatos.
+    try:
+        import inspect
+
+        _fwd_params = inspect.signature(model.forward).parameters
+        _accepts_logits_to_keep = "logits_to_keep" in _fwd_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in _fwd_params.values()
+        )
+    except (TypeError, ValueError):
+        _accepts_logits_to_keep = True
+    if _accepts_logits_to_keep:
+        fwd_kwargs["logits_to_keep"] = 1
     eos_tensor = torch.tensor(sorted(eos_ids) or [-1], device=input_ids.device)
 
     for _ in range(int(max_new_tokens)):

@@ -1,0 +1,14 @@
+# Achados — break-the-ceiling run (2026-12-20)
+
+Format: `type | title | URL or ID | date | why it matters | where it could be used | status`
+
+- paper | CRISP: Compressing Redundancy in CoT via Intrinsic Saliency Pruning | arXiv:2604.17297 (ACL 2026 Findings) | 2026-04-19 | 50–60% token reduction "without compromising accuracy" by reading the termination token's attention as a saliency anchor | F3 content-pruning arm; Dory OOD gate | new
+- paper | ConfSpec: Efficient Step-Level Speculative Reasoning via Confidence-Gated Verification | arXiv:2602.18447 | 2026-01-28 | 2.24× end-to-end at target accuracy; explicitly orthogonal to token-level speculative decoding | Megazord axis F | verified
+- paper | Pair-In, Pair-Out (PIPO): Latent Multi-Token Prediction | arXiv:2605.27255 | 2026-05-26 | On Qwen3.5-4B/9B: +7.15 pass@4, 2.64× TTFT, 2.07× per-token latency; folds input pairs and unfolds output pairs with a confidence head | Megazord B×F on a 4B backbone | verified
+- paper | MemoSight: Unifying Context Compression and Multi Token Prediction | arXiv:2604.14889 | 2026-04-16 | −66% KV, +56% speed at <3% accuracy drop; shows the two axes compose in one model | KV/context axis; evidence that C×F stacks | verified
+- paper | Per-Token Fixed-Point Convergence in Depth-Recurrent Transformers | arXiv:2607.14427 | 2026-07-15 | Training-free halt on converged tokens: depth-8 quality at 4.94 loops (38% less); median token converges by loop 6, 10% never do | Move 37 / F2 v2 depth policy | verified
+- paper | Multi-Token Prediction Done Right (Soft-MTP) | arXiv:2610.38331 | 2026-10-28 | One-line MTP gradient fix (KL recovery), zero extra parameters, better speculative decoding at every scale | Dory MTP head training | verified
+- paper | Pareto Frontier of LLM Test-Time Compute (PRICE) | arXiv:2612.23018 | 2026-10-07 | Adaptive rollouts + voting-rule choice: 2.8–3.5× fewer tokens at comparable accuracy on MATH-500 | Axis E accuracy-recovery valve | verified
+- paper | Conformal Thinking: Risk Control for Reasoning on a Compute Budget | arXiv:2602.03814 (ICML 2026) | 2026-02-03 | Distribution-free control of the error rate with upper (confident) and lower (unsolvable) stopping thresholds | Think-Guard stopping policy | verified
+- paper | Multi-Agent Reasoning Improves Compute Efficiency: Pareto-Optimal Test-Time Scaling | arXiv:2605.01566 | 2026 | 34 configs / 100+ evals: +7.1 pp over CoT at 20× compute; Pareto front rather than a single setting | Axis E; contrast with single-trace stacks | new
+- paper | Budget Internalization: Fixed-Budget RLVR Trades Test-Time Scaling for In-Budget Accuracy | arXiv:2611.26172 | 2026-11-19 | The RL rollout cap becomes the model's effective budget: it wins near the cap, then stops using extra tokens | Think-Guard design; why guard-16 may cap upside | new

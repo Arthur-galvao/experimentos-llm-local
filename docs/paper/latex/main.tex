@@ -1,0 +1,1483 @@
+% =========================================================================
+% main.tex --- LaTeX scaffold for DRAFT_DORY_COMPRESSION.md
+%
+% Draft status: every number below is transcribed verbatim from
+% docs/paper/DRAFT_DORY_COMPRESSION.md (plus docs/status/F5_VOCAB_AUDIT_2026-12-16.md
+% and docs/f4/F4_SPHERICAL_COCONUT_SPEC.md). No number has been rounded,
+% extrapolated, or invented. Results that are pipeline smoke tests rather than
+% publishable paired gates, and all outstanding OOD evaluations, are marked
+% [PENDING] exactly as in the draft.
+%
+% Figures: SVG sources are expected under ../figures/. Convert before compile:
+%   inkscape ../figures/figN_*.svg --export-filename=../figures/figN_*.pdf
+%   (or: rsvg-convert -f pdf -o ../figures/figN_*.pdf ../figures/figN_*.svg)
+% The \figplaceholder macro renders a box if the PDF is absent, so this
+% scaffold compiles without figures.
+% =========================================================================
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[letterpaper,margin=1in,columnsep=0.55in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\pending}{\texttt{[PENDING]}}
+
+% --- Figure placeholder macro: SVG sources in ../figures, compile from PDFs ---
+% Usage: \figplaceholder{fig1_ood_pareto_he_mbpp}{width spec}{Caption}{label}
+% Convert SVG -> PDF first (Inkscape or rsvg-convert); see header comment.
+\newcommand{\figplaceholder}[4]{%
+  \IfFileExists{../figures/#1.pdf}%
+    {\includegraphics[#2]{../figures/#1}}%
+    {\fbox{\parbox[c][4.5cm][c]{0.92\linewidth}{\centering\small
+      Figure placeholder\\ \texttt{../figures/#1.svg}\\ (convert SVG$\to$PDF; see header comment)}}}%
+  % #3 = caption, #4 = label
+}
+
+\title{\textbf{Two-Axis Compression of a Latent-Recurrent Looped Language Model:\\
+Chain-of-Thought Length and Recurrent Depth in Dory 1.0 4B}}
+
+\author{[Authors TBD]\thanks{%
+  Draft scaffold. Synthesizes only verified empirical results recorded in the
+  repository ledgers listed in the Evidence Provenance note
+  (Appendix~\ref{app:provenance}). No number is extrapolated beyond its declared
+  protocol. All pending items are marked \pending{} and must not be cited.}}
+\date{December 20, 2026 \quad(draft)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Latent-recurrent (looped) language models offer two orthogonal compression axes
+that are usually studied in isolation: the \emph{depth} of recurrent computation
+applied to each token, and the \emph{length} of the chain-of-thought (CoT)
+generated before an answer. We study both axes in Dory 1.0 4B, a 4B-parameter
+nGPT looped model~\cite{fishman2026dory,loshchilov2024ngpt}, under a paired,
+anti-benchmaxxing protocol in which training uses TACO problems
+only~\cite{li2023taco} and evaluation uses held-out OOD suites. First, varying
+recurrent loop count at fixed token budget (\texttt{custom\_v3}, $n=126$,
+81{,}920-token budget, 0\% truncation) shows that two loops improve pass@1 over
+one loop (0.9127 vs.\ 0.8492), while four loops add nothing over two (0.9127
+vs.\ 0.9127); at equal \emph{compute} (layer-tokens), however, one loop
+dominates throughout the measurable range, indicating that extra loops are paid
+for on every token without shortening CoT. Second, we compress CoT length by
+cascade self-distillation (F1a: 339 solved problems distilled to 338
+shortest-correct examples) followed by LoRA
+SFT~\cite{hu2022lora} (F1b, $r=16$, A100, 8{,}192 context). On the paired fast
+gate (\texttt{custom\_quick}, $n=18$, 4{,}096-token cap, identical sampling),
+F1b merged and the base model at two loops tie exactly on pass@1 (0.3889
+vs.\ 0.3889; 18/18 per-problem concordant), while mean CoT falls 18.4\% overall
+--- driven almost entirely by the easy tier ($-71.5\%$ mean CoT, with 2/6 easy
+problems answered with empty CoT, both correct). This fast-gate comparison is
+budget-censored (11/18 truncated in both models) and is \textbf{not} a final
+capability claim. Dr.\ GRPO length-RL~\cite{liu2025drgrpo} (F1c, 10-step) on
+the same fast gate preserves pass@1 exactly (0.3889, 18/18 concordant vs.\
+base L2 and F1b) while extending the easy-tier effect to complete CoT
+elimination (6/6 spontaneous empty-CoT, $-100\%$ mean CoT) and $-25.5\%$
+overall CoT, under the same 4K censoring caveat. Move 37 phase-asymmetric
+routing (\texttt{L1}-think $\rightarrow$ \texttt{L2}-code) cuts effective
+layers/token by 30.2\% at $1.42\times$ decode throughput on built-in coding
+prompts; its functional OOD pass@1 remains \pending{}. Two speculative
+inference-time mechanisms --- a parallel L1$\rightarrow$L2 draft/verify scheme
+(``Floodgates'') and an nGPT geodesic velocity exit gate --- are refuted by
+direct measurement, as is zero-shot direct logit-lens early exit (F2: 0.0\%
+probe/final top-1 agreement), and are reported as negative results. On OOD
+EvalPlus~\cite{liu2023evalplus} via vLLM~\cite{kwon2023vllm} (PR \#60149;
+$L{=}2$, $T{=}1.0$, \texttt{top\_p=0.95}, \texttt{max\_new\_tokens=16000},
+141.2--178.4 tok/s on L4), F1c s10 trades pass@1 for a large token reduction
+vs F0 Base L2 (gate rows): HumanEval+ ($n=164$) 0.9024 $\rightarrow$ 0.8598
+($-4.27$~pp) with CoT $5{,}315.6 \rightarrow 958.8$ ($-81.96\%$) and total
+$5{,}465.6 \rightarrow 1{,}226.0$ ($-77.57\%$, $4.46\times$), 0\% truncated,
+47.56\% empty-CoT; MBPP+ ($n=378$) 0.7857 $\rightarrow$ 0.7222 ($-6.35$~pp)
+with CoT $4{,}150.0 \rightarrow 707.8$ ($-82.95\%$) and total
+$4{,}216.0 \rightarrow 853.8$ ($-79.75\%$, $4.94\times$), 0\% truncated for
+F1c (Base 1.32\%, 5/378), 48.68\% empty-CoT (Section~\ref{sec:ood}). The
+accuracy drop is concentrated in spontaneous \texttt{nothink} (zero-CoT)
+answers: conditional on emitting CoT, F1c exceeds Base L2 on both suites at a
+fraction of the token budget, while zero-CoT answers supply 73.9\% (HE+) /
+70.5\% (MBPP+) of all failures --- a bimodal premature-\texttt{nothink}
+failure mode shaped in part by length pressure (\texttt{len\_alpha=0.3}).
+A six-arm OOD sweep (Base L2, F1b, F1c, F1b+F3-Prompt, F1c+Think-Guard16,
+F3-Structural-Clean) attributes the mode: F1b alone already emits empty CoT on
+43.90\% (HE+) / 40.48\% (MBPP+) of problems, so Dr.\ GRPO is not its sole
+cause; a 16-token inference-time end-of-think guard (F1c+Think-Guard16)
+eliminates empty CoT and recovers Base accuracy (HE+ 0.9146 vs.\ 0.9024,
+$+1.22$~pp; MBPP+ 0.7857 vs.\ 0.7857, $0.00$~pp) at $-59.38\%$ / $-58.08\%$
+total tokens ($2.46\times$ / $2.39\times$), while heuristic structural pruning
+(F3-Structural-Clean) is a documented negative (HE+ 0.8476, MBPP+ 0.7011).
+\pending{} The uncensored 126-problem \texttt{custom\_quick} evaluation, Move
+37 functional OOD pass@1, LCB/SciCode, and a powered perturbation check
+remain outstanding (Section~\ref{sec:pending}).
+\end{abstract}
+
+\noindent\textbf{Keywords:} looped transformers; latent recurrence;
+chain-of-thought compression; self-distillation; LoRA SFT; GRPO; test-time
+compute; speculative decoding; negative results
+
+\section{Introduction and Research Questions}
+
+\subsection{Motivation}
+
+A looped (weight-tied recurrent) language model reuses the same transformer
+block stack multiple times per token~\cite{geiping2025huginn}. It therefore
+exposes a compute axis that conventional feed-forward models do not:
+\emph{recurrent depth} --- how many times the latent state is iterated before a
+token is emitted. Independently, reasoning models expose a
+\emph{generation-length} axis: how many CoT tokens are produced before the
+final answer. Both axes consume the same finite resource (inference compute
+per solved problem), but they are rarely optimized jointly, and neither is
+free: extra loops multiply the cost of \emph{every} token, while long CoT
+multiplies the number of tokens to which that cost applies. Total compute per
+item is, to first order,
+\begin{equation}
+\text{layer-tokens} = \text{(total tokens)} \times \text{(effective layers)}
+= \text{(total tokens)} \times \text{(effective layers per loop pass)} \times L,
+\end{equation}
+where $L$ is the recurrent loop count. Compression can therefore be sought
+along either factor --- fewer tokens, fewer loops, or a routed mixture of both
+--- and a claim of ``compression'' is only meaningful when accuracy, token
+count, \emph{and} compute are reported together under an identical protocol.
+
+\subsection{Research questions}
+
+\begin{itemize}
+\item \textbf{RQ1 (loop-depth axis).} At fixed token budget and at fixed
+compute, how does pass@1 vary with recurrent loop count $L \in \{1,2,4\}$, and
+does extra depth shorten CoT enough to pay for itself?
+\item \textbf{RQ2 (CoT-length axis).} Can cascade self-distillation plus
+short-CoT SFT (F1a $\rightarrow$ F1b) reduce generated CoT length at constant
+pass@1, and on which difficulty tiers does the reduction occur?
+\item \textbf{RQ3 (length-RL axis).} Does Dr.\ GRPO length-reward fine-tuning
+on top of F1b (F1c) further reduce tokens conditional on passing, without
+inducing premature answer emission on hard problems? On the censored fast
+gate, yes on easy problems (all six emit empty CoT;
+Section~\ref{sec:f1c}); on uncensored OOD EvalPlus it does so at a
+4.46--4.94$\times$ total-token reduction but induces a
+premature-\texttt{nothink} failure mode concentrated in zero-CoT answers
+(inherited from F1b, not created by GRPO); a 16-token end-of-think guard
+removes that mode and recovers Base accuracy at $2.39$--$2.46\times$
+token reduction (Section~\ref{sec:ood}). Uncensored confirmation on the 126-problem suite
+remains \pending{} (P3).
+\item \textbf{RQ4 (inference-time routing).} Can loop depth be routed by
+generation phase (e.g., shallow loops while thinking, deeper loops while
+coding --- ``Move 37''; or adaptively per token --- F2) to recover the accuracy
+of $L{=}2$ at a cost closer to $L{=}1$? Move 37 recovers a measured
+compute/throughput saving (Section~\ref{sec:f1c}) with functional OOD pass@1
+still \pending{}; the F2 direct per-token probe is refuted
+(Section~\ref{sec:negative}).
+\end{itemize}
+
+\subsection{Contributions and honest scope}
+
+\begin{enumerate}
+\item A compute-matched characterization of the loop axis (equal-token
+\emph{and} equal-layer-token comparisons, with exact McNemar
+tests~\cite{mcnemar1947} and paired bootstrap intervals where item-level data
+exist).
+\item A paired F1b-vs-base fast-gate result with an explicit censoring
+caveat, a per-tier breakdown, and a CoT autopsy that delimits what the saved
+outputs can and cannot support.
+\item Refuted mechanisms and heuristics, reported with the numbers that
+killed them (Floodgates parallel drafting, the nGPT geodesic exit gate, the F2
+direct probe, and heuristic language pruning for F3), so that the design space
+is narrowed rather than silently pruned.
+\item An explicit \pending{} registry (Section~\ref{sec:pending}) separating
+finished gates from smoke tests and unrun evaluations, an OOD
+premature-\texttt{nothink} failure attribution (Section~\ref{sec:ood}), and
+recorded contamination / perturbation audits (Sections~\ref{sec:protocol},
+\ref{sec:ood}). Nothing in this draft should be cited for the pending items.
+\end{enumerate}
+
+\section{Background (minimal)}
+
+Dory 1.0 4B~\cite{fishman2026dory} is a looped model in the style of
+latent-recurrent transformers~\cite{geiping2025huginn} with nGPT-style
+parameterization~\cite{loshchilov2024ngpt} (normalized hidden states /
+hyperspherical geometry). Recurrence is applied in the latent stream: the same
+block stack is iterated $L$ times per token, so quality-per-token can rise
+with $L$ while cost-per-token rises proportionally. The training-side
+compression pipeline follows the now-standard ``sample many modes, keep the
+shortest correct'' self-distillation recipe: a cascade of prompting modes with
+increasing CoT budgets generates candidate solutions; the shortest correct
+sample per problem becomes supervised data for compressing the model's
+\emph{own} distribution, rather than distilling from a larger teacher.
+Length-RL (GRPO with a token-length penalty~\cite{liu2025drgrpo}) is used
+afterwards, if at all, as a policy-shaping stage on top of the SFT model. This
+draft does not re-derive looped-model theory; it reports measurements.
+
+\section{Methodology}
+
+\subsection{Model: Dory 1.0 4B nGPT looped architecture}
+
+\begin{itemize}
+\item Base model: \texttt{nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16}
+(4{,}007{,}669{,}760 total parameters)~\cite{fishman2026dory}.
+\item Architecture (looped): $16 + 40 \times L + 16$ layers, i.e., a 16-layer
+stem, a 40-layer recurrent block iterated $L$ times, and a 16-layer head;
+$L \in \{1,2,4\}$ denotes the loop configurations compared (``L1'', ``L2'',
+``L4'').
+\item For compute accounting we use the repository's effective-layer proxy,
+$\text{eff\_layers} = 36 / 56 / 96$ for $L = 1/2/4$ (the \texttt{8 + 20k + 8}
+effective-layer model), giving $\text{layer-tokens} = \text{total tokens}
+\times \text{eff\_layers}$. Measured latencies track this proxy
+(Section~\ref{sec:loop}).
+\item Loop configurations are selected at inference via \texttt{n\_loops}
+with \texttt{kv\_cache\_mode=per\_loop} unless otherwise stated.
+\end{itemize}
+
+\subsection{Anti-benchmaxxing evaluation protocol}
+\label{sec:protocol}
+
+To prevent test-set adaptation and protocol shopping, the project uses a fixed
+discipline:
+
+\begin{itemize}
+\item \textbf{Train/test separation.} Training data (F1a cascade, F1b SFT, F1c
+GRPO rollouts) are drawn from TACO problems only~\cite{li2023taco}. TACO is
+never used as an evaluation gate.
+\item \textbf{OOD gates.} Model selection uses the OOD \texttt{custom\_quick}
+suite (fast gate, $n=18$: 6 easy / 6 medium / 6 hard) and, for publishable
+claims, the full 126-problem custom suite plus the \texttt{eval\_gate} public
+benches (LiveCodeBench, HumanEval+, MBPP+, SciCode).
+\item \textbf{Paired comparisons only.} Every comparison holds fixed: problem
+set, sampling (official F0: temperature $1.0$, \texttt{top\_p=0.95},
+\texttt{top\_k=0}, \texttt{presence\_penalty=0.0}, \texttt{seed=42}), prompt
+budget, and \texttt{n\_loops}. Levels are never compared across protocols
+(\texttt{custom\_v1}/\texttt{v2}/\texttt{v3}/\texttt{v4},
+\texttt{custom\_quick} $q18$ vs.\ the 126-problem suite) or across caps
+(4{,}096 vs.\ 81{,}920).
+\item \textbf{Truncation counts as failure}, and token savings are reported
+conditional on passing where the data allow. A compression gain counts only if
+it beats the no-training baseline of \emph{selecting the shortest correct
+sample} (Section~\ref{sec:f1a}).
+\item \textbf{Statistics.} Paired item outcomes are tested with exact
+two-sided McNemar~\cite{mcnemar1947}; paired bootstrap 95\% CIs use 20{,}000
+resamples for the loop-axis/E1\_E4 tests (Section~\ref{sec:loop}) and 10{,}000
+resamples for the q18 paired gates (Sections~\ref{sec:f1b}--\ref{sec:f1c})
+(seed 42) where item-level results exist. Where no Base per-problem rows exist
+(OOD HE+/MBPP+, Section~\ref{sec:ood}), deltas are reported unpaired and no
+McNemar statistic is fabricated.
+\end{itemize}
+
+\noindent\textbf{Contamination audit (2026-12-16, 0-CU;
+\texttt{docs/status/CONTAMINATION\_AUDIT\_2026-12-16.md}).}
+Train prompts (878 rows over a 500-problem TACO-derived pool; stdin/stdout
+style) were compared against the custom OOD suites (quick $n=126$ and full
+$n=504$; function style, \texttt{taco/*} vs \texttt{easy|medium|hard/*}
+task-id namespaces disjoint) under normalized exact matching and word-shingle
+Jaccard/containment (raw and header-stripped): \textbf{0 exact matches, 0
+pairs above 0.2 Jaccard/containment at 8- or 13-grams, 0 shared 13-grams, 0/17
+OOD \texttt{entry\_point}s occurring in any train prompt, and maximum 8-gram
+containment 0.0108} (maximum Jaccard 0.0019; the single shared 8-gram is the
+generic phrase ``one can be obtained from the other by'' across unrelated
+problems). The recorded fast-gate artifacts likewise show no benchmaxxing
+markers (no pass with empty/broken or truncated code; no
+\texttt{assert}/\texttt{test} text in CoT previews); generated code was not
+saved, so code-level cheating cannot be excluded from those artifacts alone.
+
+\noindent\textbf{HE+/MBPP+ OOD contamination audit (2026-12-16, 0-CU;
+\texttt{docs/status/CONTAMINATION\_AUDIT\_OOD\_2026-12-16.md}).} Against the
+same 500-problem deduplicated training pool: HE+ ($n=164$, 82{,}000 pairs)
+\textbf{0 exact matches, 0 shared 13-grams, maximum 8-gram containment 0.0405,
+0 pairs $>$0.2}; MBPP+ ($n=378$, 189{,}000 pairs) \textbf{0 exact matches, 0
+shared 13-grams, maximum 8-gram containment 0.1667 (numeric sequences only),
+0 pairs $>$0.2}; 20 coincidental generic \texttt{entry\_point} hits (11 HE+ +
+9 MBPP+) manually verified as \textbf{0 true leaks}. This supersedes the
+previous ``not assessable locally'' verdict: EvalPlus prompts are now fetched
+from the official releases~\cite{liu2023evalplus}, verified, and cached.
+
+\subsection{F1a: cascade self-distillation (data selection, no training)}
+\label{sec:f1a}
+
+A cascade of generation modes with increasing CoT allowance is run over 500
+TACO problems: \texttt{nothink} (no CoT), \texttt{efficient} (compressed CoT),
+\texttt{full} (uncompressed CoT), and anti-truncation rounds at 12k/20k caps
+for problems still unsolved. A problem enters the solved set if any recorded
+sample passes. From the 339 solved problems, the selection policy
+\texttt{seer\_shortest\_correct} (empty-CoT fraction target 0.2) keeps one
+shortest-correct example per problem; one solved problem had no usable sample
+(\texttt{taco/1279}), yielding \textbf{338 SFT examples}
+(Section~\ref{sec:f1aresults}). This selection step alone banks a no-training
+length reduction (Section~\ref{sec:f1aresults}); F1b must beat it to count as
+a win.
+
+\subsection{F1b: short-CoT SFT with LoRA (A100, 8K)}
+\label{sec:f1b}
+
+The 338 selected examples are used for supervised fine-tuning of the base
+model~\cite{hu2022lora} (merged evaluation vs.\ base L2):
+
+\begin{itemize}
+\item Hardware/context: NVIDIA A100-SXM4-40GB, \texttt{max\_seq\_len=8192}.
+\item Adapter: LoRA $r=16$, $\alpha=32$, dropout $0.05$, target modules
+\texttt{down\_proj, g\_proj, gate\_proj, k\_proj, o\_proj, q\_proj, up\_proj,
+v\_proj}; 32{,}440{,}320 trainable / 4{,}007{,}669{,}760 total parameters
+(0.81\%).
+\item Schedule: 2 epochs, lr $2\times10^{-4}$, seed 42, micro-batch 1,
+grad-accum 8, gradient checkpointing on. Of 338 dataset lines, 18 exceeded
+8{,}192 tokens and were skipped, leaving \textbf{320 effective training
+examples} and 80 optimizer steps.
+\item Evaluation of the merged adapter uses the paired fast gate of
+Section~\ref{sec:protocol} (\texttt{custom\_quick}, $n=18$,
+\texttt{max\_new\_tokens=4096}, \texttt{n\_loops=2}, backend \texttt{hf}).
+\end{itemize}
+
+\subsection{F1c: Dr.\ GRPO length-RL on top of F1b}
+\label{sec:f1cmethod}
+
+F1c applies Dr.\ GRPO~\cite{liu2025drgrpo} (group-relative advantage
+$r_i - \mathrm{mean}(r)$, no std normalization) with a length-shaped reward on
+the F1b adapter: group size 4, \texttt{lr=5e-6}, \texttt{kl\_beta=0.04},
+\texttt{len\_alpha=0.3}, \texttt{l\_ref=1024}, \texttt{free\_tokens=512},
+\texttt{lam=0.2}, temperature matched to the gate's official sampling, $L{=}2$
+(\texttt{per\_loop}). Reward-design constraints derived from the F1b autopsy
+(Section~\ref{sec:f1bresults}) require length bonuses to be gated on
+\texttt{passed=True} and non-truncation, with budget tightened by tier rather
+than globally. The 10-step run on an L4 GPU (Section~\ref{sec:f1c},
+Appendix~\ref{app:smoke}) was first validated as a pipeline smoke test; the
+resulting s10 checkpoint has now also been evaluated on the paired fast gate
+(\texttt{custom\_quick} $n=18$, 4{,}096-token budget, $L2$, $T=1.0$,
+\texttt{top\_p=0.95}; Section~\ref{sec:f1c}). That gate is budget-censored
+(same caveat as F1b, Section~\ref{sec:limits}) and is not an uncensored
+capability claim.
+
+\subsection{Inference-time loop routing: Move 37 and F2 adaptive loops}
+
+Two inference-time ideas route loop depth instead of fixing it globally:
+
+\begin{itemize}
+\item \textbf{Move 37 (\texttt{L1}-think $\rightarrow$ \texttt{L2}-code).}
+Generate the CoT (``think'') segment at $L{=}1$ and switch to $L{=}2$ for the
+code segment. Rationale: RQ1 shows $L{=}2$ buys accuracy over $L{=}1$ at equal
+tokens, but the purchase may only be needed where the answer is materialized.
+Measured on F1b ($n=6$ built-in coding prompts, greedy, 2{,}048-token cap;
+Section~\ref{sec:f1c}) it reduces effective layers/token and raises decode
+throughput; \pending{} functional OOD pass@1 on sandboxed
+\texttt{custom\_quick} is still outstanding.
+\item \textbf{F2 adaptive loops.} Per-token adaptive loop allocation probed
+directly from the post-first-loop latent (\texttt{lm\_head(h\_loop1)},
+confidence threshold 0.85), alongside a spherical/geodesic exit signal in nGPT
+latent space. Both the geodesic gate and the direct probe are refuted
+(Section~\ref{sec:negative}); no working F2 early-exit rule is claimed.
+\end{itemize}
+
+\subsection{Speculative parallel drafting (Floodgates) --- evaluated and rejected}
+
+``Floodgates'' drafts $K=8$ tokens in parallel with a shallow ($L{=}1$) pass
+under a mask, then verifies them with the full $L{=}2$ model, hoping
+draft/target agreement is high enough ($\approx$90.5\% at acceptance
+$a\approx0.9$ in the motivating theory) to repay draft+verify cost. It is
+described here because it was run and rejected on measurement
+(Section~\ref{sec:negative}); it is not part of the proposed method.
+
+\subsection{Systems/engineering: lossless HF decode optimizations}
+
+The HF decode path in \texttt{lib/dory.py} + \texttt{lib/gen.py} applies three
+optimizations that do not change the model's logits (up to floating-point
+associativity): (i) a sliding-window KV cap of 1{,}024 tokens on 42/56 cache
+slots, bounding decode-time KV memory/attention cost; (ii) SDPA with
+\texttt{enable\_gqa=True}, exploiting grouped-query attention rather than
+materializing expanded KV heads; and (iii) \texttt{logits\_to\_keep=1},
+computing \texttt{lm\_head} logits only for the last position during
+incremental decode. Parity was verified on CPU: maximum absolute logit
+difference $\le 1.49\times10^{-8}$ (fp32) across optimized paths, and
+0.000e+00 for \texttt{logits\_to\_keep=1}. These are systems optimizations
+only; they do not by themselves support any accuracy or compression claim, and
+protocol comparisons in this draft hold backend fixed within each paired gate.
+
+\section{Empirical Results}
+
+\subsection{RQ1 --- The loop axis: equal tokens vs.\ equal compute}
+\label{sec:loop}
+
+\begin{table*}[t]
+\centering\small
+\caption{Loop axis under the headline protocol \texttt{custom\_v3} (126
+problems, 81{,}920-token budget, 0\% truncated, identical sampling; only $L$
+varies). Because nothing truncates, pass@1 here is not budget-censored ---
+this is the cleanest loop comparison in the repository. No item-level dump
+exists for \texttt{custom\_v3}, so no McNemar $p$-value can be computed for
+it; testing is done on the public benches (Table~\ref{tab:loop-mcnemar}).}
+\label{tab:loop-custom-v3}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Config & eff.\ layers & pass@1 & $\Delta$ vs L2 & CoT mean & Total mean &
+Layer-tokens/item & Layer-tokens/solved & pass@1 per 1M lt & Meas.\ tok/s \\
+\midrule
+Dory L1 & 36 & 0.8492 & $-0.0635$ & 12{,}304 & 12{,}528 & 451{,}002 & 531{,}087 & 1.88 & 1{,}213 \\
+Dory L2 & 56 & 0.9127 & $+0.0000$ & 10{,}460 & 10{,}676 & 597{,}837 & 655{,}022 & 1.53 & 927 \\
+Dory L4 & 96 & 0.9127 & $+0.0000$ & 10{,}344 & 10{,}572 & 1{,}014{,}905 & 1{,}111{,}984 & 0.90 & 535 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering\small
+\caption{Paired public-bench tests (\texttt{eval\_quick}, item-level,
+truncated = fail; exact two-sided McNemar~\cite{mcnemar1947}; paired bootstrap
+95\% CI, 20{,}000 resamples).}
+\label{tab:loop-mcnemar}
+\begin{tabular}{llrrll}
+\toprule
+Bench & Comparison & $\Delta$ pass@1 & McNemar $p$ & Bootstrap 95\% CI & Verdict \\
+\midrule
+LCB v6 quick ($n=200$) & L2 vs L1 & $+0.0800$ & 0.0015 & $[+0.0350;\ +0.1300]$ & L2 $>$ L1 (sig.) \\
+LCB v6 quick ($n=200$) & L4 vs L2 & $-0.0250$ & 0.3018 & $[-0.0650;\ +0.0100]$ & no difference \\
+LCB v6 quick ($n=200$) & L4 vs L1 & $+0.0550$ & 0.0347 & $[+0.0100;\ +0.1050]$ & L4 $>$ L1 (sig.) \\
+HumanEval+ ($n=164$) & L2 vs L1 & $-0.0305$ & 0.2266 & $[-0.0732;\ +0.0061]$ & no difference (saturated) \\
+HumanEval+ ($n=164$) & L4 vs L2 & $+0.0000$ & 1.0000 & $[-0.0366;\ +0.0366]$ & no difference \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[t]
+\centering\small
+\caption{Raw pass@1 under \texttt{eval\_quick}.}
+\label{tab:loop-raw}
+\begin{tabular}{lrrr}
+\toprule
+Bench & L1 & L2 & L4 \\
+\midrule
+HumanEval+ & 0.9451 & 0.9146 & 0.9146 \\
+LCB v6 quick & 0.4550 & 0.5350 & 0.5100 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Headline protocol \texttt{custom\_v3}} (Table~\ref{tab:loop-custom-v3}).
+Readings: (i) at equal tokens, $L2 > L1$ by $+6.3$~pp (\texttt{custom\_v3});
+(ii) $L4$ adds $+0.0$~pp over $L2$ for $+71\%$ layer-FLOPs/token; (iii) token
+counts are essentially flat across $L$, so every extra loop is paid on
+$\sim$100\% of tokens; (iv) accuracy-per-compute peaks at L1 (1.88 vs.\ 1.53
+vs.\ 0.90). The older truncation-bound protocols
+(\texttt{custom\_v1}/\texttt{v2}, 16k budget) are not level-comparable, but
+all three protocols agree on the ordering $L2 \ge L4 > L1$.
+
+\textbf{Paired public-bench tests} (Table~\ref{tab:loop-mcnemar},
+Table~\ref{tab:loop-raw}). The only significant loop effect is $L2 > L1$.
+(Cross-check: an earlier internal note reports $p=0.002$ for L2$>$L1 on the
+same LCB set, reproduced here within rounding; its $p=0.68$ for L4 vs L2 does
+not reproduce --- recomputation from item-level files gives $p=0.30$; the
+conclusion is unchanged. Absolute LCB levels are upper bounds due to a pre-fix
+sandbox scorer bug, Section~\ref{sec:limits}.)
+
+\textbf{Compute-matched view.} Re-expressing each config's at-budget curve at
+equal layer-tokens: in every all-unclamped region ($\le$576{,}000
+layer-tokens/item on LCB; $\le$1.15M on \texttt{custom\_v3}'s 32k-capped
+at-budget curves), \textbf{L1 wins at every budget tested} (e.g.,
+\texttt{custom\_v3} at 1.0M layer-tokens/item: L1 0.7819 vs.\ L2 0.7298
+vs.\ L4 0.5480). L2 overtakes only where L1 is clamped at its generation
+ceiling, i.e., where the comparison degenerates to native operating points.
+Measured latencies corroborate the proxy: L2/L1 $=1.41$--$1.48\times$ and
+L4/L2 $=1.72$--$1.84\times$ vs.\ model ratios $1.56\times$/$1.71\times$.
+
+\textbf{Consequence adopted for the rest of the study:} $L{=}2$ is used as the
+base operating point because it maximizes quality at a fixed \emph{token}
+budget; nothing in the data supports $L{=}4$ as a default, and no efficiency
+claim is made for extra loops.
+
+\begin{figure}[t]
+\centering
+\figplaceholder{fig4_orthogonal_axes_compute}{width=\linewidth}{}{}
+\caption{The two orthogonal compression axes (recurrent depth $L$ and CoT
+length) and their compute products, at equal tokens vs.\ equal
+layer-tokens. \textit{Placeholder: SVG source
+\texttt{../figures/fig4\_orthogonal\_axes\_compute.svg}; convert SVG$\to$PDF
+(Inkscape/rsvg-convert) before final compile.}}
+\label{fig:axes}
+\end{figure}
+
+\subsection{F1a cascade and the selection baseline (RQ2, data stage)}
+\label{sec:f1aresults}
+
+\begin{table}[t]
+\centering\small
+\caption{Cumulative cascade coverage over the 500 TACO problems (union across
+A100 BF16 and lab INT8 sources; see Section~\ref{sec:limits} for the hardware
+caveat).}
+\label{tab:f1a-cascade}
+\begin{tabular}{lrrrr}
+\toprule
+After stage & Attempted & Newly solved & Cum.\ solved & \% of 500 \\
+\midrule
+\texttt{nothink} & 500 & 251 & 251 & 50.2\% \\
++\texttt{efficient} & 500 & 81 & 332 & 66.4\% \\
++\texttt{full} & 500 & 2 & 334 & 66.8\% \\
++\texttt{antitrunc\_12k} & 500 & 5 & 339 & 67.8\% \\
++\texttt{antitrunc\_20k} & 500 & 0 & 339 & 67.8\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Mode economics (A100 BF16): \texttt{nothink} pass@1 0.2495 at 1{,}259 total
+tokens/sample (44.2\% truncated at its 2{,}048 window); \texttt{efficient}
+pass@1 0.4343 at 6{,}261 tokens/sample (45.8\% truncated at 8{,}192);
+\texttt{full} pass@1 0.0027 at 8{,}040 tokens/sample (92.8\% truncated ---
+same 8{,}192 window as \texttt{efficient}, but uncompressed, so it exhausts
+the budget). More tokens did not buy accuracy; the mode label, not the budget,
+does the work. On \texttt{efficient}, 177/186 unsolved problems (95.2\%)
+touched the 8{,}192 window on at least one sample --- i.e., the residual gap
+is predominantly budget/truncation, with a 9-problem never-truncated
+capability floor.
+
+\begin{table}[t]
+\centering\small
+\caption{Selected SFT dataset (338 examples from 339 solved; stages:
+\texttt{efficient} 252, \texttt{nothink} 78, \texttt{full} 3,
+\texttt{antitrunc\_12k} 5; empty-CoT 78/338 $= 23.08\%$).}
+\label{tab:f1a-dataset}
+\begin{tabular}{lr}
+\toprule
+Quantity & Value \\
+\midrule
+Thinking examples & 260 \\
+CoT (thinking): mean/median/p90/max & 3{,}990.0 / 3{,}599.5 / 6{,}678 / 11{,}895 \\
+Total (thinking): mean/median/p90/max & 4{,}229.4 / 3{,}809.5 / 6{,}954 / 12{,}111 \\
+Examples with total $>$4{,}096 / $>$8{,}192 tokens & 124 / 4 \\
+\texttt{reduction\_vs\_correct\_samples} & 0.2248 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Selection headroom (no training): the shortest-correct-per-problem selection
+averages 3{,}783 CoT tokens (265 A100-solved problems; median 3{,}398),
+vs.\ 4{,}175 for the sample-weighted average passing sample ($-9.4\%$) at
+identical accuracy. \textbf{F1b therefore counts as a genuine compression win
+only if the trained model generates at or below the selection baseline in one
+shot.} (A related ledger statistic reports \texttt{cot\_mean\_kept=3{,}803},
+reduction 0.2274 against a $\approx$4{,}923-token denominator from an earlier
+problem-set revision; the denominator must be quoted whenever that figure is
+cited.)
+
+\subsection{RQ2 --- F1b SFT LoRA: paired fast-gate result (censored)}
+\label{sec:f1bresults}
+
+\begin{table}[t]
+\centering\small
+\caption{F1b training (all values from the released training metrics JSON;
+9.10 CU is the ledger's brief value, not a JSON field).}
+\label{tab:f1b-training}
+\begin{tabular}{ll}
+\toprule
+Item & Value \\
+\midrule
+Base model & \texttt{NVIDIA-Nemotron-Labs-} \\ & \texttt{Dory1.0-4B-BF16} \\
+Hardware / \texttt{max\_seq\_len} & A100-SXM4-40GB (39.49 GB) / 8{,}192 \\
+LoRA & $r{=}16$, $\alpha{=}32$, dropout 0.05; \\
+ & 32{,}440{,}320 / 4{,}007{,}669{,}760 (0.81\%) \\
+Epochs / lr / seed & 2 / $2\times10^{-4}$ / 42 \\
+Dataset & 338 lines; 18 skipped ($>$8{,}192); \\ & 320 effective examples \\
+Dataset tokens & total 1{,}167{,}854; assistant 972{,}739 \\
+ & (avg 3{,}649.5 / 3{,}039.8) \\
+Optimizer steps / loss first$\rightarrow$last & 80 / 0.678026 $\rightarrow$ 0.374578 \\
+Tokens seen / wall time / throughput & 2{,}335{,}708 / 3{,}277.58 s / 712.6 tok/s \\
+Peak VRAM / NaN micro-batches & 23.888 GB / 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering\small
+\caption{Paired fast gate (\texttt{custom\_quick}, $n=18$,
+\texttt{max\_new\_tokens=4096}, $T{=}1.0$, \texttt{top\_p=0.95}, seed 42,
+\texttt{n\_loops=2}, \texttt{per\_loop}, backend \texttt{hf}, batch 6; F1b
+merged vs.\ base L2). The field \texttt{official\_f0\_max\_new\_tokens=81920}
+present in both files is \textbf{not} the cap used here.}
+\label{tab:f1b-gate}
+\begin{tabular}{lrrr}
+\toprule
+Metric (overall, $n=18$) & F1b merged & Base L2 & $\Delta$ \\
+\midrule
+pass@1 & 0.3889 (7/18) & 0.3889 (7/18) & 0.0 pp \\
+CoT mean & 2{,}862.17 & 3{,}509.28 & $-18.4\%$ (derived) \\
+Total mean & 2{,}884.78 & 3{,}531.56 & $-18.3\%$ (derived) \\
+CoT/total median & 4{,}096.0 / 4{,}096.0 & 4{,}096.0 / 4{,}096.0 & --- (cap-pinned) \\
+Truncation rate & 61.11\% (11/18) & 61.11\% (11/18) & 0.0 pp \\
+Empty-CoT rate & 11.11\% (2/18) & 0.0\% & $+11.11$ pp \\
+Eval tokens/s (wall) & 30.3 (1{,}715.5 s) & 30.9 (2{,}054.5 s) & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Paired inference} (derived from the verified 18/18 per-problem
+concordance: 7 pass-both, 11 fail-both, 0 discordant pairs): $\Delta$ pass@1
+$= 0.0000$; exact two-sided McNemar $p = 1.0000$ (0 discordant pairs --- the
+test is uninformative at this $n$ precisely because the outcomes are
+identical); paired bootstrap 95\% CI is degenerate at $[0.0000;\ 0.0000]$,
+since every resample reproduces a zero difference. This degeneracy is a
+property of the censored fast gate, not evidence of a proven null effect at
+full budget.
+
+\begin{table}[t]
+\centering\small
+\caption{Per-tier breakdown of the F1b paired fast gate ($n=6$ per tier), with
+F1c per-tier CoT from Section~\ref{sec:f1c} for comparison. Pass@1 per tier is
+identical across F1b / F1c / Base L2 (all 18/18 per-problem concordant).}
+\label{tab:f1b-tiers}
+\begin{tabular}{lrrrr}
+\toprule
+Tier & pass@1 (all) & Base CoT & F1b CoT ($\Delta$) & F1c CoT ($\Delta$) \\
+\midrule
+easy & 1.0000 & 2{,}419.2 & 690.0 ($-71.5\%$) & 0.0 ($-100.0\%$) \\
+medium & 0.1667 & 4{,}012.7 & 3{,}800.5 ($-5.3\%$) & 3{,}751.3 ($-6.5\%$) \\
+hard & 0.0000 & 4{,}096.0 & 4{,}096.0 ($0.0\%$) & 4{,}096.0 ($0.0\%$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The supported narrow claims are: (a) on easy problems F1b preserves pass@1
+(6/6 both) while cutting mean CoT by 71.5\% (non-empty per-problem ratios
+0.35--0.65), including two spontaneous empty-CoT answers
+(\texttt{easy/long\_runs/0}: 0 vs.\ 2{,}393 CoT tokens;
+\texttt{easy/mod\_sum/0}: 0 vs.\ 2{,}929 --- both correct, neither truncated);
+(b) the single non-truncated medium pass (\texttt{avoid\_patterns}) is 35.4\%
+shorter with the same outcome (3{,}596 $\rightarrow$ 2{,}323 CoT tokens). The
+overall $-18.4\%$ is driven by easy + that one medium case; hard shows no
+measurable change. (Truncation per tier: easy 0\%/0\%; medium 83.33\% (5/6)
+both; hard 100\% (6/6) both. Empty-CoT per tier: easy 33.33\% (2/6) F1b vs 0\%
+Base; medium and hard 0\% in both. For F1c, easy-tier CoT is
+2{,}419.2 $\rightarrow$ 0.0 ($-100.0\%$, sign $p=0.031$), medium
+4{,}012.7 $\rightarrow$ 3{,}751.3 ($-6.5\%$), hard unchanged
+(4{,}096.0 $\rightarrow$ 4{,}096.0, 100\% truncated in both).)
+
+\textbf{CoT autopsy (what was actually cut).} Saved outputs contain only a
+1{,}000-char \texttt{cot\_preview} ($\approx$150 words) per non-empty row, so
+marker/repetition statistics describe the trace head only. In that head, F1b
+cut \textbf{no} hesitation markers: requested markers total Base 2 vs.\ F1b 4
+(smaller denominator for F1b; tiny counts, opposite sign to a ``less
+hesitation'' claim), repeated exact lines are 0 in both, and on the 11
+truncated medium/hard problems F1b is marginally \emph{more} 4-gram-duplicated
+(45 vs.\ 39 duplicate 4-grams; unique-word ratios 0.5815 vs.\ 0.5726). The
+measured cut is earlier termination on problems that finish, not visible
+hesitation removal. Loop-vs-budget on truncated problems is unresolved from a
+1{,}000-char head (Section~\ref{sec:limits}). A follow-up diagnostic ---
+re-running the identical 11 truncated problems at an 8{,}192 cap in both
+models with full CoT logged --- is specified but not yet run: \pending{}
+(diagnostic, not a headline gate).
+
+\begin{quote}
+\textbf{Mandatory caveat.} 11/18 problems truncate at the 4{,}096 cap in
+\emph{both} models (hard 6/6, medium 5/6; median CoT pinned at 4{,}096.0 in
+both). The 0.3889-vs-0.3889 tie and the $-71.5\%$ easy-tier figure are
+therefore a budget-censored fast-gate measurement, \textbf{not a publishable
+final result}. Final numbers require the 126-problem suite at
+\texttt{max\_new\_tokens=81920} plus LCB/SciCode under the same pairing
+(\pending{}, Section~\ref{sec:pending}); the OOD HE+/MBPP+ vLLM evaluation now
+exists for F1c and for the F1b-merged, guarded and structurally pruned arms
+(Section~\ref{sec:ood}; P6 DONE). For scale only (protocol not comparable): under \texttt{custom\_v3}
+(81{,}920 budget, 0\% truncation) base L2 scores pass@1 0.9127 with mean CoT
+10{,}460.
+\end{quote}
+
+\subsection{RQ3/RQ4 --- F1c paired fast gate and Move 37 phase-asymmetric routing}
+\label{sec:f1c}
+
+\textbf{F1c Dr.\ GRPO, 10-step training (s10) on L4} (init from F1b adapter;
+$L{=}2$ \texttt{per\_loop}; group 4; \texttt{max\_new\_tokens=2048};
+\texttt{lr=5e-6}; \texttt{kl\_beta=0.04}; length shaping as in
+Section~\ref{sec:f1cmethod}; dataset 40/40 usable; NVIDIA L4 22.03 GB).
+Summary (exact JSON fields): 10 optimizer steps, 48 rollouts generated, 2
+zero-variance groups skipped, 0 rollouts skipped as too-long, 6{,}196.32 s
+elapsed, peak VRAM 13.848 GB; per-step KL means range 0.000374--0.000858.
+First$\rightarrow$last pass rate (0.5 $\rightarrow$ 0.75) and mean passing
+tokens (320.5 $\rightarrow$ 558.0) are \textbf{not} paired improvements ---
+each step is a distinct task (Appendix~\ref{app:smoke}). A prior 2-step dry
+run (8 rollouts, 757.37 s, peak 10.343 GB) likewise exercised the pipeline
+only.
+
+\textbf{F1c paired fast gate} (\texttt{custom\_quick}, $n=18$, budget 4{,}096,
+$L2$, $T{=}1.0$, \texttt{top\_p=0.95}; F1c s10 merged vs.\ base L2; paired
+stats in \texttt{docs/status/PAIRED\_STATS.md}, source
+\texttt{results/eval\_out/f1c\_s10\_q18\_4k.json}): pass@1 $=0.3889$ (7/18),
+identical to base L2 and to F1b, with 18/18 per-problem concordant outcomes
+(7 pass-both, 11 fail-both, 0 discordant; exact McNemar $p=1.000$). Overall
+mean CoT falls 3{,}509.3 $\rightarrow$ 2{,}615.8 tokens ($-25.5\%$; paired
+difference 95\% CI $[-1{,}439.0,\ -370.9]$; sign $p=0.016$; $1.39\times$ wall
+speedup). By tier (Table~\ref{tab:f1b-tiers}): easy CoT
+2{,}419.2 $\rightarrow$ 0.0 ($-100.0\%$, sign $p=0.031$; 6/6 spontaneous
+empty-CoT, all correct, 74.2 mean total tokens, $-97.0\%$, $23.27\times$ wall
+speedup); medium CoT 4{,}012.7 $\rightarrow$ 3{,}751.3 ($-6.5\%$); hard
+unchanged (4{,}096.0 $\rightarrow$ 4{,}096.0, 100\% truncated in both).
+Empty-CoT rate rises 0.0\% $\rightarrow$ 33.3\% overall (all on easy).
+
+\begin{quote}
+\textbf{4K censoring caveat (applies to F1c exactly as to F1b).} 11/18
+problems truncate at the 4{,}096-token cap in both models (61.11\%; hard 6/6,
+medium 5/6), so the pass@1 tie and the medium/hard token figures are
+budget-censored fast-gate measurements, \textbf{not} uncensored capability
+claims. The verified claim is narrow: on easy problems F1c preserves pass@1
+while eliminating CoT entirely, and overall CoT falls $-25.5\%$ under this
+censored protocol.
+\end{quote}
+
+\begin{table}[t]
+\centering\small
+\caption{Move 37 phase-asymmetric routing (\texttt{L1}-think $\rightarrow$
+\texttt{L2}-code) on F1b (\texttt{results/eval\_out/move37\_f1b\_n6\_2k.json};
+$n=6$ built-in coding prompts, greedy, 2{,}048-token cap, \texttt{last\_loop}
+KV). This is a compute/throughput measurement on built-in prompts, not a
+functional accuracy gate: \pending{} functional OOD pass@1 on sandboxed
+\texttt{custom\_quick} remains outstanding, and no pass@1 claim is made for
+Move 37.}
+\label{tab:move37}
+\begin{tabular}{lrrr}
+\toprule
+Quantity & Pure L2 & Move 37 & Ratio \\
+\midrule
+Effective layers/token & 116.94 & 81.64 & $-30.2\%$ \\
+\texttt{l1\_exit} rate (think at $L{=}1$) & --- & 83.2\% & --- \\
+Decode (tok/s) & 5.85 & 8.31 & $1.42\times$ \\
+Wall time (s) & 194.16 & 149.05 & $1.30\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{F2 adaptive probe:} see Section~\ref{sec:negative} (refuted; no
+throughput or accuracy gain).
+
+\begin{figure}[t]
+\centering
+\figplaceholder{fig2_nothink_autopsy}{width=\linewidth}{}{}
+\caption{Premature-\texttt{nothink} autopsy: pass@1 by CoT-emission subgroup
+for F1b and F1c on HE+ and MBPP+ (Base L2 gate rows for reference), with the
+two-sided Fisher exact tests of Table~\ref{tab:nothink}.
+\textit{Placeholder: SVG source
+\texttt{../figures/fig2\_nothink\_autopsy.svg}; convert SVG$\to$PDF
+(Inkscape/rsvg-convert) before final compile.}}
+\label{fig:nothink}
+\end{figure}
+
+\subsection{RQ3 (OOD) --- six-arm EvalPlus Pareto via vLLM:
+premature-\texttt{nothink}, its F1b origin, and its guard}
+\label{sec:ood}
+
+\begin{table*}[t]
+\centering\small
+\caption{OOD EvalPlus~\cite{liu2023evalplus} via vLLM~\cite{kwon2023vllm}
+(PR \#60149): six arms (Base L2 gate rows, F1b merged, F1c s10, F1b+F3
+telegraphic prompt, F1c+end-of-think guard with minimum 16 think tokens
+[2-stage logit bias], F3-Structural-Clean SFT on the structural-pruned
+corpus), $L{=}2$ (\texttt{per\_loop}), official F0
+sampling ($T{=}1.0$, \texttt{top\_p=0.95}, \texttt{top\_k=0},
+\texttt{presence\_penalty=0.0}, seed 42), \texttt{max\_new\_tokens=16000},
+batch 4, on L4 (141.2 tok/s HE+, 178.4 tok/s MBPP+; sources
+\texttt{results/eval\_out/vllm\_ood\_f1c/\{he\_plus,mbpp\_plus\}\_summary.json}
+and \texttt{results/eval\_out/night1\_ablations/*\_summary.json};
+F1b+F3-Prompt was measured on HE+ only).
+Comparator: F0 Base L2 \emph{gate} rows (primary; the second HE+ Base row,
+\texttt{quick}, would give 0.9146 and $\Delta=-5.49$~pp --- the two Base HE+
+rows differ by 2 problems at $T{=}1.0$). No Base per-problem JSONL exists, so
+$\Delta$pass@1 is \textbf{unpaired and exact McNemar is N/A} --- discordant
+counts are not fabricated; batch differs (F1c 4 vs F0 8), a minor
+vLLM-numerics caveat at $T{=}1.0$; single seed (Section~\ref{sec:limits}).}
+\label{tab:ood}
+\begin{tabular}{llrrrrrrrr}
+\toprule
+Bench ($n$) & Arm & pass@1 & $\Delta$ pp & CoT mean & $\Delta$ CoT & Total mean & $\Delta$ total & trunc & empty-CoT \\
+\midrule
+HE+ (164) & Base L2 (gate) & 0.9024 (148/164) & --- & 5{,}315.6 & --- & 5{,}465.6 & --- & 0.00\% & N/A \\
+HE+ (164) & F1b merged & 0.8659 (142/164) & $-3.66$ & 1{,}010.8 & $-80.98\%$ & 1{,}259.2 & $-76.96\%$ ($4.34\times$) & 0.00\% & 43.90\% \\
+HE+ (164) & F1c s10 & 0.8598 (141/164) & $-4.27$ & 958.8 & $-81.96\%$ & 1{,}226.0 & $-77.57\%$ ($4.46\times$) & 0.00\% & 47.56\% \\
+HE+ (164) & F1b+F3-Prompt & 0.8841 (145/164) & $-1.83$ & 1{,}436.3 & $-72.98\%$ & 1{,}597.6 & $-70.77\%$ ($3.42\times$) & 0.00\% & 0.00\% \\
+HE+ (164) & \textbf{F1c+Think-Guard16} & \textbf{0.9146} (150/164) & $\mathbf{+1.22}$ & 2{,}044.0 & $-61.55\%$ & 2{,}219.9 & $-59.38\%$ ($2.46\times$) & 0.00\% & \textbf{0.00\%} \\
+HE+ (164) & F3-Structural-Clean & 0.8476 (139/164) & $-5.49$ & 1{,}014.3 & $-80.92\%$ & 1{,}171.6 & $-78.56\%$ ($4.67\times$) & 0.00\% & 0.00\% \\
+MBPP+ (378) & Base L2 (gate) & 0.7857 (297/378) & --- & 4{,}150.0 & --- & 4{,}216.0 & --- & 1.32\% (5/378) & N/A \\
+MBPP+ (378) & F1b merged & 0.7249 (274/378) & $-6.08$ & 940.1 & $-77.35\%$ & 1{,}071.6 & $-74.58\%$ ($3.93\times$) & 0.00\% & 40.48\% \\
+MBPP+ (378) & F1c s10 & 0.7222 (273/378) & $-6.35$ & 707.8 & $-82.95\%$ & 853.8 & $-79.75\%$ ($4.94\times$) & 0.00\% & 48.68\% \\
+MBPP+ (378) & F1b+F3-Prompt & \multicolumn{8}{c}{not run (HE+ only)} \\
+MBPP+ (378) & \textbf{F1c+Think-Guard16} & \textbf{0.7857} (297/378) & $\mathbf{0.00}$ & 1{,}697.4 & $-59.10\%$ & 1{,}767.2 & $-58.08\%$ ($2.39\times$) & 0.00\% & \textbf{0.00\%} \\
+MBPP+ (378) & F3-Structural-Clean & 0.7011 (265/378) & $-8.47$ & 860.0 & $-79.28\%$ & 934.2 & $-77.84\%$ ($4.51\times$) & 0.00\% & 0.00\% \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Exact deltas vs Base (gate rows; unpaired): F1b HE+ $-3.66$~pp ($-6$
+problems), MBPP+ $-6.08$~pp ($-23$); F1c HE+ $-4.27$~pp ($-7$), MBPP+
+$-6.35$~pp ($-24$); F1b+F3-Prompt HE+ $-1.83$~pp ($-3$); F1c+Think-Guard16
+HE+ $+1.22$~pp ($+2$), MBPP+ $0.00$~pp ($0$); F3-Structural-Clean HE+
+$-5.49$~pp ($-9$), MBPP+ $-8.47$~pp ($-32$). All pass@1 / CoT / total /
+empty-CoT values were cross-checked against the summary JSONs (and
+per-problem counts against
+\texttt{docs/status/AUTOFA\_NIGHT1\_F3\_COMPLETE\_2026-12-20.md});
+\texttt{empty\_cot} $\equiv$ zero CoT tokens. No cross-arm McNemar test is
+computed: Base per-problem rows do not exist.
+
+\begin{figure}[t]
+\centering
+\figplaceholder{fig1_ood_pareto_he_mbpp}{width=\linewidth}{}{}
+\caption{OOD Pareto: pass@1 vs.\ total tokens on HE+ and MBPP+ (Base L2 gate
+rows vs.\ F1c s10), with the premature-\texttt{nothink} split overlaid.
+\textit{Placeholder: SVG source
+\texttt{../figures/fig1\_ood\_pareto\_he\_mbpp.svg}; convert SVG$\to$PDF
+(Inkscape/rsvg-convert) before final compile.}}
+\label{fig:pareto}
+\end{figure}
+
+\textbf{Premature \texttt{nothink}: over-compression as a bimodal failure mode
+(key finding).} Splitting each arm's own outputs by whether it emitted any
+CoT (Table~\ref{tab:nothink}; within-arm, self-selected subgroups, not
+causal): the \textbf{median CoT of failing problems is 0
+tokens on both benchmarks} (passing medians 671 / 593); failures are bimodal
+--- a spike at zero CoT plus a long right tail when F1c thinks long and still
+fails --- not a uniform shortening; truncation is 0 in both groups, i.e., these
+are wrong direct answers, not budget cutoffs. Read honestly: Dr.\ GRPO
+length-RL (\texttt{len\_alpha=0.3}; Section~\ref{sec:f1cmethod}) appears to
+reward the inherited F1b \texttt{nothink} mode without a difficulty gate, so
+on OOD problems the model answers directly where it cannot distinguish easy
+from hard. \textbf{Conditional on emitting CoT, the compressed model exceeds
+Base L2 on both suites} (HE+ 93.02\% vs 90.24\% gate; MBPP+ 84.02\% vs
+78.57\%) at a fraction of Base's token budget --- but this is a self-selected
+subgroup (which problems trigger \texttt{nothink} is model-chosen), not a
+causal claim, and without Base per-problem outcomes the causal share of the
+$-4.27$/$-6.35$~pp attributable to \texttt{nothink} cannot be verified; the
+equal-difficulty excess-failure accounting in the autopsy ($\approx$11.6 /
+$\approx$44.6 excess problems) is an upper-bound heuristic. The discriminator
+between ``GRPO did it'' and ``F1b SFT already did it'' is now answered by the
+F1b-merged OOD ablation (P6 DONE): F1b alone shows the empty-CoT mode on both
+suites, so SFT, not only GRPO, installs it. The F1c-v2 inference-time guard
+(\texttt{\textless/think\textgreater} masked for the first 16 think tokens) was then run against the
+pre-registered bar: pass@1 within 1~pp of Base at $\ge$50\% total-token
+reduction and empty-CoT $\le$20\%. The guard meets the token and empty-CoT
+bars (0.00\% empty) and MBPP+ accuracy exactly; its HE+ accuracy is $+1.22$~pp
+above Base --- outside the $\pm1$~pp band on the favorable side --- so it
+clears the bar except for a positive overshoot on HE+.
+
+\begin{table*}[t]
+\centering\small
+\caption{Premature-\texttt{nothink} autopsy split: F1b's and F1c's own OOD
+outputs partitioned by whether they emitted any CoT (Fisher exact, 2-sided).}
+\label{tab:nothink}
+\begin{tabular}{lrrrrrr}
+\toprule
+Bench & Thinking $n$ & pass@1 & \texttt{nothink}/empty-CoT $n$ & pass@1 &
+Share of failures & Fisher $p$ (OR) \\
+\midrule
+HE+ (F1b) & 92 & 95.65\% (88/92) & 72 (43.90\%) & 75.00\% (54/72) &
+\textbf{81.8\%} (18/22) & $p=1.4\times10^{-4}$ \\
+HE+ (F1c) & 86 & \textbf{93.02\%} (80/86) & 78 (47.56\%) & 78.21\% (61/78) &
+\textbf{73.9\%} (17/23) & $p=0.0072$ (OR $=0.269$) \\
+MBPP+ (F1b) & 225 & 81.33\% (183/225) & 153 (40.48\%) & 59.48\% (91/153) &
+\textbf{59.6\%} (62/104) & $p=4.1\times10^{-6}$ \\
+MBPP+ (F1c) & 194 & \textbf{84.02\%} (163/194) & 184 (48.68\%) & 59.78\% (110/184) &
+\textbf{70.5\%} (74/105) & $p=1.7\times10^{-7}$ (OR $=0.283$) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+F1b+F3-Prompt, F1c+Think-Guard16 and F3-Structural-Clean have zero empty-CoT
+rows on every suite they were run on, so this split is undefined for them
+(their AutoFA Fisher tests are $p=1.0000$ with an empty \texttt{nothink} cell).
+
+\textbf{MaxxBench-style perturbation check}
+(\texttt{f1c\_perturb\_n12.json}; \texttt{custom\_quick}, $n=12$, cap
+8{,}192, L2, seed 42; whitespace / phrasing wrapper / heading reword):
+pass@1 $0.3333 \rightarrow 0.3333$ ($\Delta$pass@1 $=0.0$),
+\texttt{total\_mean\_ratio=0.9989}, \texttt{cot\_mean\_ratio=0.8914} --- no
+surface-overfit signal. \textbf{Caveat (load-bearing):} $n=12$ has essentially
+no power, only 4/12 pass, and the check is truncation-dominated (trunc
+$0.667 \rightarrow 0.583$ at the 8{,}192 cap vs 16{,}000 OOD); perturbed
+prompts were not stored, so per-problem overlap cannot be verified. This is
+``no evidence of benchmaxxing'', not proof of robustness.
+
+\begin{figure}[t]
+\centering
+\figplaceholder{fig3_f3_compression_funnel}{width=\linewidth}{}{}
+\caption{F3 compression funnel on the Dory 131K tokenizer: F1a baseline,
+lexical-only estimate, structural v1 and structural clean v2 think-token
+counts, with the verified callouts summarised in Appendix~\ref{app:f3}.
+\textit{Placeholder: SVG source
+\texttt{../figures/fig3\_f3\_compression\_funnel.svg}; convert SVG$\to$PDF
+(Inkscape/rsvg-convert) before final compile.}}
+\label{fig:f3funnel}
+\end{figure}
+
+\subsection{\pending{} registry --- what is not yet measured}
+\label{sec:pending}
+
+\begin{table*}[t]
+\centering\small
+\caption{Registry of measurements required before pending claims can be
+made. Nothing in this paper should be cited for these items.}
+\label{tab:pending}
+\begin{tabular}{lp{6.6cm}p{8.1cm}}
+\toprule
+ID & Pending measurement & Protocol required before the claim can be made \\
+\midrule
+P1 & Move 37 functional OOD pass@1 & Sandboxed \texttt{custom\_quick} pass@1
+for \texttt{L1}-think $\rightarrow$ \texttt{L2}-code vs.\ pure L2 at matched
+decoding (compute/throughput gain in Section~\ref{sec:f1c} is not an accuracy
+claim) \\
+P2 & Remaining OOD benches (HE+/MBPP+ contamination DONE/CLEAN) & LCB/SciCode
+paired F1b/F1c vs.\ base L2 on the production \texttt{vllm} backend with wall
+time / tok/s recorded. The prompt-level train-vs-EvalPlus contamination check
+is \textbf{DONE/CLEAN} (2026-12-16; Section~\ref{sec:protocol}): HE+ 0 exact /
+0 shared 13g / max 8g cont.\ 0.0405, MBPP+ 0 exact / 0 shared 13g / max 8g
+cont.\ 0.1667 numeric-only, 0 pairs $>$0.2, 0 true leaks among 20 generic
+\texttt{entry\_point} hits. F1c HE+/MBPP+ at 16k is \textbf{done}
+(Section~\ref{sec:ood}), unpaired vs Base gate rows \\
+P3 & Uncensored \texttt{custom\_quick} $n=126$ & 126-problem suite at
+\texttt{max\_new\_tokens=81920} (0\%-truncation protocol as in
+\texttt{custom\_v3}), paired per-tier pass@1 $\times$ tokens $\times$
+truncation for F1b/F1c vs.\ base L2 \\
+P4 & Adequately powered perturbation check (HE+/MBPP+ contamination part
+DONE/CLEAN) & Contamination part \textbf{DONE/CLEAN} (labelled P4 in
+\texttt{docs/status/CONTAMINATION\_AUDIT\_OOD\_2026-12-16.md};
+Section~\ref{sec:protocol}). Powered perturbation part \textbf{still pending}:
+the $n=12$ check (cap 8{,}192) shows $\Delta$pass@1 $=0.0$ but is
+truncation-dominated and near-powerless (Section~\ref{sec:ood}); a powered
+version ($n\ge126$, uncensored cap, perturbed prompts stored) is required
+before any robustness claim for the F1c empty-CoT behavior \\
+P5 & Truncation diagnostic & The 11 cap-truncated problems re-run at 8{,}192
+tokens, both models, full CoT logged --- separates ``needs more budget'' from
+``loops after char 1{,}000'' \\
+P6 & F1b-merged OOD ablation / F1c-v2 --- \textbf{DONE (2026-12-20)} &
+F1b merged on the identical HE+/MBPP+ vLLM protocol: empty-CoT 43.90\% /
+40.48\%, pass@1 0.8659 / 0.7249 (Section~\ref{sec:ood}), so premature
+\texttt{nothink} is not GRPO-specific. F1c-v2 inference-time end-of-think
+guard (min 16 think tokens): empty-CoT 0.00\%, pass@1 0.9146 / 0.7857, total
+$-59.38\%$ / $-58.08\%$. The \texttt{len\_alpha=0.1} retrain was not run; the
+guard variant was. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Completed since the previous revision (no longer pending): F1c s10 paired
+fast gate (Section~\ref{sec:f1c}); F1c OOD HE+/MBPP+ vLLM evaluation with
+premature-\texttt{nothink} attribution, custom-suite and HE+/MBPP+ OOD
+contamination audits (CLEAN, Section~\ref{sec:protocol}), and the $n=12$
+perturbation check (Sections~\ref{sec:protocol}, \ref{sec:ood}); Move 37
+compute/throughput measurement on built-in prompts (Section~\ref{sec:f1c},
+functional OOD pass@1 still P1); F2 direct probe --- refuted, not pending
+(Section~\ref{sec:negative}); P6 (F1b-merged OOD ablation and F1c-v2
+inference-time guard) DONE (Section~\ref{sec:ood}). Phase F3 0-CU foundation completed (no
+trained-generation claim): see Appendix~\ref{app:f3} for the F3 clean-corpus
+statistics (real Dory 131K tokenizer audit; lexical swaps save only 1.66\%
+combined; structural-telegraphic pruning cuts exact Dory tokens
+1{,}037{,}365 $\rightarrow$ 523{,}266, $-49.56\%$, answers bit-identical).
+Trained F3 generation remains outside P1--P6 and is not claimed here.
+
+\section{Negative Results and Ablations}
+\label{sec:negative}
+
+\subsection{Floodgates L1$\rightarrow$L2 parallel-mask drafter --- REJECTED}
+\label{sec:floodgates}
+
+Configuration: draft $K=8$ tokens with a shallow parallel $L{=}1$ pass, verify
+with $L{=}2$; $n=4$ problems, \texttt{max\_new\_tokens=256},
+\texttt{max\_seq\_len=1024} (JSON \texttt{config.steps=200}; a brief value of
+150 steps is superseded by the JSON).
+
+\begin{table}[t]
+\centering\small
+\caption{Floodgates bench (\texttt{checkpoints/floodgates\_dory\_k8/floodgates\_bench.json}).
+Per prompt, speedup spans 0.484--0.557$\times$ (acceptance 11.59--15.43\%;
+baseline $\approx$5.90--5.98 tok/s vs.\ Floodgates $\approx$2.86--3.31 tok/s).}
+\label{tab:floodgates}
+\begin{tabular}{lr}
+\toprule
+Field & Value \\
+\midrule
+Acceptance rate & 0.1387 (13.87\%) \\
+Accepted per verify & 1.0978 \\
+Decode speedup vs.\ baseline & 0.527$\times$ (reported as 0.53$\times$) \\
+Token match rate vs.\ baseline & 0.3291 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At 0.53$\times$ baseline speed the draft/verify cost is not repaid: the
+motivating $\approx$90.5\% agreement theory ($a\approx0.9$) did not materialize
+(13.87\% acceptance). Decision: \textbf{REJECTED}. No further Floodgates claim
+is made; any revival would need a draft-agreement mechanism, not more verify
+parallelism.
+
+\subsection{nGPT geodesic velocity gate --- REFUTED}
+\label{sec:geodesic}
+
+Hypothesis: cosine similarity between the latent entering a loop iteration,
+$h_{in}$, and the latent after the first loop, $h_{loop1}$, signals
+convergence and can gate early loop exit at zero extra sublayers. Measurement
+(Move 37 bench, modes \texttt{geodesic\_gate} /
+\texttt{l1\_think\_l2\_code}, gate evaluated on $\cos(h_{in}, h_{loop1})$):
+$\cos \approx 0.02$--$0.09$ (observed range across the measurement;
+\texttt{mean\_cos\_in\_l1} 0.036--0.038) --- the loop-1 update rotates the
+latent by roughly 85--89$^\circ$ ($\approx$87$^\circ$) from its input, i.e.,
+the representation is nearly orthogonal after one iteration throughout the
+measured range. There is no usable exit signal in this statistic. Decision:
+\textbf{REFUTED} as an early-exit gate. (Scope note: this refutes the specific
+$\cos(h_{in}, h_{loop1})$ gate; it does not refute all latent-geometry
+signals, but no alternative signal has been measured.)
+
+\subsection{F2 adaptive per-token direct probe --- REFUTED}
+\label{sec:f2probe}
+
+\textbf{F2 adaptive per-token direct probe (\texttt{lm\_head(h\_loop1)}, conf
+$=0.85$) --- REFUTED.} Configuration: $n=6$, greedy, 2{,}048-token cap, probe
+\texttt{direct} (\texttt{results/eval\_out/f2\_adaptive\_f1b\_n6\_2k.json}).
+Results: \texttt{direct\_top1\_agreement\_with\_final} $=0.0\%$, mean probe
+top-1 probability $0.330$ (adaptive row, 0.329572; 0.328 is the L2 row,
+0.328067), \texttt{l1\_exit\_rate} $= 0.0\%$, and $1.00\times$ speedup (every
+token escalates to $L2$; adaptive mode is token-identical to pure $L2$).
+Architectural finding: in Dory's 16-in / 40-rec / 16-out nGPT design,
+$h_{loop1}$ (latent immediately after the first recurrent pass, before the
+16-layer output block) is misaligned with \texttt{lm\_head}, which is trained
+to read the post-output-block latent. Applying \texttt{lm\_head} directly to
+$h_{loop1}$ therefore yields near-chance, final-disagreeing predictions ---
+zero-shot logit-lens early exit at the loop boundary is ruled out for this
+architecture; a usable probe would need to traverse (or be trained to predict)
+the output block.
+
+\begin{table}[t]
+\centering\small
+\caption{Negative results summary: the refuted inference-time mechanisms and
+the negative F3 pruning heuristic, with the measurements that killed them.}
+\label{tab:negative-summary}
+\begin{tabular}{p{2.9cm}p{4.6cm}l}
+\toprule
+Mechanism & Key measurement & Decision \\
+\midrule
+Floodgates ($K{=}8$ draft/verify) & 13.87\% acceptance; 0.527$\times$ decode
+speedup; 0.3291 token match & REJECTED \\
+nGPT geodesic velocity gate & $\cos(h_{in},h_{loop1})\approx$ 0.02--0.09
+(\texttt{mean\_cos\_in\_l1} 0.036--0.038) & REFUTED \\
+F2 direct probe (\texttt{lm\_head(h\_loop1)}, conf 0.85) & 0.0\% probe/final
+top-1 agreement; \texttt{l1\_exit\_rate} 0.0\%; $1.00\times$ speedup & REFUTED \\
+F3 structural pruning (training corpus) & $-49.56\%$ think tokens
+(1{,}037{,}365 $\rightarrow$ 523{,}266), answers bit-identical; OOD pass@1
+0.8476 / 0.7011 & NEGATIVE (not adopted) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{F3 heuristic language pruning as a training-data compressor --- NEGATIVE (no accuracy benefit)}
+\label{sec:f3negative}
+
+The F3 structural-telegraphic pruner rewrites only the think span (markdown
+code drafts, meta/hesitation/budget sentences, near-duplicates) and leaves the
+final answer bit-identical: 338/338 rows verified, exact Dory think tokens
+1{,}037{,}365 $\rightarrow$ 523{,}266 ($-49.56\%$), yielding a 260-row corpus
+with 0 empty-CoT (Section~\ref{sec:pending}, Appendix~\ref{app:f3}). As a
+data-selection result this is real. As an accuracy compressor it fails: the
+F3-Structural-Clean arm trained on the structural-pruned corpus scores HE+ 0.8476 (139/164) and
+MBPP+ 0.7011 (265/378) on the OOD protocol of Section~\ref{sec:ood}, i.e.
+$-5.49$ / $-8.47$~pp vs Base and $-1.83$ / $-2.38$~pp vs F1b, with 0.00\%
+empty-CoT and CoT 1{,}014.3 / 860.0 (total 1{,}171.6 / 934.2, $4.67\times$ /
+$4.51\times$). Its zero empty-CoT is the one clear behavioral gain (it never
+collapses to \texttt{nothink}), but its MBPP+ pass@1 is the lowest of the six
+arms. Decision: \textbf{NOT ADOPTED} as an accuracy compressor. The $-49.56\%$
+corpus reduction is a tokenizer-level fact, not an OOD-quality claim; no
+statistical test is computed because Base per-problem rows do not exist.
+
+\subsection{What the F1b autopsy also refuses to claim}
+
+For completeness, three tempting claims are explicitly \emph{not} supported by
+the saved F1b/base outputs and are excluded from this draft's conclusions:
+(i) hesitation-marker reduction (Base 2 vs.\ F1b 4 markers in the observable
+head --- opposite sign, tiny counts); (ii) a loop cure on hard problems
+(truncation set identical, all 11 pinned at 4{,}096/4{,}096); (iii) any
+hard-tier benefit (pass@1 0.0000 in both models, $n=6$).
+
+\section{Limitations and Threats to Validity}
+\label{sec:limits}
+
+\begin{enumerate}
+\item \textbf{4096-token gate censoring (load-bearing).} The F1b fast gate
+caps generation at 4{,}096 tokens: 11/18 problems truncate in both models
+(61.11\%; hard 6/6, medium 5/6), medians are cap-pinned at 4{,}096.0, and all
+11 truncated problems fail in both models. Pass@1 and mean-token comparisons
+on medium/hard are therefore censored measurements, not capability
+comparisons. Easy-tier savings dominate the overall mean; means must always be
+reported per tier and conditional on pass.
+\item \textbf{Small fast gate; unpaired OOD deltas.} $n=18$ (6 per tier) with
+0 discordant pairs: the McNemar test is uninformative ($p=1.0000$) and the
+bootstrap CI degenerates to $[0,0]$. The OOD HE+/MBPP+ comparison
+(Section~\ref{sec:ood}) is likewise unpaired --- no Base per-problem rows
+exist, so no McNemar statistic can be computed --- and is single-seed at
+$T{=}1.0$ (the two Base HE+ rows already span 1.22~pp; batch 4 vs 8).
+Publishable final claims still require the full 126-problem suite at 81{,}920
+tokens and LCB/SciCode, paired, on the production \texttt{vllm} backend
+(\pending{} P2--P3). The fast gate exists for pipeline/regime checks, not
+for headline numbers. HE+/MBPP+ prompt-level contamination is DONE/CLEAN
+(2026-12-16 OOD audit; Section~\ref{sec:protocol}), and the $n=12$ perturbation
+check is truncation-dominated and near-powerless (Section~\ref{sec:ood}).
+\item \textbf{Partial CoT observability.} Only a 1{,}000-char
+\texttt{cot\_preview} is saved per row; marker, repetition, and looping claims
+beyond the head are unobservable in current artifacts. Full-CoT (or
+tail-window repetition detector) logging is required before any loop-breaking
+claim (P5).
+\item \textbf{No item-level data for \texttt{custom\_v3}.} The cleanest loop
+comparison (0\% truncation) survives only as aggregates + at-budget curves;
+its pooled median is the mean of stratum medians, and its L2$-$L1 gap carries
+no $p$-value. Paired inference for the loop axis rests on LCB v6 quick /
+HumanEval+ only, whose generation caps (16k) censor the iso-compute curves
+beyond the marked clamping points; claims are confined to all-unclamped
+regions.
+\item \textbf{Scorer-history caveat.} The F0 LCB path was scored before a
+sandbox fix (an exit-code-0 acceptance bug) that can only inflate LCB pass
+rates; orderings are preserved, absolute LCB levels are upper bounds, and no
+rescoring was performed.
+\item \textbf{Mixed hardware/precision in F1a.} A100 BF16 results are unioned
+with lab INT8 (RTX 2060 SUPER) shards for solved sets (40 of 251
+\texttt{nothink} solves, and the lab's 49-problem \texttt{efficient} subset at
+100\% solved, are selection/hardware-confounded). Token statistics are taken
+from A100 files only. F1a stage coverage is also unequal
+(\texttt{antitrunc\_12k}: 18/176 planned; \texttt{antitrunc\_20k}: 1/161), so
+339/500 is a collection-limited floor, not a capability ceiling; and F1a modes
+ran on different problem subsets, so no cross-mode paired test exists.
+\item \textbf{Fast gates are not uncensored gates, and throughput is not
+accuracy.} The F1c 10-step training run itself (10 distinct tasks, unpaired
+first$\rightarrow$last) remains a pipeline exercise; the F1c fast-gate claim
+rests on its paired gate, which is 4K-censored (item 1), and its OOD claim on
+the unpaired, single-seed vLLM evaluation (Section~\ref{sec:ood}, item 2) ---
+including the premature-\texttt{nothink} attribution, which is observational
+(self-selected subgroup), though the F1b-merged ablation (P6, DONE) now shows
+that F1b alone installs the mode and the guard result remains single-seed and
+unpaired. Move 37's built-in-prompt measurement supports a
+compute/throughput claim only; functional OOD pass@1 is \pending{} (P1). F2's
+direct probe is refuted outright (Section~\ref{sec:f2probe}), not merely
+unproven.
+\item \textbf{Single-model, single-family scope.} All training uses TACO
+problems and one 4B checkpoint; loop-routing and length-RL conclusions may not
+transfer across scales, tokenizers, or looped architectures. The
+effective-layer compute proxy (36/56/96) is validated against measured latency
+on this model only.
+\end{enumerate}
+
+\section{Conclusion}
+
+On the loop axis, depth pays once (L1$\rightarrow$L2 at equal tokens: $+8.0$~pp
+on LCB v6 quick, McNemar $p=0.0015$, 95\% CI $[+0.035, +0.130]$; $+6.3$~pp on
+the uncensored \texttt{custom\_v3}) and not again (L2$\rightarrow$L4: null at
+$+71\%$ compute), while at equal compute the shallowest configuration wins
+throughout the measurable range --- extra loops currently buy accuracy only
+when tokens, not FLOPs, are the currency, and they do not shorten CoT. On the
+CoT-length axis, cascade self-distillation plus LoRA SFT (F1b) compresses
+generation exactly where compression is safe: easy problems terminate far
+earlier ($-71.5\%$ mean CoT, pass@1 unchanged, including two correct empty-CoT
+answers), with no measurable effect where the 4{,}096-token gate censors both
+models. Dr.\ GRPO length-RL (F1c s10) extends this on the same censored gate
+--- pass@1 unchanged (0.3889, 18/18 concordant), easy-tier CoT eliminated
+entirely (6/6 empty-CoT, $-100\%$), overall CoT $-25.5\%$ --- and on
+uncensored OOD EvalPlus buys $4.46\times$ (HE+) / $4.94\times$ (MBPP+)
+total-token reduction for $-4.27$ / $-6.35$~pp, a loss concentrated not in
+general compression but in a bimodal premature-\texttt{nothink} mode (73.9\% /
+70.5\% of failures at zero CoT; conditional on thinking, F1c exceeds Base on
+both suites). The six-arm OOD sweep attributes that mode to F1b SFT itself
+(F1b empty-CoT 43.90\% / 40.48\%), and a 16-token end-of-think guard removes
+it, restoring Base accuracy (HE+ $+1.22$~pp, MBPP+ $0.00$~pp) at
+$2.46\times$ / $2.39\times$ total-token reduction; heuristic F3 structural
+pruning, by contrast, is a documented negative (0.8476 / 0.7011). Move 37
+routing cuts effective layers/token by 30.2\% at
+$1.42\times$ decode throughput on built-in prompts, pending functional OOD
+pass@1. Three inference-time mechanisms (parallel-mask drafting at
+$0.53\times$ with 13.87\% acceptance; a geodesic exit gate at $\cos\approx$
+0.02--0.09 observed range, \texttt{mean\_cos\_in\_l1} 0.036--0.038; zero-shot
+direct logit-lens exit at 0.0\% probe/final agreement) are refuted and removed
+from the design space. The decisive remaining experiments --- Move 37
+functional OOD pass@1 (P1), the remaining LCB/SciCode OOD benches (P2;
+HE+/MBPP+ contamination audit DONE/CLEAN, Section~\ref{sec:protocol}), the
+uncensored $n=126$ suite (P3), a powered perturbation check (P4) --- are enumerated as
+\pending{} in Section~\ref{sec:pending} and remain to be run before any final
+compression claim is published.
+
+\appendix
+
+\section{F1c 10-step smoke run}
+\label{app:smoke}
+
+Exact per-step JSON values; distinct task per step --- \textbf{not paired}.
+
+\begin{table*}[t]
+\centering\small
+\caption{F1c s10 per-step metrics (each step is a distinct task; the
+first$\rightarrow$last pass-rate and passing-token changes are pipeline
+exercise, not paired improvements). Dry run (2 steps, 8 rollouts,
+\texttt{max\_new\_tokens=4096}, 60/60 usable): elapsed 757.37 s, peak VRAM
+10.343 GB, pass rate 0.5 $\rightarrow$ 0.75, passing tokens
+1084.0 $\rightarrow$ 240.3 --- pipeline exercise only.}
+\label{tab:f1c-steps}
+\begin{tabular}{rlrrrrrrr}
+\toprule
+Step & Task & Pass rate & Mean reward & Passing tok & Total tok & Loss & KL mean & Peak VRAM (GB) \\
+\midrule
+1 & \texttt{taco/3610} & 0.5 & 0.626526 & 320.5 & 1184.0 & $-0.058453$ & 0.000546 & 10.136 \\
+2 & \texttt{taco/1024} & 0.5 & 0.505760 & 1107.0 & 1537.5 & $-0.052025$ & 0.000595 & 13.848 \\
+3 & \texttt{taco/6420} & 0.5 & 0.626160 & 325.5 & 748.0 & $-0.010347$ & 0.000573 & 13.848 \\
+4 & \texttt{taco/3778} & 0.75 & 0.883862 & 593.0 & 956.2 & $-0.063013$ & 0.000584 & 13.848 \\
+5 & \texttt{taco/5229} & 0.25 & 0.266218 & 993.0 & 1784.0 & $-0.068150$ & 0.000822 & 13.848 \\
+6 & \texttt{taco/682} & 1.0 & 1.121925 & 777.0 & 777.0 & $-0.024171$ & 0.000565 & 13.848 \\
+7 & \texttt{taco/3665} & 1.0 & 1.252026 & 327.5 & 327.5 & $-0.000512$ & 0.000374 & 13.848 \\
+8 & \texttt{taco/5245} & 0.5 & 0.610024 & 526.5 & 1287.2 & $-0.058698$ & 0.000858 & 13.848 \\
+9 & \texttt{taco/98} & 0.25 & 0.315222 & 267.0 & 675.8 & $-0.002500$ & 0.000802 & 13.848 \\
+10 & \texttt{taco/377} & 0.75 & 0.906818 & 558.0 & 521.2 & $0.024115$ & 0.000480 & 13.848 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Reproduction anchors}
+\label{app:repro}
+
+\begin{itemize}
+\item Loop-axis paired tests: recomputed from item-level \texttt{eval\_cache/}
+files by \texttt{scripts/analyze\_e1\_e4\_zero\_cu.py} (exact McNemar;
+20{,}000-resample paired bootstrap, seed 42).
+\item F1a/F1b numbers: \texttt{data/f1a/stats\_339.json};
+\texttt{checkpoints/f1b\_lora\_r16\_a100\_8k/train\_metrics.json}.
+\item F1b paired gate: \texttt{results/eval\_out/f1b\_a100\_8k\_q18\_4k.json}
+vs.\ \texttt{results/eval\_out/base\_l2\_q18\_4k.json} (plus \texttt{.jsonl}
+per-problem join on \texttt{task\_id}, 18/18 matched).
+\item F1c smoke: \texttt{checkpoints/f1c\_lora\_r16\_s10/grpo\_metrics.json};
+\texttt{results/f1c\_dryrun\_metrics.json}.
+\item Floodgates: \texttt{checkpoints/floodgates\_dory\_k8/floodgates\_bench.json}.
+\item F1c paired gate: \texttt{results/eval\_out/f1c\_s10\_q18\_4k.json}
+(vs.\ base L2 \texttt{results/eval\_out/base\_l2\_q18\_4k.jsonl}); paired
+stats \texttt{docs/status/PAIRED\_STATS.md}.
+\item Move 37 method/results: \texttt{results/eval\_out/move37\_f1b\_n6\_2k.json}
+(built-in prompts; functional OOD pass@1 \pending{}, P1).
+\item F2 adaptive direct probe:
+\texttt{results/eval\_out/f2\_adaptive\_f1b\_n6\_2k.json} (refuted,
+Section~\ref{sec:f2probe}).
+\item F1c OOD vLLM evaluation:
+\texttt{results/eval\_out/vllm\_ood\_f1c/he\_plus\_summary.json},
+\texttt{mbpp\_plus\_summary.json}, \texttt{f1c\_perturb\_n12.json}; autopsy
+\texttt{docs/status/OOD\_AUTOPSY\_F1C\_2026-12-16.md} (Section~\ref{sec:ood}).
+\item Six-arm OOD sweep (2026-12-20):
+\texttt{results/eval\_out/night1\_ablations/\{f1b\_ood\_he\_plus,f1b\_ood\_mbpp\_plus,f3\_struct\_ood\_he\_plus,f3\_struct\_ood\_mbpp\_plus,f1c\_guard16\_he\_plus,f1c\_guard16\_mbpp\_plus,f1b\_f3prompt\_he\_plus\}\_summary.json};
+per-failure autopsy
+\texttt{docs/status/AUTOFA\_NIGHT1\_F3\_COMPLETE\_2026-12-20.md}
+(Section~\ref{sec:ood}).
+\item Contamination audits:
+\texttt{docs/status/CONTAMINATION\_AUDIT\_2026-12-16.md} (custom suites) and
+\texttt{docs/status/CONTAMINATION\_AUDIT\_OOD\_2026-12-16.md} (HE+/MBPP+,
+CLEAN) (Sections~\ref{sec:protocol}, \ref{sec:pending} P2/P4).
+\item Phase F3 0-CU foundation:
+\texttt{docs/status/F3\_TOKENIZER\_AUDIT\_2026-12-16.md};
+\texttt{scripts/build\_f3\_structural\_sft.py} $\rightarrow$
+\texttt{data/f3/f3\_structural\_noempty\_260.jsonl} +
+\texttt{data/f3/stats\_f3\_noempty.json} (Appendix~\ref{app:f3});
+\texttt{docs/f3/f3\_dsl\_v1.gbnf}; \texttt{lib/f3\_dsl.py};
+\texttt{tests/test\_f3\_dsl.py} (17/17 PASS).
+\item HF decode optimizations: \texttt{lib/dory.py}, \texttt{lib/gen.py}.
+\end{itemize}
+
+\section{F3 clean-corpus statistics (0-CU foundation; no trained-generation claim)}
+\label{app:f3}
+
+\begin{table}[t]
+\centering\small
+\caption{Phase F3 0-CU foundation
+(\texttt{docs/status/F3\_TOKENIZER\_AUDIT\_2026-12-16.md};
+\texttt{data/f3/stats\_f3\_noempty.json}). Data-selection stage only: no
+trained F3 model exists, so these numbers support no generation claim.}
+\label{tab:f3}
+\begin{tabular}{lr}
+\toprule
+Quantity & Value \\
+\midrule
+Real Dory 131K tokenizer audit: traces / think tokens & 338 / 1{,}037{,}365 \\
+Lexical swaps alone (combined saving) & 1.66\% (14 intuitive rules \\
+ & rejected by BPE; not applied) \\
+Structural-telegraphic pruning (Dory tokens) & 1{,}037{,}365 $\rightarrow$ \\
+ & 523{,}266 ($-49.56\%$) \\
+Fenced code drafts stripped (markdown code-fence blocks) & 747 \\
+Answers bit-identical & 338/338 (260/260 in \\
+ & \texttt{f3\_structural\_noempty\_260.jsonl}; \\
+ & 260 rows, 0 empty-CoT) \\
+GBNF grammar / parser / reverse parser & \texttt{f3\_dsl\_v1.gbnf} / \\
+ & \texttt{lib/f3\_dsl.py} \\
+Unit tests & 17/17 PASS \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{F4 Spherical Coconut: compute accounting (design-only, 0 CU)}
+\label{app:f4}
+
+F4 (Spherical Coconut over Dory's nGPT latent
+space~\cite{hao2024coconut,loshchilov2024ngpt}) is \textbf{design-only}: no
+training, no GPU run, no quality claim. All numbers below are accounting
+under stated workload assumptions (\texttt{docs/f4/F4\_SPHERICAL\_COCONUT\_SPEC.md}),
+exactly like the F3 estimator; no number from the calculator may be cited as a
+result.
+
+\begin{table*}[t]
+\centering\small
+\caption{F4 compute accounting (exact; reproduced by
+\texttt{scripts/f4\_spherical\_coconut\_proto.py --analyze-compute}). Pair =
+one attention sublayer (28{,}835{,}840 params: q4096, kv1024$\times$3, o4096
+@ h2560) + one MLP sublayer (55{,}050{,}240) $=$ 83{,}886{,}080; matmul FLOPs
+$= 2\times$ params touched (norms/gates/softmax excluded; causal QK/AV added
+separately by the calculator).}
+\label{tab:f4}
+\begin{tabular}{lrrr}
+\toprule
+Quantity & $L{=}1$ & $L{=}2$ & $L{=}4$ \\
+\midrule
+Sublayers per position $S(L) = 32 + 40L$ & 72 & 112 & 192 \\
+Matmul GFLOP/position $M(L) = 2\,(16+20L)\cdot 83{,}886{,}080/10^{9}$ & 6.04 & 9.40 & 16.11 \\
+Feedback from $h_{out}$ (post-output block): $32+40L$ sublayers/latent step & 72 & 112 & 192 \\
+Feedback from $h_{rec}$ (last recurrent state): $16+40L$ (savings vs.\ $h_{out}$) & 56 ($-22.2\%$) & 96 ($-14.3\%$) & --- \\
+Vertical L2$\rightarrow$L4 & \multicolumn{3}{l}{$+40$ sublayers/position, $+6.71$ GFLOP/position, $+0$ new positions} \\
+Coconut episode (fixed $K$) cost & \multicolumn{3}{l}{$(K+2)\cdot S(L)$ [bot $+\ K$ latent $+$ eot positions]} \\
+Net vs.\ keeping $r$ visible think tokens at same $L$ & \multicolumn{3}{l}{$\Delta = (K+2-r)\cdot S(L)$; break-even $K+2 = r$} \\
+\texttt{lm\_head} cost & \multicolumn{3}{l}{0.671 GFLOP per \emph{visible generated} position only; latent steps pay 0} \\
+KV cache bytes (bf16), per attention slot per position & \multicolumn{3}{l}{$4096$ B; $\mathrm{bytes}(T,L) = 4096\cdot[\mathrm{full}\cdot T + \mathrm{sliding}\cdot\min(T,1024)]$} \\
+KV modes & \multicolumn{3}{l}{\texttt{per\_loop} (recurrent slots $\times L$; L4 physical KV $>$ L2) vs.\ \texttt{last\_loop} (flat in $L$)} \\
+$W_{lat}$ spherical feedback & \multicolumn{3}{l}{$z_{i+1} = \mathrm{scale}\cdot\mathrm{justnorm}(W_{lat}\cdot\mathrm{justnorm}(z_i))$; $W_{lat}\in\mathbb{R}^{2560\times2560}$, 6.55M params} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Key F4 design facts (all pre-registered, no measurements): feedback-point
+choice --- primary arm $h_{out}$ (lm\_head-aligned); the $h_{rec}$ arm is
+demonstrably \emph{not} in lm\_head/embedding-readable geometry without
+training (F2 precedent: 0.0\% top-1 concordance, \texttt{mean\_cos\_in\_l1}
+0.036--0.038). A learned early exit is out of scope: it is precisely the F1c
+premature-\texttt{nothink} failure ($\approx$48\% empty-CoT, 70.5--73.9\% of
+OOD failures). Curriculum: Stage 0 teacher $=$ F3-clean SFT
+($-49.56\%$ think tokens, answers bit-identical, no empty-CoT); latent
+replacement is defined on parsed DSL blocks. Gate bar (mirrors F1c-v2):
+$\le$1~pp of F3-clean pass@1 overall and per level, $\ge$30\% fewer total
+evaluated positions (visible+latent), empty-CoT $\le$20\%, truncation/
+extraction-failure $\le$ F3 rates. Verdict: feasible to \emph{prototype} at
+0 CU; training is a \textbf{conditional GO} only after (a) an F3-clean
+checkpoint exists, (b) the zero-latent/geometry/KV-mode/trainability gates
+pass, and (c) the ``F1--F3 saturate'' condition is met. Condition (a) is now
+met in the weak sense that an F3-Structural-Clean OOD arm exists
+(Section~\ref{sec:ood}); (b) and (c) remain unmeasured.
+
+\section{F5 vocabulary pruning audit (CPU-only, 0 CU)}
+\label{app:f5}
+
+All numbers measured with Dory's real tokenizer (131{,}072 vocab; 269{,}443
+BPE merges; untied embeddings and \texttt{lm\_head}, each $V\times H =
+335{,}544{,}320$ params, plus 131{,}072 per-token \texttt{logit\_scale}
+params); no model weights were loaded (\texttt{docs/status/F5\_VOCAB\_AUDIT\_2026-12-16.md}).
+Selection is a function of the TRAIN counter, mandatory set, and ASCII set
+only; OOD is a held-out coverage check (anti-peek protocol --- zero
+benchmaxxing). Mandatory kept set: 1{,}256 ids (1{,}000 added tokens $\cup$
+256 single-byte tokens; the 256 bytes guarantee string coverage because
+\texttt{byte\_fallback=False}).
+
+\begin{table}[t]
+\centering\small
+\caption{Vocabulary classification (all 131{,}072 tokens). Non-ASCII scripts
+(top 15, by first non-ASCII char): LATIN 9{,}994; ARABIC 9{,}347; CYRILLIC
+7{,}684; HANGUL 4{,}406; CJK 3{,}544; DEVANAGARI 1{,}552; GREEK 1{,}503;
+ARMENIAN 1{,}096; HEBREW 962; TELUGU 899; HIRAGANA 859; BENGALI 820; THAI
+563; KANNADA 556; KATAKANA 538; other lumped 3{,}458.}
+\label{tab:f5-class}
+\begin{tabular}{lrr}
+\toprule
+Category & ids & share \\
+\midrule
+added\_tokens & 1{,}000 & 0.76\% \\
+single\_byte\_tokens & 256 & 0.20\% \\
+ascii\_python\_safe & 80{,}728 & 61.59\% \\
+invalid\_utf8\_byte\_fragments & 1{,}307 & 1.00\% \\
+non\_ascii & 47{,}781 & 36.45\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[t]
+\centering\small
+\caption{F5 candidate coverage (no BPE re-merge fallback). Train pool:
+deduplicated 1{,}359 unique texts / 1{,}901{,}849 occurrences / 14{,}509
+unique ids. OOD combined: EvalPlus (prompt $+$ prompt+canonical) and
+\texttt{custom\_bench} quick prompts: 94{,}829 occurrences, 3{,}610 unique
+ids (794 unique ids never seen in train). Fallback inflation is an
+upper-bound-style merge-tree decomposition estimate, not an exact pruned
+re-encode.}
+\label{tab:f5-coverage}
+\begin{tabular}{rrrrrrrrr}
+\toprule
+Kept $K$ & Train occ.\ cov. & OOD comb.\ occ.\ cov. & OOD comb.\ unique &
+EvalPlus (p+c) occ. & EvalPlus prompt occ. & Custom occ. & OOD prompt-only & Fallback infl. \\
+\midrule
+16{,}384 & 100.000\% & 95.621\% & 80.194\% & 94.635\% & 93.616\% & 98.038\% & 95.361\% & $+4.60\%$ \\
+32{,}768 & 100.000\% & 98.245\% & 89.501\% & 98.085\% & 98.023\% & 98.639\% & 98.266\% & $+1.77\%$ \\
+49{,}152 & 100.000\% & 99.312\% & 94.238\% & 99.191\% & 99.169\% & 99.610\% & 99.343\% & $+0.69\%$ \\
+65{,}536 & 100.000\% & 99.727\% & 97.285\% & 99.697\% & 99.722\% & 99.800\% & 99.753\% & $+0.27\%$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering\small
+\caption{F5 parameters, VRAM, and decode compute (exact, untied embeddings).
+Removing $R = V - K$ rows removes $2\cdot R\cdot H$ matrix params
+(embeddings $+$ lm\_head) and $R$ scale params ($\le$ 114{,}688 params,
+excluded from the columns below and $<$0.2 MiB at BF16 --- stated, not
+hidden). Decode MACs per token at L2: backbone $=$ 5{,}138{,}022{,}400
+MACs/token; original lm\_head $=$ 335{,}544{,}320 MACs/token (6.13\% of total
+decode MACs).}
+\label{tab:f5-vram}
+\begin{tabular}{rrrrrrrrr}
+\toprule
+$K$ & Params removed & logit\_scale & VRAM BF16 & VRAM INT8 & VRAM INT4 & lm\_head MACs saved & \% of total L2 decode MACs & lm\_head share after \\
+\midrule
+16{,}384 & 587{,}202{,}560 & 114{,}688 & 1.094 GiB & 0.547 GiB & 0.273 GiB & 293{,}601{,}280 & 5.36\% & 0.81\% \\
+32{,}768 & 503{,}316{,}480 & 98{,}304 & 0.938 GiB & 0.469 GiB & 0.234 GiB & 251{,}658{,}240 & 4.60\% & 1.61\% \\
+49{,}152 & 419{,}430{,}400 & 81{,}920 & 0.781 GiB & 0.391 GiB & 0.195 GiB & 209{,}715{,}200 & 3.83\% & 2.39\% \\
+65{,}536 & 335{,}544{,}320 & 65{,}536 & 0.625 GiB & 0.312 GiB & 0.156 GiB & 167{,}772{,}160 & 3.07\% & 3.16\% \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Key facts (from the audit, kept verbatim in spirit): (i) at $K=16{,}384$ the
+kept set already contains \textbf{every train-positive id} (train occurrence
+coverage 100.000\%, unique recall 100.00\%); any $K >$16k therefore buys
+unseen-text ASCII words, not train coverage, and its OOD gain is the honest,
+held-out price of that insurance. (ii) Kept sets are frequency-selected and
+are \textbf{NOT merge-closed}: kept merge-result tokens with at least one
+fully-kept split (formable) are 13{,}727 (90.7\%) at 16{,}384, 31{,}123
+(98.8\%) at 32{,}768, 47{,}609 (99.4\%) at 49{,}152, and 64{,}006 (99.6\%) at
+65{,}536; shipping a pruned vocab requires the spec's merge remap with byte
+fallback. Keeping the full ancestor closure instead would blow every budget
+(closure sizes 25{,}175 / 41{,}115 / 56{,}013 / 69{,}812). (iii) Even the 64k
+cut removes only $\approx$3.1\% of per-token decode matmul MACs --- lm\_head
+is not the bottleneck of a 112-sublayer looped decode; the win is memory
+(weights $+$ logits buffer), not step time. Any speed claim must be
+re-measured, and fallback token inflation eats part of it. (iv) Caveats:
+coverage is token-ID coverage under the original tokenizer (a pruned BPE can
+still encode any string via the 256 byte tokens; coverage $<$100\% means
+different, usually longer tokenizations); the train pool (1.9M tokens after
+dedup) is not Dory's pretraining distribution --- coverage on local OOD does
+not license pruning for unseen domains, hence the generation gate in the
+spec, not a coverage gate; VRAM columns are matrix-weight bytes at the stated
+precision; MACs exclude attention-score FLOPs, norms/slerp, and embedding
+lookup. (v) F1c OOD generation files are textless (164 / 378 rows;
+$\Sigma$ CoT 157{,}247 / 267{,}543; $\Sigma$ total 201{,}068 / 322{,}720) and
+contribute \emph{no token ids} to any coverage denominator --- inventing ids
+from counts would be fabrication.
+
+\section*{Evidence provenance}
+\label{app:provenance}
+
+This paper scaffold synthesizes only:
+\texttt{docs/status/MEGAZORD\_LEDGER\_2026-12-15.md},
+\texttt{docs/status/F1B\_COT\_AUTOPSY\_2026-12-15.md},
+\texttt{docs/status/E1\_E4\_ZERO\_CU\_2026-12-14.md},
+\texttt{docs/status/STATUS\_2026-11-30.md} (lab collection context: 339/500
+F1a solved at that date; INT8 lab shards are data-generation/operational
+validation only, final gates on A100 BF16),
+\texttt{docs/status/OOD\_AUTOPSY\_F1C\_2026-12-16.md},
+\texttt{docs/status/CONTAMINATION\_AUDIT\_2026-12-16.md},
+\texttt{docs/status/F3\_TOKENIZER\_AUDIT\_2026-12-16.md} (Phase F3 0-CU
+foundation only, Section~\ref{sec:pending}),
+\texttt{docs/status/AUTOFA\_NIGHT1\_F3\_COMPLETE\_2026-12-20.md}, and
+\texttt{docs/status/F5\_VOCAB\_AUDIT\_2026-12-16.md}
+(Appendix~\ref{app:f5}), with the F1c OOD summary/perturbation JSONs under
+\texttt{results/eval\_out/vllm\_ood\_f1c/} and the six-arm OOD summaries under
+\texttt{results/eval\_out/night1\_ablations/}. Derived percentages are computed
+from the published means in those ledgers and labeled ``(derived)'' where they
+appear. No external literature numbers are introduced.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

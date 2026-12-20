@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="760" viewBox="0 0 1400 760" role="img" aria-labelledby="figtitle figdesc">
+  <title id="figtitle">Figure 4. Orthogonal compression axes: F4 GFLOP/problem accounting and F5 vocab pruning</title>
+  <desc id="figdesc">Left panel: matmul GFLOP/problem for Vertical L4, F1c, F3-clean, Coconut-L2 and Coconut-L1 from the F4 spec's cost equations (design-only accounting). Right panel: F5 VRAM saved in GiB at BF16 and INT8 versus OOD token coverage across K=16K/32K/49K/65K/131K.</desc>
+  <rect x="0" y="0" width="1400" height="760" fill="#FFFFFF"/>
+  <text x="40" y="40" font-family="Helvetica, Arial, sans-serif" font-size="19" fill="#1A1A1A" text-anchor="start" font-weight="bold">Figure 4 — Orthogonal axes: compute accounting and vocab pruning</text>
+  <text x="40" y="64" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#555555" text-anchor="start" font-weight="normal">F4 §2 cost equations (design-only, 0 CU)  ·  F5 §3–§4 exact vocab-pruning audit (untied embeddings, real 131,072-id tokenizer)</text>
+  <text x="70" y="100" font-family="Helvetica, Arial, sans-serif" font-size="13.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">A · GFLOP / problem across compression axes</text>
+  <text x="760" y="100" font-family="Helvetica, Arial, sans-serif" font-size="13.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">B · VRAM savings vs OOD token coverage</text>
+  <line x1="720" y1="120" x2="720" y2="660" stroke="#E5E5E5" stroke-width="1.2"/>
+  <line x1="250" y1="140" x2="250" y2="510" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="250" y="528" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="middle" font-weight="normal">0k</text>
+  <line x1="318.52" y1="140" x2="318.52" y2="510" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="318.52" y="528" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="middle" font-weight="normal">5k</text>
+  <line x1="387.04" y1="140" x2="387.04" y2="510" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="387.04" y="528" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="middle" font-weight="normal">10k</text>
+  <line x1="455.56" y1="140" x2="455.56" y2="510" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="455.56" y="528" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="middle" font-weight="normal">15k</text>
+  <line x1="524.07" y1="140" x2="524.07" y2="510" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="524.07" y="528" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="middle" font-weight="normal">20k</text>
+  <line x1="592.59" y1="140" x2="592.59" y2="510" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="592.59" y="528" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="middle" font-weight="normal">25k</text>
+  <line x1="250" y1="510" x2="620" y2="510" stroke="#333333" stroke-width="1.2"/>
+  <text x="435" y="556" font-family="Helvetica, Arial, sans-serif" font-size="12" fill="#1A1A1A" text-anchor="middle" font-weight="normal">Matmul GFLOP / problem (2 FLOP/MAC)</text>
+  <text x="240" y="193" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="end" font-weight="normal">Vertical L4 (on F3)</text>
+  <rect x="250" y="170" width="331.42" height="34" fill="#56B4E9" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="589.42" y="193" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">24,184.7</text>
+  <text x="240" y="263" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="end" font-weight="normal">F1c (L2 all)</text>
+  <rect x="250" y="240" width="279.74" height="34" fill="#56B4E9" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="537.74" y="263" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">20,413.2</text>
+  <text x="240" y="333" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="end" font-weight="normal">F3-clean (L2 all)</text>
+  <rect x="250" y="310" width="196.97" height="34" fill="#56B4E9" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="454.97" y="333" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">14,373.4</text>
+  <text x="240" y="403" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="end" font-weight="normal">Spherical Coconut L2</text>
+  <rect x="250" y="380" width="166.2" height="34" fill="#56B4E9" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="424.2" y="403" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">12,127.9</text>
+  <text x="240" y="473" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="end" font-weight="normal">Spherical Coconut L1</text>
+  <rect x="250" y="450" width="141.83" height="34" fill="#56B4E9" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="399.83" y="473" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">10,349.5</text>
+  <text x="60" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="start" font-weight="normal">F4 §2 equations; workload: prompt=512, think_f1c=1200, think_f3=600,</text>
+  <text x="60" y="605" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="start" font-weight="normal">code=350, K=16 latent, replaces=240 think tok (calculator defaults).</text>
+  <text x="60" y="622" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#D55E00" text-anchor="start" font-weight="bold">Design-only, 0 CU: accounting under stated workload assumptions,</text>
+  <text x="60" y="639" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="start" font-weight="normal">NOT a measured result (spec §6 verdict). Attention-score FLOPs,</text>
+  <text x="60" y="656" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="start" font-weight="normal">norms and softmax excluded; lm_head on visible generated positions only.</text>
+  <rect x="60" y="674" width="13" height="13" fill="#56B4E9" stroke="#56B4E9" stroke-width="1"/>
+  <text x="80" y="684" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1A1A1A" text-anchor="start" font-weight="normal">F4 matmul GFLOP / problem</text>
+  <rect x="790" y="170" width="550" height="330" fill="#FFFFFF" stroke="#333333" stroke-width="1.2"/>
+  <line x1="790" y1="500" x2="1340" y2="500" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="782" y="504" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="end" font-weight="normal">0.0</text>
+  <line x1="790" y1="417.5" x2="1340" y2="417.5" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="782" y="421.5" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="end" font-weight="normal">0.3</text>
+  <line x1="790" y1="335" x2="1340" y2="335" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="782" y="339" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="end" font-weight="normal">0.6</text>
+  <line x1="790" y1="252.5" x2="1340" y2="252.5" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="782" y="256.5" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="end" font-weight="normal">0.9</text>
+  <line x1="790" y1="170" x2="1340" y2="170" stroke="#E5E5E5" stroke-width="1"/>
+  <text x="782" y="174" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="end" font-weight="normal">1.2</text>
+  <text x="1348" y="504" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">94</text>
+  <text x="1348" y="449" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">95</text>
+  <text x="1348" y="394" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">96</text>
+  <text x="1348" y="339" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">97</text>
+  <text x="1348" y="284" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">98</text>
+  <text x="1348" y="229" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">99</text>
+  <text x="1348" y="174" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">100</text>
+  <text x="758" y="335" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="middle" font-weight="normal" transform="rotate(-90 758 335.0)">VRAM saved (GiB)</text>
+  <text x="1382" y="335" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="middle" font-weight="normal" transform="rotate(90 1382 335.0)">OOD coverage (%)</text>
+  <rect x="812" y="199.15" width="26" height="300.85" fill="#0072B2" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="825" y="193.15" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">1.094</text>
+  <rect x="842" y="349.57" width="26" height="150.43" fill="#E69F00" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="855" y="343.57" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.547</text>
+  <text x="840" y="520" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#1A1A1A" text-anchor="middle" font-weight="bold">16K</text>
+  <text x="840" y="536" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#555555" text-anchor="middle" font-weight="normal">K=16,384</text>
+  <rect x="922" y="242.05" width="26" height="257.95" fill="#0072B2" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="935" y="236.05" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.938</text>
+  <rect x="952" y="371.02" width="26" height="128.98" fill="#E69F00" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="965" y="365.02" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.469</text>
+  <text x="950" y="520" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#1A1A1A" text-anchor="middle" font-weight="bold">32K</text>
+  <text x="950" y="536" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#555555" text-anchor="middle" font-weight="normal">K=32,768</text>
+  <rect x="1032" y="285.23" width="26" height="214.77" fill="#0072B2" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="1045" y="279.23" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.781</text>
+  <rect x="1062" y="392.48" width="26" height="107.52" fill="#E69F00" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="1075" y="386.48" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.391</text>
+  <text x="1060" y="520" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#1A1A1A" text-anchor="middle" font-weight="bold">49K</text>
+  <text x="1060" y="536" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#555555" text-anchor="middle" font-weight="normal">K=49,152</text>
+  <rect x="1142" y="328.12" width="26" height="171.88" fill="#0072B2" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="1155" y="322.12" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.625</text>
+  <rect x="1172" y="414.2" width="26" height="85.8" fill="#E69F00" stroke="#FFFFFF" stroke-width="1"/>
+  <text x="1185" y="408.2" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.312</text>
+  <text x="1170" y="520" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#1A1A1A" text-anchor="middle" font-weight="bold">65K</text>
+  <text x="1170" y="536" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#555555" text-anchor="middle" font-weight="normal">K=65,536</text>
+  <text x="1265" y="494" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.000</text>
+  <text x="1295" y="494" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#1A1A1A" text-anchor="middle" font-weight="bold">0.000</text>
+  <text x="1280" y="520" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#1A1A1A" text-anchor="middle" font-weight="bold">131K</text>
+  <text x="1280" y="536" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#555555" text-anchor="middle" font-weight="normal">K=131,072</text>
+  <line x1="840" y1="410.85" x2="950" y2="266.52" stroke="#009E73" stroke-width="2.4"/>
+  <line x1="950" y1="266.52" x2="1060" y2="207.84" stroke="#009E73" stroke-width="2.4"/>
+  <line x1="1060" y1="207.84" x2="1170" y2="185.01" stroke="#009E73" stroke-width="2.4"/>
+  <line x1="1170" y1="185.01" x2="1280" y2="170" stroke="#009E73" stroke-width="2.4"/>
+  <circle cx="840" cy="410.85" r="5" fill="#009E73" stroke="#FFFFFF" stroke-width="1.6"/>
+  <rect x="810" y="384.85" width="60" height="17" fill="#FFFFFF" opacity="0.9"/>
+  <text x="840" y="398.85" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#009E73" text-anchor="middle" font-weight="bold">95.621%</text>
+  <circle cx="950" cy="266.52" r="5" fill="#009E73" stroke="#FFFFFF" stroke-width="1.6"/>
+  <rect x="920" y="240.52" width="60" height="17" fill="#FFFFFF" opacity="0.9"/>
+  <text x="950" y="254.52" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#009E73" text-anchor="middle" font-weight="bold">98.245%</text>
+  <circle cx="1060" cy="207.84" r="5" fill="#009E73" stroke="#FFFFFF" stroke-width="1.6"/>
+  <rect x="1030" y="181.84" width="60" height="17" fill="#FFFFFF" opacity="0.9"/>
+  <text x="1060" y="195.84" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#009E73" text-anchor="middle" font-weight="bold">99.312%</text>
+  <circle cx="1170" cy="185.01" r="5" fill="#009E73" stroke="#FFFFFF" stroke-width="1.6"/>
+  <rect x="1140" y="159.01" width="60" height="17" fill="#FFFFFF" opacity="0.9"/>
+  <text x="1170" y="173.01" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#009E73" text-anchor="middle" font-weight="bold">99.727%</text>
+  <circle cx="1280" cy="170" r="5" fill="#009E73" stroke="#FFFFFF" stroke-width="1.6"/>
+  <rect x="1250" y="144" width="60" height="17" fill="#FFFFFF" opacity="0.9"/>
+  <text x="1280" y="158" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#009E73" text-anchor="middle" font-weight="bold">100.000%</text>
+  <text x="1065" y="560" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="middle" font-weight="normal">Kept vocabulary size K (131,072-id Dory tokenizer)</text>
+  <text x="790" y="588" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#555555" text-anchor="start" font-weight="normal">131K = unpruned baseline: 0 rows removed ⇒ 0 GiB and 100% coverage by definition (not an audit table row).</text>
+  <rect x="790" y="610" width="13" height="13" fill="#0072B2" stroke="#0072B2" stroke-width="1"/>
+  <text x="810" y="620" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1A1A1A" text-anchor="start" font-weight="normal">VRAM saved BF16 (GiB)</text>
+  <rect x="1010" y="610" width="13" height="13" fill="#E69F00" stroke="#E69F00" stroke-width="1"/>
+  <text x="1030" y="620" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1A1A1A" text-anchor="start" font-weight="normal">VRAM saved INT8 (GiB)</text>
+  <line x1="790" y1="642" x2="803" y2="642" stroke="#009E73" stroke-width="2" stroke-dasharray="4 3"/>
+  <circle cx="796" cy="642" r="3.5" fill="#009E73"/>
+  <text x="810" y="646" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#1A1A1A" text-anchor="start" font-weight="normal">OOD combined occurrence coverage (%)  [right axis zoomed 94–100%]</text>
+  <text x="40" y="716" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="start" font-weight="normal">Sources: docs/f4/F4_SPHERICAL_COCONUT_SPEC.md §2 (equations + --analyze-compute); docs/status/F5_VOCAB_AUDIT_2026-12-16.md §3–§4.</text>
+</svg>

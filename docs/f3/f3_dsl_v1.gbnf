@@ -1,0 +1,44 @@
+# F3 DSL v1 grammar (llama.cpp GBNF; vLLM/xgrammar-compatible subset)
+# Telegraphic-symbolic CoT inside the think block. Canonical line-start markers
+# per F3_DSL_SPEC_v1.md section 2 and the tokenizer audit section 4 (cheapest
+# measured newline-context forms). Fenced code is excluded by construction:
+# the backtick character is not in any character/token rule below.
+# Note: GBNF has no lookahead, so a continuation line that begins with a marker
+# is ambiguous at the CFG level; lib/f3_dsl.py is the authoritative
+# deterministic line-start disambiguator for parsing/validation.
+
+root        ::= block+
+block       ::= spec-block | goal-block | inv-block | algo-block | edge-block | case-block | chk-block | step-block
+
+spec-block  ::= "spec:"  ws* expr-line? (nl cont-line)* nl?
+goal-block  ::= "goal:"  ws* expr-line? (nl cont-line)* nl?
+inv-block   ::= "inv:"   ws* expr-line? (nl cont-line)* nl?
+algo-block  ::= "ALGO:"  ws* expr-line? (nl cont-line)* nl?
+edge-block  ::= "edge:"  ws* expr-line? (nl cont-line)* nl?
+case-block  ::= "CASE:"  ws* expr-line? (nl cont-line)* nl?
+chk-block   ::= "chk:"   ws* expr-line? (nl cont-line)* nl?
+step-block  ::= "step:"  ws* expr-line? (nl cont-line)* nl?
+
+cont-line   ::= expr-line
+expr-line   ::= (ident | number | shorthand | unicode-sym | operator | punct | ws)+
+
+ws          ::= " " | "\t"
+nl          ::= "\n" | "\r\n"
+letter      ::= [a-zA-Z]
+digit       ::= [0-9]
+ident       ::= (letter | "_") (letter | digit | "_")*
+number      ::= digit+ ("." digit+)?
+
+operator    ::= "->" | "<=>" | "=>" | ":=" | "==" | "!=" | "<=" | ">="
+              | "<" | ">" | "=" | "+" | "-" | "*" | "/" | "%" | "&" | "|" | "!"
+
+shorthand   ::= "O()" | "iff" | "equiv" | "imp" | "bec" | "mem" | "dedup"
+              | "init" | "loop" | "ret" | "each" | "all" | "ex" | "le" | "ge"
+              | "ne" | "mod" | "empty" | "base" | "contra" | "pf" | "inp"
+              | "out" | "ans" | "note:" | "given:" | "let:" | "use:" | "need:"
+
+unicode-sym ::= "Σ" | "Π" | "∈" | "≤" | "≥" | "∀" | "∃" | "∧" | "∨" | "¬"
+              | "∅" | "⊥" | "↑" | "→" | "⇒" | "⇔"
+
+punct       ::= "." | "," | ";" | ":" | "(" | ")" | "[" | "]" | "{" | "}"
+              | "'" | "?" | "_" | "#" | "@" | "$" | "^" | "~"

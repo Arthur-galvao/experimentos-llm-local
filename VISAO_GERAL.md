@@ -145,24 +145,42 @@ Mudar algum desses invalida a comparação.
 | F4 | Coconut sobre o Dory (só se F1–F3 saturarem) | Curva à esquerda da F3 |
 | F5 | Poda de vocabulário guiada pelo uso real | Sem perda de acerto; medir VRAM e velocidade |
 
-### Status e próximos passos (2026-11-23)
+### Status e próximos passos (2026-12-20)
+
+Supersede o log de 2026-12-16 (mantido no histórico via `STATUS_2026-12-16.md`). Resultado consolidado da F1 em [RESULTADOS_F1.md](RESULTADOS_F1.md) (§4.1 novo); da F3 em [RESULTADOS_F3.md](RESULTADOS_F3.md); status operacional em `docs/status/STATUS_2026-12-20.md`. O roadmap F0–F5 acima permanece intacto — este log só registra execução.
+
+> **Protocolo, para não misturar gates:** dev gates **censurados** (`custom_v4`, n = 18, cap 4.096, HF, 61,11% truncado) ≠ gate **OOD oficial** (HE+ n = 164, MBPP+ n = 378, vLLM, cap 16.000). Níveis absolutos entre eles não são comparáveis.
 
 **Concluído**
 - **F0:** Dory L2 como controle ativo. A rodada da Qwen3.5-4B no F0 ficou fora de protocolo; a re-execução válida está adiada.
 - **F0b:** equivalência vLLM × HF aprovada (sem cache).
 - **Benchmark custom:** v1–v3 medidos; v4 implementado ([BENCH_CUSTOM.md](BENCH_CUSTOM.md)).
-- **Validação T4 (FP16/INT8) e tuning no lab** (3 PCs, em 18/11).
-- **Auditoria técnica** com correções de segurança, estatística e testes: 166 passed, 0 failed em 23/11.
-- **Lab:** 14 dos 15 PCs RTX 2060 SUPER provisionados (o 9.14 está com falha de driver NVIDIA).
+- **Lab/T4:** validação T4 (FP16/INT8), tuning, Job 1 (`quality`) 32/32 pareado e campanha anti-truncamento da F1a; 14 dos 15 PCs RTX 2060 SUPER provisionados (o 9.14 segue com falha de driver NVIDIA).
+- **F1a:** dataset de auto-destilação fechado — pool de 500 problemas TACO, 339 resolvidos, 338 exemplos (efficient 252; nothink 78; full 3; antitrunc_12k 5; 23,08% empty-CoT).
+- **F1b/F1c:** SFT LoRA r = 16 e Dr. GRPO s10 treinados; dev gates censurados empatados em pass@1 (0,3889) com CoT −18,4% / −25,5%.
+- **Bateria OOD L4 (2026-12-20, `results/eval_out/night1_ablations/`):**
+  - **Think-Guard 16 sobre F1c = APPROVED / PARETO DOMINANCE** nos dois benches: HE+ **91,46%** (+1,22 pp vs Base) a **2,46×** menos tokens; MBPP+ **78,57%** (empate exato) a **2,39×** menos; **0% empty/trunc**; guarda `2-stage-logit_bias`, mínimo 16 tokens de think, **zero retreinamento**.
+  - **F1b OOD (pré-GRPO):** HE+ 86,59% (4,34×, empty 43,9%), MBPP+ 72,49% (3,93×, empty 40,5%) → o `nothink` prematuro vem do **SFT**, não do `len_alpha` do GRPO.
+  - **F3 prompt telegráfico zero-shot:** HE+ 88,41% a 3,42× com 0% empty/trunc.
+  - **F3-Structural-Clean LoRA = NEGATIVE RESULT:** HE+ 84,76% / MBPP+ 70,11% (4,67×/4,51×, 0% empty) — perde acurácia vs F1b, F1c e o prompt F3; zerar empty-CoT por poda heurística não compensa.
+- **Contaminação/anti-benchmaxxing:** suíte custom e HE+/MBPP+ limpas nas auditorias locais (0 exatos, 0 13-grams, 0 leaks reais de entry point); perturb MaxxBench Δ0,0 (n = 12, baixo poder).
+- **0-CU extras:** Fathom research (`FATHOM_DORY_RESEARCH_2026-12-20.md`); F2 decider pós-output (39/39); testes F4 Coconut (50 PASS); F5 poda 32K/49K + paridade (34/34); F6 evolução esférica SO(d)/Procrustes (22/22); gráficos PNG (`build_progress_charts_png.py`).
+- **Saldo Colab:** última cifra oficial **161,65 CU** (2026-12-16; nota local posterior registra 157,79 após `night1`, 3,86 CU — conciliar no Drive). 0 sessões ativas.
+
+**Refutado / rejeitado (registrado para não repetir)**
+- **F2 por probe direto: refutada.** Concordância top-1 entre `h_loop1` e a saída final = **0,0%**, `l1_exit_rate` 0,0%, 1,00× — `lm_head(h_loop1)` zero-shot está desalinhado (precede o bloco de saída de 16 layers). Loops adaptativos exigem cabeça de parada treinada/calibrada, não probe improvisado.
+- **Move 37 — gate geodésico ingênuo refutado** (cos 0,036–0,038); a política `l1_think_l2_code` sobre F1b segue **KEEP\*** de velocidade (decode **1,42×**, layers −30,2%), mas o OOD n = 9 a 2.048 deu 0/9 passes (censurado) — velocidade sem ganho de acerto demonstrável.
+- **Floodgates K = 8 rejeitado:** acceptance 13,87% e speedup **0,53×**.
+- **F3-Structural-Clean LoRA rejeitado** como promoção (0% empty, acurácia abaixo de F1b/F1c/prompt).
+- **Lossless HF decode** (sliding-window KV 1024 + SDPA GQA + `logits_to_keep = 1` em `lib/dory.py`/`lib/gen.py`) está no código; paridade numérica reportada no brief sem JSON-fonte arquivado.
 
 **Em andamento / próximo passo imediato**
-1. Concluir e validar o **Job 1 (`quality`)**: Lab INT8 GPTQ × A100 BF16 em 32 problemas, mais o `quick_sanity_check`. Os shards restantes retomam via `ResumableProgress` na próxima janela de lab.
-2. Rodar `git pull origin main` nos 14 PCs do lab e ajustar `run_lab_shard.py` (`skip_special_tokens=False` e guarda `len(batch) >= 1`) antes dos jobs de produção.
-3. **F1a:** gerar em paralelo, nos 14× RTX 2060 SUPER, os estágios pendentes (`nothink` com 500 problemas, `efficient` com os 49 faltantes e `full` em cascata) e montar `short_cot_sft.jsonl`, com dedup v3 e checagem de truncamento por `max_seq_length`.
-4. **F1b (SFT LoRA, Colab A100 BF16):** escrever o script/notebook de treino com `DoryForCausalLM` (já corrigido com `num_items_in_batch`), validar `verify_hf_cache_equivalence` em GPU real e avaliar no gate `custom_full` (com IC e McNemar).
-5. **F1c (GRPO, Colab A100 BF16):** escrever o script/notebook com `lib/rewards.py` (penalidade em tokens totais, sandbox anti-forja e `fn_name`) e validar no gate.
-6. **Controle Qwen3.5-4B (re-execução válida):** rodar com o protocolo oficial (`top_k=20`, `presence_penalty=1.5`, orçamento adequado) quando for conveniente, para fechar a comparação da F1d.
-7. **F2 (loops adaptativos)** → **F3 (DSL, com checkpoint humano após a F3a)** → **F4 (Coconut, condicional)** → **F5 (poda de vocabulário)** → **gate final** (`eval_gate`, Nanbeige4.2-3B e investigação do gap do SciCode).
+1. **Think-Guard 16** → gate **pareado por problema** e benchmark custom a 81.920; se mantiver ≥ Base com ≥50% menos tokens, é a curva F1 oficial.
+2. **Mistura SFT retreinada** sem `nothink` (ou modo de pensar treinado), já que a causa foi localizada no SFT; F1c-v2 com `len_alpha = 0.1` vira controle secundário.
+3. **F3:** usar o prompt telegráfico como supressor padrão; treinar o corpus estrutural com guarda ativa (o LoRA atual não preservou acurácia).
+4. **Fechar pendentes quando houver sessão:** `custom_quick` 126 não-censurado (pareado, com JSONL por problema da Base) e Move 37 OOD com cap suficiente.
+5. **Controle Qwen3.5-4B (re-execução válida):** rodar com o protocolo oficial (`top_k=20`, `presence_penalty=1.5`, orçamento adequado) quando for conveniente.
+6. **Ordem seguinte, intacta:** **F2 refeita** (cabeça de parada treinada) → **F3 completa** (tokens novos → SFT → GRPO; checkpoint humano após a F3a) → **F4 (Coconut, só se F1–F3 saturarem)** → **F5 (poda de vocabulário)** → **gate final** (`eval_gate`, Nanbeige4.2-3B e investigação do gap do SciCode).
 
 ## 9. Descartado ou adiado (e por quê)
 

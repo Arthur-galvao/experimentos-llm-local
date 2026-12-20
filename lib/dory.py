@@ -55,6 +55,35 @@ except ImportError:  # pragma: no cover
 
     nn = _DummyNN()  # type: ignore[assignment]
 
+
+def _detect_sdpa_enable_gqa() -> bool:
+    """Whether `F.scaled_dot_product_attention` accepts `enable_gqa` (PyTorch >= 2.5).
+
+    Introspectado uma única vez no carregamento do módulo; se a assinatura não for
+    introspectável, cai para a comparação de versão do torch.
+    """
+    if not _HAS_TORCH:
+        return False
+    try:
+        import inspect
+
+        params = inspect.signature(F.scaled_dot_product_attention).parameters
+        if "enable_gqa" in params:
+            return True
+        if params:
+            return False
+    except (TypeError, ValueError):
+        pass
+    try:
+        parts = torch.__version__.split("+")[0].split(".")
+        major, minor = int(parts[0]), int(parts[1]) if len(parts) > 1 else 0
+        return (major, minor) >= (2, 5)
+    except Exception:  # noqa: BLE001 - versão ilegível: assume legado (repeat_interleave)
+        return False
+
+
+_HAS_SDPA_ENABLE_GQA: bool = _detect_sdpa_enable_gqa()
+
 DORY_HF_REPO = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
 QWEN_CONTROL_HF_REPO = "Qwen/Qwen3.5-4B"
 
@@ -221,16 +250,76 @@ class DoryLoopCache:
     def __init__(self, mode: Literal["per_loop", "last_loop"] = "per_loop") -> None:
         self.mode: Literal["per_loop", "last_loop"] = mode
         self._store: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-        self.seen_tokens: int = 0
+        # Comprimento VERDADEIRO (lógico) da sequência, separado do comprimento físico
+        # de `_store`: com janela deslizante o tensor guardado é só o sufixo de
+        # `max_window` posições, mas `seen_tokens`/`get_seq_length()` continuam
+        # reportando o total verdadeiro (nunca o teto da janela).
+        self._seen_tokens: int = 0
+        self._slot_true_lens: dict[tuple[int, int], int] = {}
+
+    @property
+    def seen_tokens(self) -> int:
+        if self._seen_tokens:
+            return int(self._seen_tokens)
+        if self._slot_true_lens:
+            return int(max(self._slot_true_lens.values()))
+        return 0
+
+    @seen_tokens.setter
+    def seen_tokens(self, value: int) -> None:
+        new_value = int(value)
+        old_value = int(getattr(self, "_seen_tokens", 0) or 0)
+        self._seen_tokens = new_value
+        if new_value < old_value:
+            # Rollback explícito (ex.: helpers que retrocedem `seen_tokens` entre
+            # passos): descartar da cauda física de `_store` quaisquer posições
+            # >= `new_value` antes de recuar `_slot_true_lens`.
+            slot_lens = getattr(self, "_slot_true_lens", None)
+            for slot in list(self._store):
+                k, v = self._store[slot]
+                phys_len = int(k.shape[2])
+                true_len = (
+                    int(slot_lens[slot])
+                    if (slot_lens is not None and slot in slot_lens)
+                    else max(phys_len, old_value)
+                )
+                if true_len > new_value:
+                    drop_tail = true_len - new_value
+                    if drop_tail >= phys_len:
+                        self._store.pop(slot, None)
+                    else:
+                        self._store[slot] = (
+                            k[:, :, :-drop_tail, :],
+                            v[:, :, :-drop_tail, :],
+                        )
+            if slot_lens:
+                for slot in list(slot_lens):
+                    slot_lens[slot] = min(int(slot_lens[slot]), new_value)
+
+    def _slot_true_len(self, key: tuple[int, int], phys_len: int) -> int:
+        """Comprimento verdadeiro do slot; infere para caches clonados/populados por fora
+        (só `_store` + `seen_tokens` copiados), onde vale o total confirmado entre passos."""
+        true_len = getattr(self, "_slot_true_lens", {}).get(key)
+        if true_len is not None:
+            return int(true_len)
+        seen = int(getattr(self, "_seen_tokens", 0) or 0)
+        return max(int(phys_len), seen) if seen else int(phys_len)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
+        # Sempre o comprimento VERDADEIRO, nunca o físico truncado pela janela.
+        for (l_idx, _), true_len in getattr(self, "_slot_true_lens", {}).items():
+            if l_idx == layer_idx:
+                return int(true_len)
+        seen = int(getattr(self, "_seen_tokens", 0) or 0)
         for (l_idx, _), (k, _) in self._store.items():
             if l_idx == layer_idx:
-                return int(k.shape[2])
+                return max(int(k.shape[2]), seen) if seen else int(k.shape[2])
+        if self._slot_true_lens:
+            return int(next(iter(self._slot_true_lens.values())))
         if self._store:
             first_k = next(iter(self._store.values()))[0]
-            return int(first_k.shape[2])
-        return 0
+            return max(int(first_k.shape[2]), seen) if seen else int(first_k.shape[2])
+        return seen
 
     def get_max_length(self) -> int | None:
         return None
@@ -246,24 +335,95 @@ class DoryLoopCache:
         loop_idx: int = 0,
         is_last_loop: bool = True,
         past_seen_tokens: int = 0,
+        max_window: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Update and return `(k_full, v_full)` of shape `[batch, kv_heads, seq_total, head_dim]`."""
+        """Update and return `(k_full, v_full)` of shape `[batch, kv_heads, seq_total, head_dim]`.
+
+        Com `max_window` (camadas deslizantes): o retorno do decode (`q_len == 1`) é o sufixo
+        guardado (<= `max_window`); o retorno do prefill/chunk (`q_len > 1`) é o tensor completo
+        pré-truncamento (as queries do chunk precisam dele), mas `_store` guarda só o sufixo
+        final — exceto num loop intermediário `last_loop` com `q_len > 1`, onde também ficam as
+        posições anteriores ao chunk que a primeira query do loop seguinte ainda alcança.
+        """
         slot_loop = loop_idx if self.mode == "per_loop" else 0
         key = (layer_idx, slot_loop)
+        q_len = int(key_states.shape[2])
+        window = int(max_window) if max_window is not None and int(max_window) > 0 else None
+        past_seen_tokens = int(past_seen_tokens)
 
         if key not in self._store:
-            self._store[key] = (key_states, value_states)
+            new_true_len = past_seen_tokens + q_len if past_seen_tokens > 0 else q_len
+            if window is not None and q_len > window:
+                stored_k = key_states[:, :, -window:, :]
+                stored_v = value_states[:, :, -window:, :]
+            else:
+                stored_k, stored_v = key_states, value_states
+            self._store[key] = (stored_k, stored_v)
+            self._slot_true_lens[key] = new_true_len
             return key_states, value_states
 
         prev_k, prev_v = self._store[key]
-        if self.mode == "last_loop" and prev_k.shape[2] > past_seen_tokens:
-            # Earlier loop in the SAME generation step already appended new tokens; replace tail
-            prev_k = prev_k[:, :, :past_seen_tokens, :]
-            prev_v = prev_v[:, :, :past_seen_tokens, :]
+        phys_len = int(prev_k.shape[2])
+        true_old_len = self._slot_true_len(key, phys_len)
 
+        if self.mode == "last_loop" and true_old_len > past_seen_tokens:
+            # Loop anterior do MESMO passo já anexou os tokens atuais: substituir a cauda.
+            # Com truncamento, `prev` cobre as posições verdadeiras
+            # `[true_old_len - phys_len, true_old_len)`; manter só as anteriores a
+            # `past_seen_tokens` é cortar `excess` elementos do fim físico — NÃO
+            # `[:past_seen_tokens]`, que estouraria/fora de faixa quando
+            # `past_seen_tokens > max_window >= phys_len`.
+            excess = true_old_len - past_seen_tokens
+            keep_phys = max(0, phys_len - excess)
+            prev_k = prev_k[:, :, :keep_phys, :]
+            prev_v = prev_v[:, :, :keep_phys, :]
+            base_true_len = past_seen_tokens
+        elif past_seen_tokens > true_old_len:
+            # Slot que pulou passos anteriores (loop inativo retomado): as posições
+            # lógicas acompanham `past_seen_tokens`, como no total global.
+            base_true_len = past_seen_tokens
+        else:
+            base_true_len = true_old_len
+
+        new_true_len = base_true_len + q_len
+
+        if window is not None and q_len == 1 and window > 1 and prev_k.shape[2] >= window:
+            # Decode: descartar o excedente antes do `cat` para mantê-lo <= `window`.
+            prev_k = prev_k[:, :, -(window - 1) :, :]
+            prev_v = prev_v[:, :, -(window - 1) :, :]
+        elif window is not None and q_len == 1 and window == 1 and prev_k.shape[2] > 0:
+            prev_k = prev_k[:, :, :0, :]
+            prev_v = prev_v[:, :, :0, :]
+
+        # Início lógico do tensor concatenado (sufixo contíguo até `new_true_len`).
+        full_start_true = new_true_len - (int(prev_k.shape[2]) + q_len)
         full_k = torch.cat([prev_k, key_states], dim=2)
         full_v = torch.cat([prev_v, value_states], dim=2)
-        self._store[key] = (full_k, full_v)
+
+        if window is None:
+            stored_k, stored_v = full_k, full_v
+        else:
+            store_start_true = new_true_len - window
+            if (
+                self.mode == "last_loop"
+                and q_len > 1
+                and past_seen_tokens > 0
+            ):
+                # O loop seguinte (mesmo slot) ainda precisa das posições anteriores
+                # ao chunk alcançáveis pela 1ª query dele: `[past-window+1, past)`.
+                store_start_true = min(store_start_true, past_seen_tokens - window + 1)
+            drop = store_start_true - full_start_true
+            if drop > 0:
+                stored_k = full_k[:, :, drop:, :]
+                stored_v = full_v[:, :, drop:, :]
+            else:
+                stored_k, stored_v = full_k, full_v
+
+        self._store[key] = (stored_k, stored_v)
+        self._slot_true_lens[key] = new_true_len
+        if window is not None and q_len == 1:
+            # Tudo guardado está a < `window` da query atual (mascara deslizante exata).
+            return stored_k, stored_v
         return full_k, full_v
 
 
@@ -346,6 +506,7 @@ class DoryAttention(nn.Module):
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
+        self.num_key_value_groups = self.num_queries_per_kv
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
@@ -404,17 +565,23 @@ class DoryAttention(nn.Module):
                 loop_idx=loop_idx,
                 is_last_loop=is_last_loop,
                 past_seen_tokens=past_seen_tokens,
+                max_window=self.sliding_window,
             )
 
         kv_len = k_t.shape[2]
-        if self.num_kv_heads != self.num_heads:
-            k_rep = k_t.repeat_interleave(self.num_queries_per_kv, dim=1)
-            v_rep = v_t.repeat_interleave(self.num_queries_per_kv, dim=1)
-        else:
+        # GQA nativo (torch >= 2.5): sem materializar K/V repetidos por grupo de queries.
+        use_gqa = _HAS_SDPA_ENABLE_GQA and self.num_queries_per_kv > 1
+        if use_gqa or self.num_kv_heads == self.num_heads:
             k_rep = k_t
             v_rep = v_t
+        else:
+            k_rep = k_t.repeat_interleave(self.num_queries_per_kv, dim=1)
+            v_rep = v_t.repeat_interleave(self.num_queries_per_kv, dim=1)
 
-        # Build causal + optional sliding-window + optional padding mask
+        # Build causal + optional sliding-window + optional padding mask.
+        # Com KV truncado (janela deslizante), `k_t`/`v_t` são o sufixo contíguo que termina
+        # no último token atual: deslocar query e chave pelo mesmo `kv_start` preserva
+        # causalidade e distâncias da máscara, então `_causal_mask` segue exata.
         allowed, attn_bias = _causal_mask(
             q_len, kv_len, self.sliding_window or 0, q_t.dtype, hidden_states.device
         )
@@ -422,8 +589,11 @@ class DoryAttention(nn.Module):
         if attention_mask is not None and attention_mask.ndim == 2:
             # attention_mask: [bsz, total_seq] or [bsz, q_len] where 1 = valid, 0 = pad
             mask_len = attention_mask.shape[1]
-            if mask_len == kv_len:
-                pad_mask = attention_mask[:, None, None, :].to(torch.bool)
+            if mask_len >= kv_len:
+                # Máscara alinhada ao fim (último token atual): as últimas `kv_len`
+                # posições são exatamente o sufixo em cache; pads à esquerda (ou
+                # tokens válidos já fora da janela) ficam de fora, alinhados.
+                pad_mask = attention_mask[:, None, None, -kv_len:].to(torch.bool)
                 attn_bias = attn_bias.expand(bsz, 1, q_len, kv_len).clone()
                 attn_bias = attn_bias.masked_fill(~pad_mask, float("-inf"))
                 # Prevent all-masked rows from producing NaNs in softmax
@@ -434,12 +604,14 @@ class DoryAttention(nn.Module):
                     attn_bias,
                 )
 
+        sdpa_kwargs: dict[str, Any] = {"enable_gqa": True} if use_gqa else {}
         attn_out = F.scaled_dot_product_attention(
             q_t,
             k_rep,
             v_rep,
             attn_mask=attn_bias,
             scale=self.scaling,
+            **sdpa_kwargs,
         )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, q_len, self.q_size)
 
@@ -858,6 +1030,7 @@ class DoryForCausalLM(DoryPreTrainedModel, GenerationMixin):
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
         n_loops: int | None = None,
+        logits_to_keep: int = 0,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast:
         hidden_states, present_kv, loop_states = self.backbone(
@@ -871,7 +1044,17 @@ class DoryForCausalLM(DoryPreTrainedModel, GenerationMixin):
             collect_loop_states=bool(output_hidden_states),
         )
         # No treino com labels os logits completos não são materializados (vocabulário em fp32 = 0,5 MB/token)
-        logits = None if (labels is not None and self.training) else self.lm_head(hidden_states)
+        # `logits_to_keep=0` (padrão) preserva os logits completos [B, T, V] de todos os chamadores;
+        # > 0 projeta só as últimas posições (decode só precisa da última) — nunca com `labels`.
+        try:
+            keep_logits = int(logits_to_keep)
+        except (TypeError, ValueError):
+            keep_logits = 0
+        if keep_logits > 0 and labels is None:
+            logits_input = hidden_states[:, -keep_logits:, :]
+        else:
+            logits_input = hidden_states
+        logits = None if (labels is not None and self.training) else self.lm_head(logits_input)
 
         loss = None
         if labels is not None:
