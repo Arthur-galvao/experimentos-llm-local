@@ -38,11 +38,13 @@ from pathlib import Path
 # pure so the repo's scripts/ AST audit in tests/test_critical.py stays happy).
 FIG_DIR_REL = "docs/paper/figures"
 NIGHT1_DIR_REL = "results/eval_out/night1_ablations"
+FATHOM_DIR_REL = "results/eval_out/wave3_fathom_move37"
 # Short display names for auto-loaded Night1/F3 arms (fallback: de-underscored tag).
 NIGHT1_LABELS = {
     "f1c_guard16": "F1c+Guard16",
     "f1b_f3prompt": "F1b+F3Prompt",
     "f3_struct_ood": "F3-Clean",
+    "fathom_code_ood": "Fathom-Code LoRA",
 }
 # F1b Pure SFT merged OOD summaries (overall + thinking/empty-CoT split).
 F1B_OOD_REL = {
@@ -337,16 +339,22 @@ def _first(rec, *keys):
     return None
 
 
-def load_night1_points(night1_dir: Path):
-    """Auto-load hook: results/eval_out/night1_ablations/*.json.
+def load_night1_points(night1_dir: Path, fathom_dir: Path | None = None):
+    """Auto-load hook: results/eval_out/night1_ablations/*.json (+ Fathom OOD summaries).
 
     Accepts only explicit HE+/MBPP+ Pareto records (a bench field plus pass@1
     and mean total tokens), so unrelated artifacts are skipped, never guessed.
+    The Fathom-Code LoRA arm is read from
+    results/eval_out/wave3_fathom_move37/fathom_code_ood_*_summary.json.
     Returns (points, scanned_count, status_text).
     """
-    if not night1_dir.is_dir():
+    files = []
+    if night1_dir.is_dir():
+        files.extend(sorted(night1_dir.glob("*.json")))
+    if fathom_dir is not None and fathom_dir.is_dir():
+        files.extend(sorted(fathom_dir.glob("fathom_code_ood_*_summary.json")))
+    if not files:
         return [], 0, "directory absent yet — skipped"
-    files = sorted(night1_dir.glob("*.json"))
     explicit = [p for p in files if p.stem.startswith("f1b_ood_")]
     files = [p for p in files if not p.stem.startswith("f1b_ood_")]
     points = []
@@ -546,14 +554,15 @@ def fig1(path: Path, hook, f1b):
     s.swatch(300, 585, VERMILLION, "F1c s10 overall", marker="rect")
     s.swatch(530, 585, GREEN, "F1c conditional-thinking", marker="diamond")
     s.swatch(800, 585, PURPLE, "F1b OOD merged (overall; split labelled)", marker="diamond", hollow=True)
-    s.swatch(1150, 585, ORANGE, "Night1/F3 auto-loaded", marker="circle", hollow=True)
+    s.swatch(1150, 585, ORANGE, "Night1/F3/Fathom auto-loaded", marker="circle", hollow=True)
 
     # Clearly labelled auto-load hook status box
     s.rect(40, 610, 1280, 88, fill=LIGHT, stroke=ORANGE, stroke_width=1.4, stroke_dasharray="6 4")
-    s.text(58, 634, "AUTO-LOAD HOOK  ·  results/eval_out/night1_ablations/*.json", size=12.5,
-           weight="bold", fill=INK)
-    s.text(58, 655, "Upcoming Night1/F3 JSONs with bench=he_plus|mbpp_plus, pass@1 and mean total tokens "
-                    "are plotted automatically as hollow markers.", size=11, fill=MUTED)
+    s.text(58, 634, "AUTO-LOAD HOOK  ·  night1_ablations/*.json  +  wave3_fathom_move37/fathom_code_ood_*_summary.json",
+           size=12.5, weight="bold", fill=INK)
+    s.text(58, 655, "Upcoming Night1/F3 JSONs and the Fathom-Code LoRA OOD summaries with "
+                    "bench=he_plus|mbpp_plus, pass@1 and mean total tokens are plotted "
+                    "automatically as hollow markers.", size=11, fill=MUTED)
     s.text(58, 676, f"Status: {status}.", size=11, fill=ORANGE, weight="bold")
     s.text(58, 693, "No pending result is imputed: absent or not-yet-compatible files are skipped gracefully "
                     "(0 fabricated values).", size=10.5, fill=MUTED)
@@ -844,9 +853,10 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     fig_dir = root / FIG_DIR_REL
     night1_dir = root / NIGHT1_DIR_REL
+    fathom_dir = root / FATHOM_DIR_REL
     f4_accounting_check()
     reduction_pct = f3_check()
-    hook = load_night1_points(night1_dir)
+    hook = load_night1_points(night1_dir, fathom_dir)
     f1b = load_f1b_ood(root)
     fig_dir.mkdir(parents=True, exist_ok=True)
     outputs = [

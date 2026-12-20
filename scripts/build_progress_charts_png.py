@@ -32,6 +32,7 @@ size and pixel dimensions >= 800 px wide.
 from __future__ import annotations
 
 import json
+import math
 import struct
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,7 @@ FIG_DIR_REL = "docs/paper/figures/png"
 RESULTS_JSONL_REL = "results/results.jsonl"
 NIGHT1_DIR_REL = "results/eval_out/night1_ablations"
 F1C_DIR_REL = "results/eval_out/vllm_ood_f1c"
+FATHOM_DIR_REL = "results/eval_out/wave3_fathom_move37"
 AUTO_PREFIXES = ("f3_struct_ood_", "f1c_guard16_", "f1b_f3prompt_")
 BENCHES = ("he_plus", "mbpp_plus")
 BENCH_LABEL = {"he_plus": "HE+", "mbpp_plus": "MBPP+"}
@@ -59,6 +61,7 @@ GREEN = "#009E73"
 ORANGE = "#E69F00"
 SKY = "#56B4E9"
 PURPLE = "#CC79A7"
+BROWN = "#8C564B"
 GREY = "#777777"
 AUTO_COLORS = (GREEN, PURPLE, SKY)
 AUTO_LABELS = {
@@ -76,6 +79,9 @@ LABEL_OFFSETS = {
         "f1c_think": (-3, -18, "center"),
         "f1b_empty": (-7, -16, "right"),
         "f1c_empty": (10, -8, "left"),
+        "fathom": (9, -14, "left"),
+        "fathom_think": (0, 13, "center"),
+        "fathom_empty": (-8, -12, "right"),
     },
     "mbpp_plus": {
         "f0": (8, 7, "left"),
@@ -85,6 +91,9 @@ LABEL_OFFSETS = {
         "f1c_think": (10, 2, "left"),
         "f1b_empty": (11, -13, "left"),
         "f1c_empty": (-11, -13, "right"),
+        "fathom": (9, -14, "left"),
+        "fathom_think": (0, 13, "center"),
+        "fathom_empty": (-8, -12, "right"),
     },
 }
 
@@ -363,6 +372,14 @@ def load_stages(root: Path):
         stages.append(_stage("f1c", "F1c SFT+GRPO", "F1c", VERMILLION, "^", f1c,
                              _iso_date(max(present))))
 
+    fathom_paths = [root / FATHOM_DIR_REL / f"fathom_code_ood_{bench}_summary.json"
+                    for bench in BENCHES]
+    fathom = _load_benches(fathom_paths)
+    if fathom:
+        present = [p.stat().st_mtime for p in fathom_paths if p.is_file()]
+        stages.append(_stage("fathom", "Fathom-Code LoRA", "Fathom", BROWN, "h", fathom,
+                             _iso_date(max(present))))
+
     stages.extend(discover_auto_stages(root / NIGHT1_DIR_REL))
     return stages
 
@@ -392,9 +409,7 @@ def _tick_labels(stages):
 # --------------------------------------------------------------------------
 
 def build_timeline(path: Path, stages):
-    import matplotlib
     import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
 
     fig, (ax_top, ax_bot) = plt.subplots(
         2, 1, figsize=(12.2, 8.8), dpi=DPI,
@@ -440,10 +455,22 @@ def build_timeline(path: Path, stages):
                     xytext=(19, -5), ha="left", fontsize=8.2,
                     color=bench_color[bench], style="italic")
 
-    ax_top.set_ylim(0.66, 1.045)
+    y_values = [stage["benches"][bench][key]
+                for stage in stages for bench in BENCHES
+                if stage["benches"].get(bench)
+                for key in ("pass1", "thinking_pass1")
+                if stage["benches"][bench].get(key) is not None]
+    lo = max(0.0, min(y_values) - 0.05) if y_values else 0.66
+    hi = (max(y_values) + 0.08) if y_values else 1.0
+    ax_top.set_ylim(lo, max(hi, 1.0))
     ax_top.set_xlim(-0.5, len(stages) - 0.5)
-    ax_top.set_yticks([0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00])
-    ax_top.set_yticklabels([f"{v * 100:.0f}%" for v in ax_top.get_yticks()])
+    tick = int(lo * 20 + 0.999) / 20
+    ticks = []
+    while tick <= min(max(hi, 1.0), 1.0) + 1e-9:
+        ticks.append(round(tick, 2))
+        tick += 0.05
+    ax_top.set_yticks(ticks)
+    ax_top.set_yticklabels([f"{v * 100:.0f}%" for v in ticks])
     ax_top.set_ylabel("Pass@1 on OOD", fontsize=11, color=INK)
     ax_top.set_title(
         "Pass@1 per stage  ·  solid = overall  ·  dashed hollow = conditional thinking-only",
@@ -469,7 +496,7 @@ def build_timeline(path: Path, stages):
     ax_bot.bar(xs, means, width=0.58, color=[stage["color"] for stage in stages],
                alpha=0.9, edgecolor=WHITE, linewidth=1.2, zorder=3)
     head = max(means) if means else 1.0
-    for x, stage, value in zip(xs, stages, means):
+    for i, (x, stage, value) in enumerate(zip(xs, stages, means)):
         speed = []
         for bench in BENCHES:
             point = stage["benches"].get(bench)
@@ -479,17 +506,22 @@ def build_timeline(path: Path, stages):
         if stage is stages[0]:
             speed_text = "1.0× (reference)"
         else:
-            speed_text = " · ".join(speed) if speed else "speedup n/a"
+            speed_text = "\n".join(speed) if speed else "speedup n/a"
         rates = [f"{BENCH_LABEL[b]} {stage['benches'][b]['empty_rate'] * 100:.1f}%"
                  for b in BENCHES
                  if stage["benches"].get(b) and stage["benches"][b].get("empty_rate") is not None]
-        empty_text = "∅CoT " + " · ".join(rates) if rates else "∅CoT n/a"
-        ax_bot.text(x, value + head * 0.045, speed_text, ha="center", va="bottom",
-                    fontsize=8.6, color=INK, fontweight="bold")
-        ax_bot.text(x, value + head * 0.135, empty_text, ha="center", va="bottom",
-                    fontsize=8.2, color=MUTED)
-        ax_bot.text(x, value * 0.955, f"{value:,.0f} tok", ha="center", va="top",
-                    fontsize=8.6, color=WHITE, fontweight="bold", zorder=4)
+        empty_text = ("∅CoT\n" + "\n".join(rates)) if rates else "∅CoT n/a"
+        lift = head * (0.11 if i % 2 else 0.0)
+        ax_bot.text(x, value + head * 0.045 + lift, speed_text, ha="center", va="bottom",
+                    fontsize=7.8, color=INK, fontweight="bold", linespacing=1.05)
+        ax_bot.text(x, value + head * 0.19 + lift, empty_text, ha="center", va="bottom",
+                    fontsize=7.6, color=MUTED, linespacing=1.05)
+        if value < head * 0.12:
+            ax_bot.text(x, value + head * 0.012, f"{value:,.0f} tok", ha="center", va="bottom",
+                        fontsize=8.0, color=stage["color"], fontweight="bold", zorder=4)
+        else:
+            ax_bot.text(x, value * 0.955, f"{value:,.0f} tok", ha="center", va="top",
+                        fontsize=8.6, color=WHITE, fontweight="bold", zorder=4)
 
     ax_bot.set_xlim(-0.5, len(stages) - 0.5)
     ax_bot.set_ylim(0, head * 1.42)
@@ -511,9 +543,9 @@ def build_timeline(path: Path, stages):
     fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 0.105),
                ncol=len(labels), frameon=False, fontsize=9.5)
     fig.text(0.5, 0.032,
-             "Sources: results/results.jsonl (F0 gate) · results/eval_out/night1_ablations/f1b_ood_*_summary.json · "
-             "results/eval_out/vllm_ood_f1c/*_summary.json (+ per-problem JSONL for thinking / empty-CoT splits).",
-             fontsize=7.8, color=MUTED, ha="center", va="center")
+             "Sources: results/results.jsonl · night1_ablations/f1b_ood_*_summary.json · vllm_ood_f1c/*_summary.json · "
+             "wave3_fathom_move37/fathom_code_ood_*_summary.json (+ per-problem JSONL splits).",
+             fontsize=7.4, color=MUTED, ha="center", va="center")
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=DPI, facecolor=WHITE)
     plt.close(fig)
@@ -536,7 +568,6 @@ def pareto_front(points):
 
 
 def build_pareto(path: Path, stages):
-    import matplotlib
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.ticker import NullFormatter
@@ -553,45 +584,92 @@ def build_pareto(path: Path, stages):
         ax.grid(True, axis="x", color=GRID, linewidth=0.8, which="major")
 
         measured = []
+        requests = []
+        occupied = []
+        x_lo, x_hi = ax.get_xlim()
+        y_lo, y_hi = ax.get_ylim()
+        log_lo, log_hi = math.log10(x_lo), math.log10(x_hi)
+
+        def to_frac(px, py, log_lo=log_lo, log_hi=log_hi, y_lo=y_lo, y_hi=y_hi):
+            return ((math.log10(px) - log_lo) / (log_hi - log_lo),
+                    (py - y_lo) / (y_hi - y_lo))
+
+        def occupy(px, py, half_w=0.008, half_h=0.012, occupied=occupied):
+            fx, fy = to_frac(px, py)
+            occupied.append((fx - half_w, fy - half_h, fx + half_w, fy + half_h))
+
         for stage in stages:
             point = stage["benches"].get(bench)
             if not point:
                 continue
             x, y = point["total_mean"], point["pass1"]
             measured.append((x, y))
+            occupy(x, y)
             ax.scatter(x, y, s=105, marker=stage["marker"], color=stage["color"],
                        edgecolor=WHITE, linewidth=1.1, zorder=6)
-            dx, dy, ha = LABEL_OFFSETS[bench].get(stage["key"], (8, 8, "left"))
-            ax.annotate(f"{stage['short']} {y * 100:.1f}%", (x, y),
-                        textcoords="offset points", xytext=(dx, dy), ha=ha,
-                        fontsize=8.8, color=stage["color"], fontweight="bold",
-                        zorder=7)
+            requests.append((f"{stage['short']} {y * 100:.1f}%", (x, y),
+                             stage["color"], "normal", 8.8))
 
             if point.get("thinking_pass1") is not None and point.get("thinking_total"):
                 tx, ty = point["thinking_total"], point["thinking_pass1"]
-                measured.append((tx, ty))
-                ax.scatter(tx, ty, s=230, marker="*", facecolors=WHITE,
-                           edgecolors=stage["color"], linewidths=1.5, zorder=7)
-                dx, dy, ha = LABEL_OFFSETS[bench].get(f"{stage['key']}_think",
-                                                     (2, 12, "center"))
-                ax.annotate(f"{stage['short']} think {ty * 100:.1f}%", (tx, ty),
-                            textcoords="offset points", xytext=(dx, dy), ha=ha,
-                            fontsize=8.2, color=stage["color"], style="italic",
-                            zorder=7)
+                # Skip the star when the thinking subgroup is the whole run
+                # (it would sit exactly on the overall marker and its label).
+                if abs(tx - x) > 1e-6 or abs(ty - y) > 1e-9:
+                    measured.append((tx, ty))
+                    occupy(tx, ty, half_w=0.012, half_h=0.014)
+                    ax.scatter(tx, ty, s=230, marker="*", facecolors=WHITE,
+                               edgecolors=stage["color"], linewidths=1.5, zorder=7)
+                    requests.append((f"{stage['short']} think {ty * 100:.1f}%", (tx, ty),
+                                     stage["color"], "italic", 8.2))
 
             if point.get("empty_pass1") is not None and point.get("empty_total"):
                 ex, ey = point["empty_total"], point["empty_pass1"]
                 measured.append((ex, ey))
+                occupy(ex, ey, half_w=0.006, half_h=0.010)
                 ax.annotate("", xy=(ex, ey), xytext=(x, y),
                             arrowprops={"arrowstyle": "-|>", "color": GREY,
                                         "lw": 1.1, "shrinkA": 9, "shrinkB": 7,
                                         "connectionstyle": "arc3,rad=0.18"})
                 ax.scatter(ex, ey, s=48, marker="X", color=GREY, zorder=6)
-                dx, dy, ha = LABEL_OFFSETS[bench].get(f"{stage['key']}_empty",
-                                                     (8, -8, "left"))
-                ax.annotate(f"∅CoT {ey * 100:.1f}%", (ex, ey),
-                            textcoords="offset points", xytext=(dx, dy), ha=ha,
-                            fontsize=7.8, color=GREY, zorder=7)
+                requests.append((f"∅CoT {ey * 100:.1f}%", (ex, ey),
+                                 GREY, "normal", 7.8))
+
+        # Greedy label placement: pick the candidate offset with the least
+        # overlap against markers and already-placed labels.
+        candidates = [(8, 8, "left"), (8, -12, "left"), (-8, 8, "right"),
+                      (-8, -12, "right"), (0, 14, "center"), (0, -18, "center"),
+                      (14, 2, "left"), (-14, 2, "right"), (8, 22, "left"),
+                      (-8, 24, "right"), (0, 30, "center"), (0, -30, "center")]
+        placed = []
+        for text, (px, py), color, style, fs in requests:
+            fx, fy = to_frac(px, py)
+            best, best_pen = None, None
+            for dx, dy, ha in candidates:
+                ox, oy = dx / 420.0, dy / 300.0
+                width = len(text) * fs / 900.0
+                height = fs / 250.0
+                if ha == "left":
+                    rx = fx + ox
+                elif ha == "right":
+                    rx = fx + ox - width
+                else:
+                    rx = fx + ox - width / 2
+                ry = fy + oy - height / 2
+                rect = (rx, ry, rx + width, ry + height)
+                pen = 0.0
+                if rect[0] < -0.02 or rect[2] > 1.02 or rect[1] < -0.02 or rect[3] > 1.02:
+                    pen += 50.0
+                for other in occupied + placed:
+                    ow = max(0.0, min(rect[2], other[2]) - max(rect[0], other[0]))
+                    oh = max(0.0, min(rect[3], other[3]) - max(rect[1], other[1]))
+                    pen += ow * oh * 4000.0
+                if best_pen is None or pen < best_pen:
+                    best_pen, best = pen, (dx, dy, ha, rect)
+            dx, dy, ha, rect = best
+            ax.annotate(text, (px, py), textcoords="offset points", xytext=(dx, dy),
+                        ha=ha, fontsize=fs, color=color, style=style,
+                        fontweight="bold", zorder=7)
+            placed.append(rect)
 
         front = pareto_front(measured)
         if len(front) > 1:
@@ -612,8 +690,8 @@ def build_pareto(path: Path, stages):
         Line2D([], [], marker="X", color=GREY, lw=0, ms=7, label="empty-CoT + drop arrow"),
     ]
     fig.legend(handles=proxy_stage + proxy_extra, loc="lower center",
-               bbox_to_anchor=(0.5, 0.095), ncol=len(proxy_stage) + 2,
-               frameon=False, fontsize=9.2)
+               bbox_to_anchor=(0.5, 0.085), ncol=5,
+               frameon=False, fontsize=8.8)
     fig.text(0.07, 0.945, "OOD Pareto frontier: accuracy versus token budget",
              fontsize=17, fontweight="bold", color=INK, va="center")
     fig.text(0.07, 0.905,
@@ -621,9 +699,9 @@ def build_pareto(path: Path, stages):
              "stars = thinking-only subgroup;  arrows = empty-CoT drop.",
              fontsize=9.6, color=MUTED, va="center")
     fig.text(0.5, 0.025,
-             "Sources: results/results.jsonl · results/eval_out/night1_ablations/f1b_ood_*_summary.json · "
-             "results/eval_out/vllm_ood_f1c/*_summary.json (+ per-problem JSONL splits) · auto-load hook for new summaries.",
-             fontsize=7.8, color=MUTED, ha="center", va="center")
+             "Sources: results/results.jsonl · night1_ablations/f1b_ood_*_summary.json · vllm_ood_f1c/*_summary.json · "
+             "wave3_fathom_move37/fathom_code_ood_*_summary.json (+ per-problem JSONL splits) · auto-load hook.",
+             fontsize=7.4, color=MUTED, ha="center", va="center")
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=DPI, facecolor=WHITE)
     plt.close(fig)

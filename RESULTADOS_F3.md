@@ -1,6 +1,6 @@
 # F3: Linguagem otimizada (DSL) — fundação 0-CU, prompt telegráfico e LoRA estrutural (resultado)
 
-Concluído em 2026-12-20 (bateria OOD L4 `night1_ablations`). Os números de referência continuam sendo os do Dory L2 em [RESULTADOS_F0.md](RESULTADOS_F0.md); o resultado consolidado da F1 (SFT/GRPO/guarda) está em [RESULTADOS_F1.md](RESULTADOS_F1.md) §4.1. Fontes factuais: `results/eval_out/night1_ablations/*_summary.json`, `docs/status/MEGAZORD_LEDGER_2026-12-15.md` (§4.9), `docs/status/STATUS_2026-12-20.md`, `docs/status/F3_TOKENIZER_AUDIT_2026-12-16.md` e `docs/f3/F3_DSL_SPEC_v1.md`. Nenhum número deste arquivo deve ser citado fora do protocolo declarado.
+Concluído em 2026-12-20 (bateria OOD L4 `night1_ablations`). Os números de referência continuam sendo os do Dory L2 em [RESULTADOS_F0.md](RESULTADOS_F0.md); o resultado consolidado da F1 (SFT/GRPO/guarda) está em [RESULTADOS_F1.md](RESULTADOS_F1.md) §4.1. Fontes factuais: `results/eval_out/night1_ablations/*_summary.json`, `results/eval_out/wave3_fathom_move37/*`, `docs/status/MEGAZORD_LEDGER_2026-12-15.md` (§4.9), `docs/status/STATUS_2026-12-20.md`, `docs/status/F3_TOKENIZER_AUDIT_2026-12-16.md`, `docs/f3/FATHOM_CODE_DATASET_REPORT_2026-12-20.md` e `docs/f3/F3_DSL_SPEC_v1.md`. Nenhum número deste arquivo deve ser citado fora do protocolo declarado.
 
 > **Aviso sobre protocolos.**
 > 1. **Gate OOD oficial (este arquivo):** HE+ (n = 164) e MBPP+ (n = 378) via **vLLM**, `max_new_tokens = 16000`, `T = 1.0`, `top_p = 0.95`, `seed = 42`, L2, backend vLLM. Mesma família de amostragem do `eval_gate` do F0.
@@ -24,7 +24,7 @@ A leitura: o ganho grande da F3 é **estrutural** (remover rascunhos de código 
 
 ## 2. Bateria OOD L4 (2026-12-20) — contexto de todos os braços
 
-Fonte: `results/eval_out/night1_ablations/*_summary.json`. Cada braço é um modelo diferente; a comparação é contra a Base gate do F0 (não pareada) ou entre braços (também não pareada, problemas iguais mas sem JSONL por problema da Base).
+Fonte: `results/eval_out/night1_ablations/*_summary.json` e `results/eval_out/wave3_fathom_move37/*_summary.json` (Fathom-Code). Cada braço é um modelo diferente; a comparação é contra a Base gate do F0 (não pareada) ou entre braços (também não pareada, problemas iguais mas sem JSONL por problema da Base).
 
 | Braço | HE+ pass@1 | HE+ total tok | HE+ × | HE+ empty | MBPP+ pass@1 | MBPP+ total tok | MBPP+ × | MBPP+ empty |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -34,8 +34,9 @@ Fonte: `results/eval_out/night1_ablations/*_summary.json`. Cada braço é um mod
 | F1c + Think-Guard 16 | **91,46%** | 2.219,9 | 2,46× | 0,0% | **78,57%** | 1.767,2 | 2,39× | 0,0% |
 | **F1b + F3 prompt telegráfico (zero-shot)** | **88,41%** | 1.597,6 | **3,42×** | 0,0% | — | — | — | — |
 | **F3-Structural-Clean LoRA (r = 16)** | **84,76%** | 1.171,6 | **4,67×** | 0,0% | **70,11%** | 934,2 | **4,51×** | 0,0% |
+| **Fathom-Code LoRA (r = 16)** | **70,73%** | **352,7** | **15,50×** | **0,0%** | **56,61%** | **257,8** | **16,35×** | **0,0%** |
 
-Guard 16 e a leitura de Pareto estão em [RESULTADOS_F1.md](RESULTADOS_F1.md) §4.1; aqui ficam os dois braços específicos da F3.
+Guard 16 e a leitura de Pareto estão em [RESULTADOS_F1.md](RESULTADOS_F1.md) §4.1; aqui ficam os braços específicos da F3 (estrutural e Fathom-Code) e o gate esférico do Move 37. A linha Fathom-Code vem de `results/eval_out/wave3_fathom_move37/` (mesmo protocolo vLLM L2: `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `seed = 42`, cap 16.000).
 
 ## 3. F3 prompt telegráfico zero-shot (F1b + system prompt)
 
@@ -74,33 +75,72 @@ Treino: `f1b_sft_lora_colab` sobre `data/f3/f3_structural_clean_260.jsonl`; LoRA
 
 **Veredito: NEGATIVE RESULT (honesto).** Zerar o empty-CoT por poda heurística da linguagem **degrada** a acurácia: o LoRA é mais barato em tokens (4,51×–4,67×) mas perde acurácia contra o F1b, contra o F1c e contra o próprio prompt zero-shot da F3. O 0% de empty-CoT não é ganho se o acerto cai. A hipótese "estrutura limpa compensa" não se sustentou neste treino.
 
-## 5. O que fica, o que foi refutado, o que avançou
+## 5. Fathom-Code LoRA (r = 16) — compressão semântica extrema: negativo em acurácia, extremo de Pareto
 
-### 5.1 Refutado / negativo
+Braço da Wave 3 (2026-12-20): SFT LoRA sobre o corpus cognitivo destilado `data/f3/fathom_code_sft_338.jsonl` (338 linhas, 0 puladas, 0 longas, 0 CoT descartada; 343.697 tokens, 135.739 assistant). O relatório do corpus está em `docs/f3/FATHOM_CODE_DATASET_REPORT_2026-12-20.md`: 338 linhas, 0 CoT vazio, 1.037.365 → 48.060 tokens Dory exatos (**−95,37%**; mediana 2.677 → 142; p90 197,3; máximo 272; 100% dentro da janela deslizante de 1.024).
+
+Treino (`results/eval_out/wave3_fathom_move37/fathom_code_train_metrics.json`): `f1b_sft_lora_colab`, LoRA r = 16, alpha 32, dropout 0,05, 8 módulos-alvo, **32.440.320 parâmetros treináveis (0,81% de 4.007.669.760)**; 2 epochs, lr 0,0002, `max_seq_len = 4.096`, grad accum 8, micro-batch 1, seed 42; L4, peak VRAM 12,277 GB. **85 optimizer steps, loss 1,558657 → 0,448654, 0 micro-batches NaN**, 687.394 tokens em 1.912,87 s (359,4 tok/s). Convergência limpa.
+
+Gate OOD oficial via vLLM (L2, `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `presence_penalty = 0.0`, seed 42, cap 16.000):
+
+| Métrica | HE+ (n = 164) | MBPP+ (n = 378) |
+|---|---:|---:|
+| pass@1 | **70,73%** (116/164) | **56,61%** (214/378) |
+| Δ vs Base L2 | **−19,51 pp** | **−21,96 pp** |
+| CoT mean / Total mean | 121,65 / **352,68** | 115,49 / **257,81** |
+| Δ CoT vs Base | −97,71% | −97,22% |
+| Speedup em tokens totais vs Base | **15,50×** (−93,55%) | **16,35×** (−93,89%) |
+| Empty-CoT / truncamento | **0,0% / 0,0%** | **0,0% / 0,0%** |
+| wall / tok/s | 141,47 s / 408,9 | 131,67 s / 740,1 |
+
+**Leitura científica (negativa, honesta):** mesmo com **0% de empty-CoT** e convergência limpa, espremer um modelo 4B looped até ~115–122 tokens de CoT via SFT atravessa o **piso de computação serial** — o modelo deixa de simular/verificar o código passo a passo. É o extremo de Pareto da compressão de CoT num 4B: ~15,5×–16,35× menos tokens, mas −19,51 pp / −21,96 pp. Isso é consistente com (e ajuda a explicar por que) `F1c + Think-Guard 16` (**2,39×–2,46×**, **+1,22 pp** HE+ / **0,00 pp** MBPP+) ficar perto do joelho real de Pareto para compressão de CoT de eixo único num modelo 4B: a guarda recompra acurácia com tokens, enquanto a compressão semântica extrema paga em acurácia. Caveat: treino único, seed única, Δ não pareado (Base sem JSONL por problema) e subgrupo thinking auto-selecionado.
+
+## 6. Move 37 spherical hyper-token gate (Exp B) — INCONCLUSIVO, e nota de execução (Exp C)
+
+**Exp B (`move37_spherical_gate`, Colab L4):** 64 prompts, 109 spans, L = 2, `per_loop`, posições renumeradas, NLL em 32 tokens. Condições: C0 baseline full-span, C1 last-token, C2 first-token, C4 chordal mean, C5 Karcher mean, C6 shuffled mean e C7 random unit (controles negativos). Veredito: **INCONCLUSIVE**.
+
+- **C4 chordal mean:** top-1 **94,50%**, top-5 **99,08%**, KL mediana **0,0023**, dNLL(32) **+0,0034**.
+- **7/8 critérios pré-registrados GO aprovados**, incluindo GO-1a/1b (top-1/top-5), GO-2a/2b (KL mediana/p95), GO-3 (dNLL), GO-4 (C4 vence C1 com IC bootstrap pareado por prompt **[−0,0047, −0,0004]**) e GO-6 (cobertura de tipos de bloco).
+- **Falhou GO-5 (controle negativo):** C6 shuffled mean tem KL mediana **0,0024** (razão **0,952** vs limiar ≤ 0,50) e C7 random unit atinge top-1 **92,66%**, KL **0,0028** — os controles negativos chegam perto do teto.
+- Wilcoxon C4 vs C1: W = 2494,0, **p = 0,128** (não significativo apesar do IC bootstrap).
+
+**Leitura:** com substituição de span único, o prefixo é redundante o suficiente para que até vetores embaralhados/aleatórios preservem quase toda a distribuição seguinte (efeito de teto). O teste não distingue o gate esférico de um controle trivial. Próximos testes esféricos devem (a) comprimir frações multi-span (50–80% do CoT), (b) medir dNLL nos tokens de código pós-`</think>`, e/ou (c) usar warm-start esférico ponderado por atenção + micro-treino.
+
+**Exp C (nota de execução):** `eval_move37_ood_gate.py` (HF PyTorch, single-stream) atingiu o teto de segurança de 90 min no problema 6/18 e o runtime foi removido de forma limpa; nenhum processo ficou rodando. O gate funcional OOD (pass@1) do Move 37 deve ser rodado via **vLLM**.
+
+## 7. O que fica, o que foi refutado, o que avançou
+
+### 7.1 Refutado / negativo
 
 - **F3-Structural-Clean LoRA (§4):** 0% empty-CoT ao custo de −1,83 pp (HE+) / −2,38 pp (MBPP+) vs F1b e −3,66 pp (HE+) vs o prompt F3. **NÃO promovido.**
+- **Fathom-Code LoRA (§5):** compressão semântica extrema (−95,37% no CoT do corpus) com 0% empty-CoT, mas **−19,51 pp** (HE+) / **−21,96 pp** (MBPP+) vs Base a 15,50× / 16,35× menos tokens. Extremo de Pareto, não joelho. **NÃO promovido.**
 - **DSL lexical como alavanca principal (§1):** teto medido de −1,66%; 14 regras intuitivas rejeitadas pelo BPE. O ganho é estrutural, não sinonímico.
 
-### 5.2 Promissor
+### 7.2 Promissor
 
 - **F3 prompt telegráfico zero-shot (§3):** 88,41% HE+ com 0% empty e 3,42× menos tokens, sem nenhum treino. É a forma mais barata de supressor de `nothink` já medida (todas as 164 linhas pensam), e a ponte natural para a guarda de 16 tokens do §4.1 do RESULTADOS_F1.
 - **Corpus estrutural −49,56%:** base pronta para um treino futuro com objetivo explícito de preservar acurácia (o LoRA atual não preservou).
 
-### 5.3 Próximo teste discriminante
+### 7.3 Próximo teste discriminante
 
 Comparar, no mesmo gate OOD, `F1c + Guard 16` **com** e **sem** o prompt telegráfico F3, e treinar o corpus estrutural com a guarda ativa (o modelo aprende a pensar mais, não a calar). Barra pré-registrada: não cair abaixo da Base em nenhum dos dois benches com ≥50% de redução de tokens e `empty_cot = 0`.
 
-## 6. Onde cada número mora
+## 8. Onde cada número mora
 
 | O quê | Fonte |
 |---|---|
 | F3 prompt zero-shot HE+ | `results/eval_out/night1_ablations/f1b_f3prompt_he_plus_summary.json` |
 | F3-Structural LoRA OOD HE+/MBPP+ | `results/eval_out/night1_ablations/f3_struct_ood_{he_plus,mbpp_plus}_summary.json` |
 | Treino F3-Structural LoRA | `results/eval_out/night1_ablations/f3_train_metrics.json` |
+| Fathom-Code LoRA OOD HE+/MBPP+ | `results/eval_out/wave3_fathom_move37/fathom_code_ood_{he_plus,mbpp_plus}_summary.json` |
+| Treino Fathom-Code LoRA | `results/eval_out/wave3_fathom_move37/fathom_code_train_metrics.json` |
+| Corpus Fathom-Code | `docs/f3/FATHOM_CODE_DATASET_REPORT_2026-12-20.md` |
+| Gate esférico Move 37 (Exp B) | `results/eval_out/wave3_fathom_move37/move37_spherical_gate.{md,json}` |
+| Status da Wave 3 | `results/eval_out/wave3_fathom_move37/master_status_wave3.json` |
 | Guard 16 / F1b OOD / F1c OOD | `results/eval_out/night1_ablations/{f1c_guard16,f1b_ood}_*_summary.json`, `vllm_ood_f1c/` |
 | Base L2 gate | `results/results.jsonl` (linhas 9–10), [RESULTADOS_F0.md](RESULTADOS_F0.md) |
 | Auditoria do tokenizer + poda estrutural | `docs/status/F3_TOKENIZER_AUDIT_2026-12-16.md`, `data/f3/stats_f3*.json` |
 | Spec da DSL / gramática / parser | `docs/f3/F3_DSL_SPEC_v1.md`, `docs/f3/f3_dsl_v1.gbnf`, `lib/f3_dsl.py` |
 | Ledger completo | `docs/status/MEGAZORD_LEDGER_2026-12-15.md` (§4.9) |
 
-**Próximo passo:** a F3 não fecha a fase sozinha. Falta o gate pareado por problema e um treino estrutural com guarda que não derrube acurácia; a guarda de 16 tokens (§4.1 do RESULTADOS_F1) é hoje o achado Pareto-dominante da bateria.
+**Próximo passo:** a F3 não fecha a fase sozinha. Falta o gate pareado por problema e um treino estrutural com guarda que não derrube acurácia; a guarda de 16 tokens (§4.1 do RESULTADOS_F1) é hoje o achado Pareto-dominante da bateria. O gate funcional OOD do Move 37 (pass@1) deve rodar via vLLM (Exp C, §6).

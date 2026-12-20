@@ -261,6 +261,57 @@ def night1_f3_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def fathom_code_ood_rows() -> list[dict[str, Any]]:
+    """Wave 3 Fathom-Code LoRA OOD rows (HE+ n=164, MBPP+ n=378).
+
+    Same summary schema as f1b_ood_rows (overall pass@1/token means + thinking /
+    empty-CoT split with counts only). Both rows share run_id=fathom_code_vllm_ood.
+    """
+    bench_alias = {"he_plus": "humaneval+", "mbpp_plus": "mbpp+"}
+    rows: list[dict[str, Any]] = []
+    for rel in ("results/eval_out/wave3_fathom_move37/fathom_code_ood_he_plus_summary.json",
+                "results/eval_out/wave3_fathom_move37/fathom_code_ood_mbpp_plus_summary.json"):
+        d, _ = load_json(rel)
+        n = int(d["n"])
+        sampling = d.get("sampling") or {}
+        rows.append({
+            "run_id": "fathom_code_vllm_ood", "phase": "Fathom",
+            "model": d.get("model") or basename(d.get("merged_dir")) or "unknown",
+            "checkpoint": basename(d.get("model_path")),
+            "n_loops": sampling.get("n_recurrent_loops"),
+            "eval_tier": "gate",
+            "bench": bench_alias.get(str(d.get("bench")), str(d.get("bench"))),
+            "pass1": float(d["pass1"]),
+            "tokens_cot_mean": float(d["cot_mean"]),
+            "tokens_total_mean": float(d["total_mean"]),
+            "latency_mean_s": float(d["wall_s"]) / n,
+            "config": {
+                "tag": d.get("tag"), "merged_dir": d.get("merged_dir"),
+                "max_new_tokens": sampling.get("max_new_tokens"), "sampling": sampling,
+                "seed": sampling.get("seed"), "system_prompt_mode": d.get("system_prompt_mode"),
+                "system_prompt": d.get("system_prompt"),
+                "trunc_rate": d.get("trunc_rate"), "empty_cot_rate": d.get("empty_cot_rate"),
+                "wall_s": d.get("wall_s"), "tok_per_s": d.get("tok_per_s"),
+                "thinking_pass1": d.get("thinking_pass1"),
+                "empty_cot_pass1": d.get("empty_cot_pass1"),
+                "n_thinking": d.get("n_thinking"), "n_empty_cot": d.get("n_empty_cot"),
+                "min_think_tokens": d.get("min_think_tokens"),
+                "think_close_token_id": d.get("think_close_token_id"),
+                "think_guard_mechanism": d.get("think_guard_mechanism"),
+                "definitions": d.get("definitions"),
+                "per_problem_jsonl": d.get("per_problem_jsonl"), "source_file": rel,
+                "latency_source": "benchmark wall_s/n (derived; source records wall_s only)",
+                "caveats": [
+                    "full-benchmark vLLM OOD eval of merged Fathom-Code LoRA (r16) checkpoint",
+                    "thinking/empty-CoT split has pass@1 + counts only; per-subgroup token means not recorded",
+                ],
+            },
+            "n_problems": n, "se_pass1": se_pass1(float(d["pass1"]), n),
+            "seed": sampling.get("seed"), "timestamp": timestamp_of(rel),
+        })
+    return rows
+
+
 def perturb_rows() -> list[dict[str, Any]]:
     rel = "results/eval_out/vllm_ood_f1c/f1c_perturb_n12.json"
     d, _ = load_json(rel)
@@ -390,6 +441,7 @@ def main() -> None:
     rows += vllm_ood_rows()
     rows += f1b_ood_rows()
     rows += night1_f3_rows()
+    rows += fathom_code_ood_rows()
     rows += perturb_rows()
     rows += probe_mode_rows(
         "results/eval_out/move37_f1b_n6_2k.json", "move37_f1b_n6_2k", "Move37", "move37", "think_tokens")

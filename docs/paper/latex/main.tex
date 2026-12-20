@@ -84,7 +84,9 @@ prompts; its functional OOD pass@1 remains \pending{}. Two speculative
 inference-time mechanisms --- a parallel L1$\rightarrow$L2 draft/verify scheme
 (``Floodgates'') and an nGPT geodesic velocity exit gate --- are refuted by
 direct measurement, as is zero-shot direct logit-lens early exit (F2: 0.0\%
-probe/final top-1 agreement), and are reported as negative results. On OOD
+probe/final top-1 agreement), and are reported as negative results; a
+zero-train spherical hyper-token substitution gate is inconclusive (negative
+controls reach the same near-ceiling scores). On OOD
 EvalPlus~\cite{liu2023evalplus} via vLLM~\cite{kwon2023vllm} (PR \#60149;
 $L{=}2$, $T{=}1.0$, \texttt{top\_p=0.95}, \texttt{max\_new\_tokens=16000},
 141.2--178.4 tok/s on L4), F1c s10 trades pass@1 for a large token reduction
@@ -100,14 +102,17 @@ answers: conditional on emitting CoT, F1c exceeds Base L2 on both suites at a
 fraction of the token budget, while zero-CoT answers supply 73.9\% (HE+) /
 70.5\% (MBPP+) of all failures --- a bimodal premature-\texttt{nothink}
 failure mode shaped in part by length pressure (\texttt{len\_alpha=0.3}).
-A six-arm OOD sweep (Base L2, F1b, F1c, F1b+F3-Prompt, F1c+Think-Guard16,
-F3-Structural-Clean) attributes the mode: F1b alone already emits empty CoT on
-43.90\% (HE+) / 40.48\% (MBPP+) of problems, so Dr.\ GRPO is not its sole
-cause; a 16-token inference-time end-of-think guard (F1c+Think-Guard16)
-eliminates empty CoT and recovers Base accuracy (HE+ 0.9146 vs.\ 0.9024,
-$+1.22$~pp; MBPP+ 0.7857 vs.\ 0.7857, $0.00$~pp) at $-59.38\%$ / $-58.08\%$
-total tokens ($2.46\times$ / $2.39\times$), while heuristic structural pruning
-(F3-Structural-Clean) is a documented negative (HE+ 0.8476, MBPP+ 0.7011).
+A seven-arm OOD sweep (Base L2, F1b, F1c, F1b+F3-Prompt, F1c+Think-Guard16,
+F3-Structural-Clean, Fathom-Code) attributes the mode: F1b alone already emits
+empty CoT on 43.90\% (HE+) / 40.48\% (MBPP+) of problems, so Dr.\ GRPO is not
+its sole cause; a 16-token inference-time end-of-think guard
+(F1c+Think-Guard16) eliminates empty CoT and recovers Base accuracy (HE+ 0.9146
+vs.\ 0.9024, $+1.22$~pp; MBPP+ 0.7857 vs.\ 0.7857, $0.00$~pp) at $-59.38\%$ /
+$-58.08\%$ total tokens ($2.46\times$ / $2.39\times$), while heuristic
+structural pruning (F3-Structural-Clean) is a documented negative (HE+ 0.8476,
+MBPP+ 0.7011); the extreme-compression Fathom-Code LoRA (CoT 121.7 / 115.5, 0\%
+empty) reaches $15.50\times$ / $16.35\times$ token reduction at 0.7073 / 0.5661
+pass@1, the Pareto endpoint that locates the guard near the knee.
 \pending{} The uncensored 126-problem \texttt{custom\_quick} evaluation, Move
 37 functional OOD pass@1, LCB/SciCode, and a powered perturbation check
 remain outstanding (Section~\ref{sec:pending}).
@@ -735,6 +740,11 @@ Wall time (s) & 194.16 & 149.05 & $1.30\times$ \\
 \end{tabular}
 \end{table}
 
+An attempted functional OOD gate (\texttt{eval\_move37\_ood\_gate.py}, HF
+PyTorch single-stream) hit its 90-minute safety cap at problem 6/18; the
+runtime was deleted cleanly and no process was left running. Functional Move
+37 gating should run through vLLM (\pending{}, P1).
+
 \textbf{F2 adaptive probe:} see Section~\ref{sec:negative} (refuted; no
 throughput or accuracy gain).
 
@@ -750,22 +760,24 @@ two-sided Fisher exact tests of Table~\ref{tab:nothink}.
 \label{fig:nothink}
 \end{figure}
 
-\subsection{RQ3 (OOD) --- six-arm EvalPlus Pareto via vLLM:
+\subsection{RQ3 (OOD) --- seven-arm EvalPlus Pareto via vLLM:
 premature-\texttt{nothink}, its F1b origin, and its guard}
 \label{sec:ood}
 
 \begin{table*}[t]
 \centering\small
 \caption{OOD EvalPlus~\cite{liu2023evalplus} via vLLM~\cite{kwon2023vllm}
-(PR \#60149): six arms (Base L2 gate rows, F1b merged, F1c s10, F1b+F3
+(PR \#60149): seven arms (Base L2 gate rows, F1b merged, F1c s10, F1b+F3
 telegraphic prompt, F1c+end-of-think guard with minimum 16 think tokens
 [2-stage logit bias], F3-Structural-Clean SFT on the structural-pruned
-corpus), $L{=}2$ (\texttt{per\_loop}), official F0
+corpus, Fathom-Code LoRA SFT on the distilled cognitive-protocol corpus),
+$L{=}2$ (\texttt{per\_loop}), official F0
 sampling ($T{=}1.0$, \texttt{top\_p=0.95}, \texttt{top\_k=0},
 \texttt{presence\_penalty=0.0}, seed 42), \texttt{max\_new\_tokens=16000},
 batch 4, on L4 (141.2 tok/s HE+, 178.4 tok/s MBPP+; sources
-\texttt{results/eval\_out/vllm\_ood\_f1c/\{he\_plus,mbpp\_plus\}\_summary.json}
-and \texttt{results/eval\_out/night1\_ablations/*\_summary.json};
+\texttt{results/eval\_out/vllm\_ood\_f1c/\{he\_plus,mbpp\_plus\}\_summary.json},
+\texttt{results/eval\_out/night1\_ablations/*\_summary.json}
+and \texttt{results/eval\_out/wave3\_fathom\_move37/*\_summary.json};
 F1b+F3-Prompt was measured on HE+ only).
 Comparator: F0 Base L2 \emph{gate} rows (primary; the second HE+ Base row,
 \texttt{quick}, would give 0.9146 and $\Delta=-5.49$~pp --- the two Base HE+
@@ -784,12 +796,14 @@ HE+ (164) & F1c s10 & 0.8598 (141/164) & $-4.27$ & 958.8 & $-81.96\%$ & 1{,}226.
 HE+ (164) & F1b+F3-Prompt & 0.8841 (145/164) & $-1.83$ & 1{,}436.3 & $-72.98\%$ & 1{,}597.6 & $-70.77\%$ ($3.42\times$) & 0.00\% & 0.00\% \\
 HE+ (164) & \textbf{F1c+Think-Guard16} & \textbf{0.9146} (150/164) & $\mathbf{+1.22}$ & 2{,}044.0 & $-61.55\%$ & 2{,}219.9 & $-59.38\%$ ($2.46\times$) & 0.00\% & \textbf{0.00\%} \\
 HE+ (164) & F3-Structural-Clean & 0.8476 (139/164) & $-5.49$ & 1{,}014.3 & $-80.92\%$ & 1{,}171.6 & $-78.56\%$ ($4.67\times$) & 0.00\% & 0.00\% \\
+HE+ (164) & Fathom-Code LoRA & 0.7073 (116/164) & $-19.51$ & 121.65 & $-97.71\%$ & 352.68 & $-93.55\%$ ($15.50\times$) & 0.00\% & 0.00\% \\
 MBPP+ (378) & Base L2 (gate) & 0.7857 (297/378) & --- & 4{,}150.0 & --- & 4{,}216.0 & --- & 1.32\% (5/378) & N/A \\
 MBPP+ (378) & F1b merged & 0.7249 (274/378) & $-6.08$ & 940.1 & $-77.35\%$ & 1{,}071.6 & $-74.58\%$ ($3.93\times$) & 0.00\% & 40.48\% \\
 MBPP+ (378) & F1c s10 & 0.7222 (273/378) & $-6.35$ & 707.8 & $-82.95\%$ & 853.8 & $-79.75\%$ ($4.94\times$) & 0.00\% & 48.68\% \\
 MBPP+ (378) & F1b+F3-Prompt & \multicolumn{8}{c}{not run (HE+ only)} \\
 MBPP+ (378) & \textbf{F1c+Think-Guard16} & \textbf{0.7857} (297/378) & $\mathbf{0.00}$ & 1{,}697.4 & $-59.10\%$ & 1{,}767.2 & $-58.08\%$ ($2.39\times$) & 0.00\% & \textbf{0.00\%} \\
 MBPP+ (378) & F3-Structural-Clean & 0.7011 (265/378) & $-8.47$ & 860.0 & $-79.28\%$ & 934.2 & $-77.84\%$ ($4.51\times$) & 0.00\% & 0.00\% \\
+MBPP+ (378) & Fathom-Code LoRA & 0.5661 (214/378) & $-21.96$ & 115.49 & $-97.22\%$ & 257.81 & $-93.89\%$ ($16.35\times$) & 0.00\% & 0.00\% \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -798,12 +812,38 @@ Exact deltas vs Base (gate rows; unpaired): F1b HE+ $-3.66$~pp ($-6$
 problems), MBPP+ $-6.08$~pp ($-23$); F1c HE+ $-4.27$~pp ($-7$), MBPP+
 $-6.35$~pp ($-24$); F1b+F3-Prompt HE+ $-1.83$~pp ($-3$); F1c+Think-Guard16
 HE+ $+1.22$~pp ($+2$), MBPP+ $0.00$~pp ($0$); F3-Structural-Clean HE+
-$-5.49$~pp ($-9$), MBPP+ $-8.47$~pp ($-32$). All pass@1 / CoT / total /
+$-5.49$~pp ($-9$), MBPP+ $-8.47$~pp ($-32$); Fathom-Code HE+ $-19.51$~pp
+($-32$), MBPP+ $-21.96$~pp ($-83$). All pass@1 / CoT / total /
 empty-CoT values were cross-checked against the summary JSONs (and
 per-problem counts against
 \texttt{docs/status/AUTOFA\_NIGHT1\_F3\_COMPLETE\_2026-12-20.md});
 \texttt{empty\_cot} $\equiv$ zero CoT tokens. No cross-arm McNemar test is
 computed: Base per-problem rows do not exist.
+
+\textbf{Seventh arm --- Fathom-Code LoRA (extreme semantic compression;
+negative accuracy result / Pareto endpoint).} SFT LoRA ($r=16$, alpha 32,
+dropout 0.05, 32{,}440{,}320 trainable parameters $=0.81\%$ of 4{,}007{,}669{,}760)
+on \texttt{data/f3/fathom\_code\_sft\_338.jsonl}: 338 rows, 0 skipped, 0 too
+long, 0 dropped CoT; 343{,}697 tokens (135{,}739 assistant). The corpus report
+(\texttt{docs/f3/FATHOM\_CODE\_DATASET\_REPORT\_2026-12-20.md}) records 0 empty
+CoTs and an exact Dory-token CoT reduction of 1{,}037{,}365 $\rightarrow$
+48{,}060 ($-95.37\%$; median 2{,}677 $\rightarrow$ 142; p90 197.3; max 272;
+100\% inside the 1{,}024-token sliding window). Training converged cleanly
+(\texttt{fathom\_code\_train\_metrics.json}): 2 epochs, lr 0.0002,
+\texttt{max\_seq\_len} 4{,}096, grad accumulation 8, seed 42, L4 peak
+12.277~GB; 85 optimizer steps, loss 1.558657 $\rightarrow$ 0.448654, 0 NaN
+micro-batches, 687{,}394 tokens in 1{,}912.87~s (359.4 tok/s). OOD: HE+
+0.7073 (116/164), CoT 121.65 / total 352.68 ($15.50\times$); MBPP+ 0.5661
+(214/378), CoT 115.49 / total 257.81 ($16.35\times$); truncation and empty-CoT
+0.00\% on both. Read honestly: even with clean convergence and \textbf{0\%
+empty CoT}, squeezing a 4B looped model to $\approx$115--122 CoT tokens by SFT
+appears to cross the \textbf{serial-compute floor} (no room left for
+step-by-step code simulation/verification), which is why this is the Pareto
+\emph{endpoint} rather than the knee. It is consistent with the guard arm
+(2.39--2.46$\times$, $+1.22$ / $0.00$~pp) sitting near the true knee of
+single-axis CoT compression on a 4B model: the guard buys accuracy back with
+tokens, extreme semantic compression pays in accuracy. Caveats: single
+training run, single seed, unpaired deltas, self-selected thinking subgroup.
 
 \begin{figure}[t]
 \centering
@@ -909,7 +949,8 @@ ID & Pending measurement & Protocol required before the claim can be made \\
 P1 & Move 37 functional OOD pass@1 & Sandboxed \texttt{custom\_quick} pass@1
 for \texttt{L1}-think $\rightarrow$ \texttt{L2}-code vs.\ pure L2 at matched
 decoding (compute/throughput gain in Section~\ref{sec:f1c} is not an accuracy
-claim) \\
+claim). The attempted HF PyTorch single-stream run hit its 90-minute cap at
+problem 6/18; run via vLLM \\
 P2 & Remaining OOD benches (HE+/MBPP+ contamination DONE/CLEAN) & LCB/SciCode
 paired F1b/F1c vs.\ base L2 on the production \texttt{vllm} backend with wall
 time / tok/s recorded. The prompt-level train-vs-EvalPlus contamination check
@@ -1011,6 +1052,32 @@ measured range. There is no usable exit signal in this statistic. Decision:
 $\cos(h_{in}, h_{loop1})$ gate; it does not refute all latent-geometry
 signals, but no alternative signal has been measured.)
 
+\subsection{Zero-train spherical hyper-token gate --- INCONCLUSIVE}
+\label{sec:sphericalgate}
+
+Hypothesis: a hidden state inside a CoT span can be replaced by a spherical
+summary (chordal mean on the unit sphere) with negligible change to the
+next-token distribution, giving a zero-train hyper-token compressor.
+Measurement (\texttt{results/eval\_out/wave3\_fathom\_move37/%
+move37\_spherical\_gate.json}; Colab L4; 64 prompts, 109 spans, $L{=}2$,
+\texttt{per\_loop}, renumbered positions, NLL over 32 tokens): conditions C0
+baseline full-span, C1 last-token, C2 first-token, C4 chordal mean, C5 Karcher
+mean, and the negative controls C6 shuffled mean and C7 random unit.
+C4 chordal mean reaches top-1 0.9450, top-5 0.9908, median KL 0.00227 and
+dNLL(32) $+0.0034$; it beats C1 on the paired bootstrap CI
+$[-0.0047, -0.0004]$ (clustered by prompt), though the Wilcoxon signed-rank
+test is not significant ($W=2494.0$, $p=0.128$). 7 of 8 pre-registered GO
+checks pass, but \textbf{GO-5 (effect size vs.\ shuffled mean) fails}: C6
+shuffled mean has median KL 0.00238 (ratio 0.952 vs the $\le 0.50$ threshold)
+and C7 random unit reaches top-1 0.9266 with KL 0.00279. With single-span
+substitution the prefix is redundant enough that shuffled or random vectors
+preserve almost the whole next-token distribution (a ceiling effect), so the
+test cannot distinguish the spherical gate from a trivial control. Verdict:
+\textbf{INCONCLUSIVE}, not a positive result and not a refutation of spherical
+methods. Future tests should compress multi-span fractions (50--80\% of the
+CoT), measure dNLL on post-\texttt{\textless/think\textgreater} code tokens, and/or use
+attention-weighted spherical warm-start plus micro-training.
+
 \subsection{F2 adaptive per-token direct probe --- REFUTED}
 \label{sec:f2probe}
 
@@ -1066,8 +1133,8 @@ MBPP+ 0.7011 (265/378) on the OOD protocol of Section~\ref{sec:ood}, i.e.
 $-5.49$ / $-8.47$~pp vs Base and $-1.83$ / $-2.38$~pp vs F1b, with 0.00\%
 empty-CoT and CoT 1{,}014.3 / 860.0 (total 1{,}171.6 / 934.2, $4.67\times$ /
 $4.51\times$). Its zero empty-CoT is the one clear behavioral gain (it never
-collapses to \texttt{nothink}), but its MBPP+ pass@1 is the lowest of the six
-arms. Decision: \textbf{NOT ADOPTED} as an accuracy compressor. The $-49.56\%$
+collapses to \texttt{nothink}), but its MBPP+ pass@1 is below every arm
+except the extreme Fathom-Code compressor. Decision: \textbf{NOT ADOPTED} as an accuracy compressor. The $-49.56\%$
 corpus reduction is a tokenizer-level fact, not an OOD-quality claim; no
 statistical test is computed because Base per-problem rows do not exist.
 
@@ -1165,11 +1232,13 @@ uncensored OOD EvalPlus buys $4.46\times$ (HE+) / $4.94\times$ (MBPP+)
 total-token reduction for $-4.27$ / $-6.35$~pp, a loss concentrated not in
 general compression but in a bimodal premature-\texttt{nothink} mode (73.9\% /
 70.5\% of failures at zero CoT; conditional on thinking, F1c exceeds Base on
-both suites). The six-arm OOD sweep attributes that mode to F1b SFT itself
+both suites). The seven-arm OOD sweep attributes that mode to F1b SFT itself
 (F1b empty-CoT 43.90\% / 40.48\%), and a 16-token end-of-think guard removes
 it, restoring Base accuracy (HE+ $+1.22$~pp, MBPP+ $0.00$~pp) at
 $2.46\times$ / $2.39\times$ total-token reduction; heuristic F3 structural
-pruning, by contrast, is a documented negative (0.8476 / 0.7011). Move 37
+pruning, by contrast, is a documented negative (0.8476 / 0.7011), and the
+Fathom-Code extreme-compression arm marks the Pareto endpoint
+($15.50\times$ / $16.35\times$ at 0.7073 / 0.5661, 0\% empty-CoT). Move 37
 routing cuts effective layers/token by 30.2\% at
 $1.42\times$ decode throughput on built-in prompts, pending functional OOD
 pass@1. Three inference-time mechanisms (parallel-mask drafting at
@@ -1472,8 +1541,10 @@ foundation only, Section~\ref{sec:pending}),
 \texttt{docs/status/AUTOFA\_NIGHT1\_F3\_COMPLETE\_2026-12-20.md}, and
 \texttt{docs/status/F5\_VOCAB\_AUDIT\_2026-12-16.md}
 (Appendix~\ref{app:f5}), with the F1c OOD summary/perturbation JSONs under
-\texttt{results/eval\_out/vllm\_ood\_f1c/} and the six-arm OOD summaries under
-\texttt{results/eval\_out/night1\_ablations/}. Derived percentages are computed
+\texttt{results/eval\_out/vllm\_ood\_f1c/}, the six-arm OOD summaries under
+\texttt{results/eval\_out/night1\_ablations/}, and the Wave 3 Fathom-Code /
+spherical-gate artifacts under
+\texttt{results/eval\_out/wave3\_fathom\_move37/}. Derived percentages are computed
 from the published means in those ledgers and labeled ``(derived)'' where they
 appear. No external literature numbers are introduced.
 

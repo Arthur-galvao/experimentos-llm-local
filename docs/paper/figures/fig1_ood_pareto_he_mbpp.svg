@@ -57,6 +57,8 @@
   <text x="303.49" y="163.96" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#E69F00" text-anchor="start" font-weight="normal">F1c+Guard16 0.9146</text>
   <circle cx="197.39" cy="271.01" r="7" fill="#FFFFFF" stroke="#E69F00" stroke-width="2.4"/>
   <text x="187.39" y="262.01" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#E69F00" text-anchor="end" font-weight="normal">F3-Clean 0.8476</text>
+  <circle cx="122.33" cy="400.73" r="7" fill="#FFFFFF" stroke="#E69F00" stroke-width="2.4"/>
+  <text x="132.33" y="391.73" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#E69F00" text-anchor="start" font-weight="normal">Fathom-Code LoRA 0.7073</text>
   <circle cx="591.01" cy="220.24" r="8" fill="#0072B2" stroke="#FFFFFF" stroke-width="2"/>
   <rect x="194.89" y="252.23" width="15" height="15" fill="#D55E00" stroke="#FFFFFF" stroke-width="2"/>
   <polygon points="271.89,185.53 280.89,194.53 271.89,203.53 262.89,194.53" fill="#009E73" stroke="#FFFFFF" stroke-width="2"/>
@@ -117,6 +119,8 @@
   <text x="964.4" y="319.21" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#E69F00" text-anchor="start" font-weight="normal">F1c+Guard16 0.7857</text>
   <circle cx="862.76" cy="406.52" r="7" fill="#FFFFFF" stroke="#E69F00" stroke-width="2.4"/>
   <text x="852.76" y="422.52" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#E69F00" text-anchor="end" font-weight="normal">F3-Clean 0.7011</text>
+  <circle cx="788.36" cy="531.32" r="7" fill="#FFFFFF" stroke="#E69F00" stroke-width="2.4"/>
+  <text x="798.36" y="522.32" font-family="Helvetica, Arial, sans-serif" font-size="9.5" fill="#E69F00" text-anchor="start" font-weight="normal">Fathom-Code LoRA 0.5661</text>
   <circle cx="1223.76" cy="328.21" r="8" fill="#0072B2" stroke="#FFFFFF" stroke-width="2"/>
   <rect x="846.41" y="379.44" width="15" height="15" fill="#D55E00" stroke="#FFFFFF" stroke-width="2"/>
   <polygon points="918.45,268.81 927.45,277.81 918.45,286.81 909.45,277.81" fill="#009E73" stroke="#FFFFFF" stroke-width="2"/>
@@ -139,10 +143,10 @@
   <polygon points="806,573 813,581 806,589 799,581" fill="#FFFFFF" stroke="#CC79A7" stroke-width="2"/>
   <text x="820" y="585" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="normal">F1b OOD merged (overall; split labelled)</text>
   <circle cx="1156" cy="581" r="6.5" fill="#FFFFFF" stroke="#E69F00" stroke-width="2"/>
-  <text x="1170" y="585" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="normal">Night1/F3 auto-loaded</text>
+  <text x="1170" y="585" font-family="Helvetica, Arial, sans-serif" font-size="11.5" fill="#1A1A1A" text-anchor="start" font-weight="normal">Night1/F3/Fathom auto-loaded</text>
   <rect x="40" y="610" width="1280" height="88" fill="#F7F7F7" stroke="#E69F00" stroke-width="1.4" stroke-dasharray="6 4"/>
-  <text x="58" y="634" font-family="Helvetica, Arial, sans-serif" font-size="12.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">AUTO-LOAD HOOK  ·  results/eval_out/night1_ablations/*.json</text>
-  <text x="58" y="655" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#555555" text-anchor="start" font-weight="normal">Upcoming Night1/F3 JSONs with bench=he_plus|mbpp_plus, pass@1 and mean total tokens are plotted automatically as hollow markers.</text>
-  <text x="58" y="676" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#E69F00" text-anchor="start" font-weight="bold">Status: 12 JSON file(s) scanned, 5 Pareto point(s) auto-loaded (HE+ 3, MBPP+ 2); F1b OOD (2 file(s)) plotted explicitly.</text>
+  <text x="58" y="634" font-family="Helvetica, Arial, sans-serif" font-size="12.5" fill="#1A1A1A" text-anchor="start" font-weight="bold">AUTO-LOAD HOOK  ·  night1_ablations/*.json  +  wave3_fathom_move37/fathom_code_ood_*_summary.json</text>
+  <text x="58" y="655" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#555555" text-anchor="start" font-weight="normal">Upcoming Night1/F3 JSONs and the Fathom-Code LoRA OOD summaries with bench=he_plus|mbpp_plus, pass@1 and mean total tokens are plotted automatically as hollow markers.</text>
+  <text x="58" y="676" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#E69F00" text-anchor="start" font-weight="bold">Status: 14 JSON file(s) scanned, 7 Pareto point(s) auto-loaded (HE+ 4, MBPP+ 3); F1b OOD (2 file(s)) plotted explicitly.</text>
   <text x="58" y="693" font-family="Helvetica, Arial, sans-serif" font-size="10.5" fill="#555555" text-anchor="start" font-weight="normal">No pending result is imputed: absent or not-yet-compatible files are skipped gracefully (0 fabricated values).</text>
 </svg>

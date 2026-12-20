@@ -49,6 +49,8 @@ SOURCES = [
     ("results/eval_out/night1_ablations/f1b_f3prompt_he_plus_summary.json", "L4 OOD F1b+F3Prompt HE+"),
     ("results/eval_out/night1_ablations/f3_struct_ood_he_plus_summary.json", "L4 OOD F3-Clean HE+"),
     ("results/eval_out/night1_ablations/f3_struct_ood_mbpp_plus_summary.json", "L4 OOD F3-Clean MBPP+"),
+    ("results/eval_out/wave3_fathom_move37/fathom_code_ood_he_plus_summary.json", "Wave 3 Fathom-Code LoRA HE+"),
+    ("results/eval_out/wave3_fathom_move37/fathom_code_ood_mbpp_plus_summary.json", "Wave 3 Fathom-Code LoRA MBPP+"),
 ]
 # CU balance 2026-12-16: session dory-vllm-l4 spent 7.38 CU, 0 active sessions.
 # Brief-reported: no JSON source on disk records CU. Supersedes 169.26 CU (2026-12-15).
@@ -62,7 +64,7 @@ def load(root: Path, rel: str):
         return None
     try:
         return json.loads(p.read_text(encoding="utf-8"))
-    except Exception as exc:  # corrupt/partial file must not kill the report
+    except (OSError, ValueError, UnicodeError) as exc:  # corrupt/partial file must not kill the report
         print(f"[warn] unreadable {rel}: {exc}", file=sys.stderr)
         return None
 
@@ -76,7 +78,7 @@ def num(v, nd=2):
         return "—"
     try:
         return f"{float(v):,.{nd}f}"
-    except Exception:
+    except (TypeError, ValueError):
         return esc(v)
 
 
@@ -173,7 +175,7 @@ def bar_chart(groups, w=920, h=300, ymax=None, yfmt="{:.2f}"):
             x += bw + 6
         s.append(f'<text x="{L+gi*gw+gw/2:.1f}" y="{h-14}" fill="#c9d6ea" font-size="12" text-anchor="middle">{esc(cat)}</text>')
     legend = " &nbsp; ".join(
-        f'<span style="color:{dict((lab,col) for _,it in groups for lab,v,col in it).get(l,"#fff")}">■</span> {esc(l)}'
+        f'<span style="color:{ {lab: col for _, it in groups for lab, v, col in it}.get(l, "#fff")}">■</span> {esc(l)}'
         for l in labels)
     s.append(f'<text x="{L}" y="{T-8}" fill="#c9d6ea" font-size="12">{legend}</text></svg>')
     return "".join(s)
@@ -274,10 +276,10 @@ def f1c_gate_section(f1c_doc, base_doc, paired):
         ci_s = f"[{num(ci[0],1)}, {num(ci[1],1)}]" if len(ci) == 2 else "—"
         sign_p = (cot.get("sign_test") or {}).get("p_value")
         rows.append([sc, f"{num(fv.get('pass1'),2)} vs {num(bv.get('pass1'),2)}",
-                     f"{num(bv.get('n_cot_tokens_mean'),1)} → {num(fv.get('n_cot_tokens_mean'),1)} "
-                     f"({delta_pct(fv.get('n_cot_tokens_mean'), bv.get('n_cot_tokens_mean'))}; CI {ci_s}; sign p={num(sign_p,3)})",
-                     f"{num(bv.get('n_total_tokens_mean'),1)} → {num(fv.get('n_total_tokens_mean'),1)} "
-                     f"({delta_pct(fv.get('n_total_tokens_mean'), bv.get('n_total_tokens_mean'))})",
+                     (f"{num(bv.get('n_cot_tokens_mean'),1)} → {num(fv.get('n_cot_tokens_mean'),1)} "
+                      f"({delta_pct(fv.get('n_cot_tokens_mean'), bv.get('n_cot_tokens_mean'))}; CI {ci_s}; sign p={num(sign_p,3)})"),
+                     (f"{num(bv.get('n_total_tokens_mean'),1)} → {num(fv.get('n_total_tokens_mean'),1)} "
+                      f"({delta_pct(fv.get('n_total_tokens_mean'), bv.get('n_total_tokens_mean'))})"),
                      f"{pct(bv.get('empty_cot_rate'))} → {pct(fv.get('empty_cot_rate'))}",
                      f"{num(wall.get('speedup'),2)}×" if wall.get("speedup") is not None else "—",
                      num(pas.get("mcnemar_p_value"), 3)])
@@ -380,6 +382,8 @@ ABLATION_ARMS = [
      "F3 prompting on F1b compresses HE+ heavily; MBPP+ was not evaluated."),
     ("F3-Structural-Clean", "f3_struct", "REFUTED accuracy recovery", "bad",
      "Cleaner structural data does not recover accuracy; it only shortens traces."),
+    ("Fathom-Code LoRA", "fathom", "COMPRESSED (accuracy trade-off)", "warn",
+     "Fathom-Code r16 LoRA cuts total tokens ~15.5× (HE+) / ~16.4× (MBPP+) versus Base L2 at lower pass@1."),
 ]
 
 
@@ -391,7 +395,7 @@ def ood_ablation_section(ablation):
     if not any(d for docs in ablation.values() for d in docs.values()):
         return ("<h2>L4 OOD Ablation Arms</h2><p class='muted'>⏳ Pending — "
                 "Night1 summary JSONs not found under <code>results/eval_out/night1_ablations/</code>.</p>")
-    colors = {"f1c_guard16": C_ACC, "f1b_f3prompt": C_WARN, "f3_struct": C_BAD}
+    colors = {"f1c_guard16": C_ACC, "f1b_f3prompt": C_WARN, "f3_struct": C_BAD, "fathom": "#fb923c"}
     rows = []
     pass_items = {b: [("Base L2", OOD_BASE[b]["pass1"], C_BASE)] for b in ("HE+", "MBPP+")}
     tok_items = {b: [("Base L2", OOD_BASE[b]["total_mean"], C_BASE)] for b in ("HE+", "MBPP+")}
@@ -425,7 +429,8 @@ def ood_ablation_section(ablation):
             + badge("F3-Clean refuted", "bad") + "</h2>"
             "<p class='muted'>L2, vLLM, T=1.0 · top_p=0.95 · seed=42 · cap 16,000, HumanEval+ (n=164) and MBPP+ (n=378). "
             "Base = F0 Base L2 gate rows. Every number is read at build time from "
-            "<code>results/eval_out/night1_ablations/*_summary.json</code>.</p>")
+            "<code>results/eval_out/night1_ablations/*_summary.json</code> and "
+            "<code>results/eval_out/wave3_fathom_move37/fathom_code_ood_*_summary.json</code>.</p>")
     chart = ("<h3>pass@1 by arm</h3>" + bar_chart([(b, pass_items[b]) for b in pass_items], yfmt="{:.0%}", ymax=1.0)
              + "<h3>Mean total tokens by arm</h3>"
              + bar_chart([(b, tok_items[b]) for b in tok_items], yfmt="{:,.0f}"))
@@ -561,6 +566,10 @@ def main(argv=None):
             "HE+": data["results/eval_out/night1_ablations/f3_struct_ood_he_plus_summary.json"],
             "MBPP+": data["results/eval_out/night1_ablations/f3_struct_ood_mbpp_plus_summary.json"],
         },
+        "fathom": {
+            "HE+": data["results/eval_out/wave3_fathom_move37/fathom_code_ood_he_plus_summary.json"],
+            "MBPP+": data["results/eval_out/wave3_fathom_move37/fathom_code_ood_mbpp_plus_summary.json"],
+        },
     }
     f1c_summ = (f1c or {}).get("summary", {})
     f1c_steps_n = len([s for s in (f1c or {}).get("steps", []) if s.get("skipped") is not True])
@@ -660,14 +669,14 @@ def main(argv=None):
         ["L4 Self-Spec (theory)", "~90.5% seq agreement claimed at a≈0.9", "Headline theory only — NOT measured on disk; Floodgates bench below is the measured test", badge("CLAIMED", "warn"),
          "scripts/floodgates_dory_drafter.py:49 (theory, a=0.9)"],
         ["Floodgates K=8 (measured)",
-         f"speedup {num(fagg.get('speedup_decode_vs_baseline'),2)}× · accept {pct(fagg.get('acceptance_rate'))} · "
-         f"accepted/verify {num(fagg.get('accepted_per_verify'),2)} (n={fagg.get('problems','—')})",
+         (f"speedup {num(fagg.get('speedup_decode_vs_baseline'),2)}× · accept {pct(fagg.get('acceptance_rate'))} · "
+          f"accepted/verify {num(fagg.get('accepted_per_verify'),2)} (n={fagg.get('problems','—')})"),
          "Slower than baseline L2 verify — drafting cost not repaid", badge("REJECTED", "bad"),
          "checkpoints/floodgates_dory_k8/floodgates_bench.json"],
         ["F1b SFT LoRA r16 · A100 8K",
-         f"loss {num(tsumm.get('first_loss'),3)}→{num(tsumm.get('last_loss'),3)} · 80 steps · "
-         f"CoT Δ {delta_pct(f1b_over.get('n_cot_tokens_mean'), base_over.get('n_cot_tokens_mean'))} @ Δpass@1 "
-         f"{delta_pp(f1b_over.get('pass1'), base_over.get('pass1'))} (4K gate, censored)",
+         (f"loss {num(tsumm.get('first_loss'),3)}→{num(tsumm.get('last_loss'),3)} · 80 steps · "
+          f"CoT Δ {delta_pct(f1b_over.get('n_cot_tokens_mean'), base_over.get('n_cot_tokens_mean'))} @ Δpass@1 "
+          f"{delta_pp(f1b_over.get('pass1'), base_over.get('pass1'))} (4K gate, censored)"),
          "Compression on easy tier without pass@1 loss in paired gate; final verdict needs 126-problem / 81,920-token gate",
          badge("APPROVED*", "ok"), "train_metrics.json + paired eval_out/*.json"],
         ["F2 Adaptive Loops (direct probe, conf=0.85, n=6)",
