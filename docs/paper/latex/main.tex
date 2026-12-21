@@ -85,8 +85,10 @@ inference-time mechanisms --- a parallel L1$\rightarrow$L2 draft/verify scheme
 (``Floodgates'') and an nGPT geodesic velocity exit gate --- are refuted by
 direct measurement, as is zero-shot direct logit-lens early exit (F2: 0.0\%
 probe/final top-1 agreement), and are reported as negative results; a
-zero-train spherical hyper-token substitution gate is inconclusive (negative
-controls reach the same near-ceiling scores). On OOD
+zero-train spherical hyper-token substitution gate is inconclusive in its
+first protocol (negative controls reach the same near-ceiling scores) and a
+NO\_GO in its second (the boundary distribution improves but post-CoT code NLL
+does not). On OOD
 EvalPlus~\cite{liu2023evalplus} via vLLM~\cite{kwon2023vllm} (PR \#60149;
 $L{=}2$, $T{=}1.0$, \texttt{top\_p=0.95}, \texttt{max\_new\_tokens=16000},
 141.2--178.4 tok/s on L4), F1c s10 trades pass@1 for a large token reduction
@@ -1077,6 +1079,29 @@ test cannot distinguish the spherical gate from a trivial control. Verdict:
 methods. Future tests should compress multi-span fractions (50--80\% of the
 CoT), measure dNLL on post-\texttt{\textless/think\textgreater} code tokens, and/or use
 attention-weighted spherical warm-start plus micro-training.
+
+\subsection{Zero-train spherical hyper-token gate v2 --- NO\_GO}
+\label{sec:sphericalgatev2}
+
+A second protocol (\texttt{results/eval\_out/wave5\_hypotheses/%
+move37\_spherical\_gate\_v2.json}; 48 prompts, $K{=}16$ hyper-tokens, NLL over
+64 post-\texttt{\textless/think\textgreater} code tokens, $L{=}2$) targets the
+gaps above and returns a definitive negative. Anti-ceiling controls pass:
+cross-shuffled CoT (C6) gives dNLL $+0.3111$ at top-1 0.5833 and dropping the
+CoT (C8) gives $+0.3586$ at top-1 0.1667, so the CoT is demonstrably used. The
+boundary distribution does improve: directional-salience weighting (C4
+salience) reaches top-1 0.8333 and median KL 0.6723, versus 0.5417 / 1.4719
+for the uniform chordal mean and 0.5833 / 1.0318 for C1 block-last, and it
+beats C1 on the paired prompt-clustered 95\% bootstrap CI $[-0.0179,
+-0.0000]$. But code NLL does not recover: C4 salience gives dNLL(code)
+$+0.2915$ against $+0.3111$ for the C6 control, only 6.3\% of the gap (ratio
+0.937, failing the pre-registered $\le 0.50$ threshold). At $K{=}16$
+hyper-tokens per span ($\approx 150{:}1$ averaging) the code distribution
+collapses to the level of a negative control even though the boundary
+distribution looks better. Verdict: \textbf{NO\_GO} for zero-train spherical
+averaging at this extreme ratio. The next diagnostic is a bottom-up Pareto
+sweep of the compression ratio ($2{:}1 \rightarrow 32{:}1$), measuring code
+dNLL at each point.
 
 \subsection{F2 adaptive per-token direct probe --- REFUTED}
 \label{sec:f2probe}

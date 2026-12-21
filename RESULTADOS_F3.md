@@ -106,6 +106,12 @@ Gate OOD oficial via vLLM (L2, `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `presence
 
 **Leitura:** com substituição de span único, o prefixo é redundante o suficiente para que até vetores embaralhados/aleatórios preservem quase toda a distribuição seguinte (efeito de teto). O teste não distingue o gate esférico de um controle trivial. Próximos testes esféricos devem (a) comprimir frações multi-span (50–80% do CoT), (b) medir dNLL nos tokens de código pós-`</think>`, e/ou (c) usar warm-start esférico ponderado por atenção + micro-treino.
 
+**Exp B v2 (`move37_spherical_gate_v2`, Colab L4):** 48 prompts, K = 16 hyper-tokens, NLL em 64 tokens de código pós-`</think>`, L = 2. **Veredito: NO_GO.** Controles anti-teto **aprovados**: ANTI-CEILING-1 (C6 cross-shuffled: dNLL **+0,3111**, top-1 **58,33%**) e ANTI-CEILING-2 (C8 drop-CoT: dNLL **+0,3586**, top-1 **16,67%**) — o CoT é de fato usado.
+
+- **A fronteira melhora:** C4 salience (média ponderada por saliência direcional) atinge top-1 **83,33%** e KL mediana **0,6723**, contra **54,17%** / **1,4719** da média chordal uniforme (C4 chordal) e **58,33%** / **1,0318** do C1 block-last. C4 salience vence C1 no IC bootstrap 95% pareado por prompt **[−0,0179, −0,0000]** (média pareada −0,0088; V2-2 PASS).
+- **Mas o NLL de código não se recupera:** dNLL(code) **+0,2915** vs **+0,3111** do C6 cross-shuffled → só **6,3%** do gap recuperado (razão **0,937** > 0,50; **V2-1 FAIL**). A distribuição de código fica no nível do controle negativo, apesar da fronteira melhor.
+- **Leitura:** isto é NO_GO definitivo para a média esférica zero-train no regime extremo de ~150:1 (K = 16 hyper-tokens por span). Próximo diagnóstico: varredura de Pareto *bottom-up* da razão de compressão (**2:1 → 32:1**), medindo dNLL no código em cada ponto, em vez de atacar direto o extremo.
+
 **Exp C (nota de execução):** `eval_move37_ood_gate.py` (HF PyTorch, single-stream) atingiu o teto de segurança de 90 min no problema 6/18 e o runtime foi removido de forma limpa; nenhum processo ficou rodando. O gate funcional OOD (pass@1) do Move 37 deve ser rodado via **vLLM**.
 
 ## 7. O que fica, o que foi refutado, o que avançou
@@ -135,7 +141,8 @@ Comparar, no mesmo gate OOD, `F1c + Guard 16` **com** e **sem** o prompt telegr�
 | Fathom-Code LoRA OOD HE+/MBPP+ | `results/eval_out/wave3_fathom_move37/fathom_code_ood_{he_plus,mbpp_plus}_summary.json` |
 | Treino Fathom-Code LoRA | `results/eval_out/wave3_fathom_move37/fathom_code_train_metrics.json` |
 | Corpus Fathom-Code | `docs/f3/FATHOM_CODE_DATASET_REPORT_2026-12-20.md` |
-| Gate esférico Move 37 (Exp B) | `results/eval_out/wave3_fathom_move37/move37_spherical_gate.{md,json}` |
+| Gate esférico Move 37 (Exp B v1) | `results/eval_out/wave3_fathom_move37/move37_spherical_gate.{md,json}` |
+| Gate esférico Move 37 (Exp B v2, NO_GO) | `results/eval_out/wave5_hypotheses/move37_spherical_gate_v2.{md,json}` |
 | Status da Wave 3 | `results/eval_out/wave3_fathom_move37/master_status_wave3.json` |
 | Guard 16 / F1b OOD / F1c OOD | `results/eval_out/night1_ablations/{f1c_guard16,f1b_ood}_*_summary.json`, `vllm_ood_f1c/` |
 | Base L2 gate | `results/results.jsonl` (linhas 9–10), [RESULTADOS_F0.md](RESULTADOS_F0.md) |
