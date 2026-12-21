@@ -80,15 +80,18 @@ elimination (6/6 spontaneous empty-CoT, $-100\%$ mean CoT) and $-25.5\%$
 overall CoT, under the same 4K censoring caveat. Move 37 phase-asymmetric
 routing (\texttt{L1}-think $\rightarrow$ \texttt{L2}-code) cuts effective
 layers/token by 30.2\% at $1.42\times$ decode throughput on built-in coding
-prompts; its functional OOD pass@1 remains \pending{}. Two speculative
+prompts; its two-phase vLLM OOD arm now measures 0.8902 / 0.7646 pass@1 at
+$3.56\times$ / $3.76\times$ compute reduction with 0\% empty-CoT, while
+sandboxed \texttt{custom\_quick} pass@1 remains \pending{}. Two speculative
 inference-time mechanisms --- a parallel L1$\rightarrow$L2 draft/verify scheme
 (``Floodgates'') and an nGPT geodesic velocity exit gate --- are refuted by
 direct measurement, as is zero-shot direct logit-lens early exit (F2: 0.0\%
 probe/final top-1 agreement), and are reported as negative results; a
 zero-train spherical hyper-token substitution gate is inconclusive in its
-first protocol (negative controls reach the same near-ceiling scores) and a
+first protocol (negative controls reach the same near-ceiling scores), a
 NO\_GO in its second (the boundary distribution improves but post-CoT code NLL
-does not). On OOD
+does not), and a constructive-to-destructive phase transition in its third
+(averaging beats pruning at $m{=}2$ but loses at $m{=}16$). On OOD
 EvalPlus~\cite{liu2023evalplus} via vLLM~\cite{kwon2023vllm} (PR \#60149;
 $L{=}2$, $T{=}1.0$, \texttt{top\_p=0.95}, \texttt{max\_new\_tokens=16000},
 141.2--178.4 tok/s on L4), F1c s10 trades pass@1 for a large token reduction
@@ -104,8 +107,8 @@ answers: conditional on emitting CoT, F1c exceeds Base L2 on both suites at a
 fraction of the token budget, while zero-CoT answers supply 73.9\% (HE+) /
 70.5\% (MBPP+) of all failures --- a bimodal premature-\texttt{nothink}
 failure mode shaped in part by length pressure (\texttt{len\_alpha=0.3}).
-A seven-arm OOD sweep (Base L2, F1b, F1c, F1b+F3-Prompt, F1c+Think-Guard16,
-F3-Structural-Clean, Fathom-Code) attributes the mode: F1b alone already emits
+An eight-arm OOD sweep (Base L2, F1b, F1c, F1b+F3-Prompt, F1c+Think-Guard16,
+F3-Structural-Clean, Fathom-Code, Move 37 Two-Phase) attributes the mode: F1b alone already emits
 empty CoT on 43.90\% (HE+) / 40.48\% (MBPP+) of problems, so Dr.\ GRPO is not
 its sole cause; a 16-token inference-time end-of-think guard
 (F1c+Think-Guard16) eliminates empty CoT and recovers Base accuracy (HE+ 0.9146
@@ -116,7 +119,7 @@ MBPP+ 0.7011); the extreme-compression Fathom-Code LoRA (CoT 121.7 / 115.5, 0\%
 empty) reaches $15.50\times$ / $16.35\times$ token reduction at 0.7073 / 0.5661
 pass@1, the Pareto endpoint that locates the guard near the knee.
 \pending{} The uncensored 126-problem \texttt{custom\_quick} evaluation, Move
-37 functional OOD pass@1, LCB/SciCode, and a powered perturbation check
+37 sandboxed pass@1, LCB/SciCode, and a powered perturbation check
 remain outstanding (Section~\ref{sec:pending}).
 \end{abstract}
 
@@ -172,8 +175,10 @@ remains \pending{} (P3).
 generation phase (e.g., shallow loops while thinking, deeper loops while
 coding --- ``Move 37''; or adaptively per token --- F2) to recover the accuracy
 of $L{=}2$ at a cost closer to $L{=}1$? Move 37 recovers a measured
-compute/throughput saving (Section~\ref{sec:f1c}) with functional OOD pass@1
-still \pending{}; the F2 direct per-token probe is refuted
+compute/throughput saving (Section~\ref{sec:f1c}) and its two-phase vLLM arm
+measures functional OOD pass@1 (0.8902 / 0.7646 at $3.56\times$ / $3.76\times$
+compute reduction, Section~\ref{sec:ood}); sandboxed \texttt{custom\_quick}
+pass@1 is still \pending{}, and the F2 direct per-token probe is refuted
 (Section~\ref{sec:negative}).
 \end{itemize}
 
@@ -362,8 +367,10 @@ code segment. Rationale: RQ1 shows $L{=}2$ buys accuracy over $L{=}1$ at equal
 tokens, but the purchase may only be needed where the answer is materialized.
 Measured on F1b ($n=6$ built-in coding prompts, greedy, 2{,}048-token cap;
 Section~\ref{sec:f1c}) it reduces effective layers/token and raises decode
-throughput; \pending{} functional OOD pass@1 on sandboxed
-\texttt{custom\_quick} is still outstanding.
+throughput. The two-phase vLLM arm (F1c + guard 16) now measures functional
+OOD pass@1 on EvalPlus: 0.8902 HE+ / 0.7646 MBPP+ at 0\% empty-CoT and
+$3.56\times$ / $3.76\times$ compute reduction (Section~\ref{sec:ood});
+\pending{} sandboxed \texttt{custom\_quick} pass@1 is still outstanding.
 \item \textbf{F2 adaptive loops.} Per-token adaptive loop allocation probed
 directly from the post-first-loop latent (\texttt{lm\_head(h\_loop1)},
 confidence threshold 0.85), alongside a spherical/geodesic exit signal in nGPT
@@ -726,9 +733,10 @@ censored protocol.
 \texttt{L2}-code) on F1b (\texttt{results/eval\_out/move37\_f1b\_n6\_2k.json};
 $n=6$ built-in coding prompts, greedy, 2{,}048-token cap, \texttt{last\_loop}
 KV). This is a compute/throughput measurement on built-in prompts, not a
-functional accuracy gate: \pending{} functional OOD pass@1 on sandboxed
-\texttt{custom\_quick} remains outstanding, and no pass@1 claim is made for
-Move 37.}
+functional accuracy gate: the two-phase vLLM OOD arm is reported separately in
+Table~\ref{tab:ood} (Section~\ref{sec:ood}), \pending{} sandboxed
+\texttt{custom\_quick} pass@1 remains outstanding, and no pass@1 claim is made
+for this built-in-prompt table.}
 \label{tab:move37}
 \begin{tabular}{lrrr}
 \toprule
@@ -762,24 +770,26 @@ two-sided Fisher exact tests of Table~\ref{tab:nothink}.
 \label{fig:nothink}
 \end{figure}
 
-\subsection{RQ3 (OOD) --- seven-arm EvalPlus Pareto via vLLM:
-premature-\texttt{nothink}, its F1b origin, and its guard}
+\subsection{RQ3 (OOD) --- eight-arm EvalPlus Pareto via vLLM:
+premature-\texttt{nothink}, its F1b origin, its guard, and phase-routed loops}
 \label{sec:ood}
 
 \begin{table*}[t]
 \centering\small
 \caption{OOD EvalPlus~\cite{liu2023evalplus} via vLLM~\cite{kwon2023vllm}
-(PR \#60149): seven arms (Base L2 gate rows, F1b merged, F1c s10, F1b+F3
+(PR \#60149): eight arms (Base L2 gate rows, F1b merged, F1c s10, F1b+F3
 telegraphic prompt, F1c+end-of-think guard with minimum 16 think tokens
 [2-stage logit bias], F3-Structural-Clean SFT on the structural-pruned
-corpus, Fathom-Code LoRA SFT on the distilled cognitive-protocol corpus),
-$L{=}2$ (\texttt{per\_loop}), official F0
+corpus, Fathom-Code LoRA SFT on the distilled cognitive-protocol corpus,
+Move 37 Two-Phase [F1c + guard 16, $L{=}1$ think $\rightarrow$ $L{=}2$ code]),
+$L{=}2$ (\texttt{per\_loop}) except the Move 37 think phase, official F0
 sampling ($T{=}1.0$, \texttt{top\_p=0.95}, \texttt{top\_k=0},
 \texttt{presence\_penalty=0.0}, seed 42), \texttt{max\_new\_tokens=16000},
 batch 4, on L4 (141.2 tok/s HE+, 178.4 tok/s MBPP+; sources
 \texttt{results/eval\_out/vllm\_ood\_f1c/\{he\_plus,mbpp\_plus\}\_summary.json},
-\texttt{results/eval\_out/night1\_ablations/*\_summary.json}
-and \texttt{results/eval\_out/wave3\_fathom\_move37/*\_summary.json};
+\texttt{results/eval\_out/night1\_ablations/*\_summary.json},
+\texttt{results/eval\_out/wave3\_fathom\_move37/*\_summary.json}
+and \texttt{results/eval\_out/wave6\_pareto\_move37\_f1d/*\_summary.json};
 F1b+F3-Prompt was measured on HE+ only).
 Comparator: F0 Base L2 \emph{gate} rows (primary; the second HE+ Base row,
 \texttt{quick}, would give 0.9146 and $\Delta=-5.49$~pp --- the two Base HE+
@@ -799,6 +809,7 @@ HE+ (164) & F1b+F3-Prompt & 0.8841 (145/164) & $-1.83$ & 1{,}436.3 & $-72.98\%$ 
 HE+ (164) & \textbf{F1c+Think-Guard16} & \textbf{0.9146} (150/164) & $\mathbf{+1.22}$ & 2{,}044.0 & $-61.55\%$ & 2{,}219.9 & $-59.38\%$ ($2.46\times$) & 0.00\% & \textbf{0.00\%} \\
 HE+ (164) & F3-Structural-Clean & 0.8476 (139/164) & $-5.49$ & 1{,}014.3 & $-80.92\%$ & 1{,}171.6 & $-78.56\%$ ($4.67\times$) & 0.00\% & 0.00\% \\
 HE+ (164) & Fathom-Code LoRA & 0.7073 (116/164) & $-19.51$ & 121.65 & $-97.71\%$ & 352.68 & $-93.55\%$ ($15.50\times$) & 0.00\% & 0.00\% \\
+HE+ (164) & Move 37 Two-Phase (L1$\rightarrow$L2) & 0.8902 (146/164) & $-1.22$ & 2{,}116.9 & $-60.17\%$ & 2{,}291.3 & $-58.08\%$ ($2.39\times$; $3.56\times$ compute) & 9.76\% & 0.00\% \\
 MBPP+ (378) & Base L2 (gate) & 0.7857 (297/378) & --- & 4{,}150.0 & --- & 4{,}216.0 & --- & 1.32\% (5/378) & N/A \\
 MBPP+ (378) & F1b merged & 0.7249 (274/378) & $-6.08$ & 940.1 & $-77.35\%$ & 1{,}071.6 & $-74.58\%$ ($3.93\times$) & 0.00\% & 40.48\% \\
 MBPP+ (378) & F1c s10 & 0.7222 (273/378) & $-6.35$ & 707.8 & $-82.95\%$ & 853.8 & $-79.75\%$ ($4.94\times$) & 0.00\% & 48.68\% \\
@@ -806,6 +817,7 @@ MBPP+ (378) & F1b+F3-Prompt & \multicolumn{8}{c}{not run (HE+ only)} \\
 MBPP+ (378) & \textbf{F1c+Think-Guard16} & \textbf{0.7857} (297/378) & $\mathbf{0.00}$ & 1{,}697.4 & $-59.10\%$ & 1{,}767.2 & $-58.08\%$ ($2.39\times$) & 0.00\% & \textbf{0.00\%} \\
 MBPP+ (378) & F3-Structural-Clean & 0.7011 (265/378) & $-8.47$ & 860.0 & $-79.28\%$ & 934.2 & $-77.84\%$ ($4.51\times$) & 0.00\% & 0.00\% \\
 MBPP+ (378) & Fathom-Code LoRA & 0.5661 (214/378) & $-21.96$ & 115.49 & $-97.22\%$ & 257.81 & $-93.89\%$ ($16.35\times$) & 0.00\% & 0.00\% \\
+MBPP+ (378) & Move 37 Two-Phase (L1$\rightarrow$L2) & 0.7646 (289/378) & $-2.12$ & 1{,}634.5 & $-60.62\%$ & 1{,}704.3 & $-59.57\%$ ($2.47\times$; $3.76\times$ compute) & 7.67\% & 0.00\% \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -815,7 +827,8 @@ problems), MBPP+ $-6.08$~pp ($-23$); F1c HE+ $-4.27$~pp ($-7$), MBPP+
 $-6.35$~pp ($-24$); F1b+F3-Prompt HE+ $-1.83$~pp ($-3$); F1c+Think-Guard16
 HE+ $+1.22$~pp ($+2$), MBPP+ $0.00$~pp ($0$); F3-Structural-Clean HE+
 $-5.49$~pp ($-9$), MBPP+ $-8.47$~pp ($-32$); Fathom-Code HE+ $-19.51$~pp
-($-32$), MBPP+ $-21.96$~pp ($-83$). All pass@1 / CoT / total /
+($-32$), MBPP+ $-21.96$~pp ($-83$); Move 37 Two-Phase HE+ $-1.22$~pp
+($-2$), MBPP+ $-2.12$~pp ($-8$). All pass@1 / CoT / total /
 empty-CoT values were cross-checked against the summary JSONs (and
 per-problem counts against
 \texttt{docs/status/AUTOFA\_NIGHT1\_F3\_COMPLETE\_2026-12-20.md});
@@ -846,6 +859,25 @@ step-by-step code simulation/verification), which is why this is the Pareto
 single-axis CoT compression on a 4B model: the guard buys accuracy back with
 tokens, extreme semantic compression pays in accuracy. Caveats: single
 training run, single seed, unpaired deltas, self-selected thinking subgroup.
+
+\textbf{Eighth arm --- Move 37 Two-Phase (\texttt{F1c + Guard16 + L1$\rightarrow$L2};
+phase-routed loops).} Generate the think segment at $L{=}1$ and switch to
+$L{=}2$ for code, keeping the 16-token end-of-think guard
+(\texttt{results/eval\_out/wave6\_pareto\_move37\_f1d/%
+f1c\_guard16\_move37\_twophase\_\{he\_plus,mbpp\_plus\}\_summary.json}). HE+
+($n=164$): pass@1 0.8902 (146/164, $-1.22$~pp vs Base L2 0.9024), CoT
+2{,}116.9 / total 2{,}291.3, effective sublayers per token 75.04 versus 112.0
+at pure $L{=}2$ ($3.56\times$ compute reduction), empty-CoT 0.00\%, think
+truncation 9.76\% (16/164 hit the 4{,}096 cap; clean-closed subset 135/148
+$=91.22\%$, truncated 11/16 $=68.75\%$), 270.3 tok/s. MBPP+ ($n=378$): 0.7646
+(289/378, $-2.12$~pp vs 0.7857), CoT 1{,}634.5 / total 1{,}704.3, 73.64
+effective sublayers per token ($3.76\times$ compute reduction), empty-CoT
+0.00\%, think truncation 7.67\% (29/378; clean-closed 282/349 $=80.80\%$,
+truncated 7/29 $=24.14\%$), 390.7 tok/s. Read honestly: phase routing keeps
+almost all of Base L2 accuracy at $\approx$2.4$\times$ fewer total tokens and
+$3.6$--$3.8\times$ less effective compute with zero empty-CoT; the price is
+$-1.22$ / $-2.12$~pp and a $\approx$8--10\% truncated think phase. The delta
+remains unpaired (no Base per-problem rows).
 
 \begin{figure}[t]
 \centering
@@ -948,11 +980,13 @@ made. Nothing in this paper should be cited for these items.}
 \toprule
 ID & Pending measurement & Protocol required before the claim can be made \\
 \midrule
-P1 & Move 37 functional OOD pass@1 & Sandboxed \texttt{custom\_quick} pass@1
+P1 & Move 37 functional OOD pass@1 & HE+/MBPP+ vLLM two-phase arm
+\textbf{DONE} (0.8902 / 0.7646, $3.56\times$ / $3.76\times$ compute reduction,
+Section~\ref{sec:ood}). Still pending: sandboxed \texttt{custom\_quick} pass@1
 for \texttt{L1}-think $\rightarrow$ \texttt{L2}-code vs.\ pure L2 at matched
-decoding (compute/throughput gain in Section~\ref{sec:f1c} is not an accuracy
-claim). The attempted HF PyTorch single-stream run hit its 90-minute cap at
-problem 6/18; run via vLLM \\
+decoding (the compute/throughput gain in Section~\ref{sec:f1c} is not itself an
+accuracy claim). The attempted HF PyTorch single-stream run hit its 90-minute
+cap at problem 6/18; run via vLLM \\
 P2 & Remaining OOD benches (HE+/MBPP+ contamination DONE/CLEAN) & LCB/SciCode
 paired F1b/F1c vs.\ base L2 on the production \texttt{vllm} backend with wall
 time / tok/s recorded. The prompt-level train-vs-EvalPlus contamination check
@@ -992,8 +1026,9 @@ fast gate (Section~\ref{sec:f1c}); F1c OOD HE+/MBPP+ vLLM evaluation with
 premature-\texttt{nothink} attribution, custom-suite and HE+/MBPP+ OOD
 contamination audits (CLEAN, Section~\ref{sec:protocol}), and the $n=12$
 perturbation check (Sections~\ref{sec:protocol}, \ref{sec:ood}); Move 37
-compute/throughput measurement on built-in prompts (Section~\ref{sec:f1c},
-functional OOD pass@1 still P1); F2 direct probe --- refuted, not pending
+compute/throughput measurement on built-in prompts and two-phase OOD arm
+(Sections~\ref{sec:f1c}--\ref{sec:ood}; sandboxed \texttt{custom\_quick}
+pass@1 still P1); F2 direct probe --- refuted, not pending
 (Section~\ref{sec:negative}); P6 (F1b-merged OOD ablation and F1c-v2
 inference-time guard) DONE (Section~\ref{sec:ood}). Phase F3 0-CU foundation completed (no
 trained-generation claim): see Appendix~\ref{app:f3} for the F3 clean-corpus
@@ -1102,6 +1137,29 @@ distribution looks better. Verdict: \textbf{NO\_GO} for zero-train spherical
 averaging at this extreme ratio. The next diagnostic is a bottom-up Pareto
 sweep of the compression ratio ($2{:}1 \rightarrow 32{:}1$), measuring code
 dNLL at each point.
+
+\subsection{Bottom-up spherical Pareto sweep v3 --- constructive-to-destructive phase transition}
+\label{sec:sphericalgatev3}
+
+The sweep prescribed above (\texttt{results/eval\_out/wave6\_pareto\_move37\_f1d/%
+move37\_spherical\_pareto\_v3.\{md,json\}}; 32 prompts, fixed block sizes
+$m\in\{2,4,8,16,32\}$, 64 code-NLL tokens, $L{=}2$) passes both anti-ceiling
+controls (C8 drop-CoT dNLL $+0.4055$; every C6 cross-shuffled $\ge +0.2873$)
+and maps the curve point by point. At $m{=}2$ the salience mean (C4) gives
+dNLL $+0.0549$ ($\mathbf{90.9\%}$ gap recovery) and strictly beats top-1
+pruning (C\_keep\_top1, $+0.0740$ / 87.7\%) with paired 95\% CI
+$[-0.0294,-0.0083]$: \textbf{constructive spherical superposition} ---
+averaging combines complementary information that pruning discards. At
+$m{=}4$ both are at the Pareto knee ($\mathbf{60.0\%}$ vs $\mathbf{62.1\%}$,
+\textbf{TIE}; CI $[-0.0024,+0.0171]$), and at $m{=}8$ recovery falls to
+$25$--$28\%$ (TIE; CI $[-0.0095,+0.0269]$). At $m{=}16$ the ordering
+\textbf{inverts} (\textbf{PRUNING\_WINS}: C\_keep\_top1 $+0.2375$ / 18.2\%
+vs C4 salience $+0.2577$ / 11.3\%; CI $[+0.0005,+0.0425]$) and at $m{=}32$
+both collapse ($3.7\%$ vs $5.5\%$, TIE). Verdict: spherical averaging is
+\textbf{constructive} at shallow compression, neutral around the knee, and
+\textbf{destructive} past $m{\approx}16$ --- a measured
+constructive-to-destructive phase transition of superposition, not a single
+extreme-ratio failure.
 
 \subsection{F2 adaptive per-token direct probe --- REFUTED}
 \label{sec:f2probe}
@@ -1228,7 +1286,9 @@ including the premature-\texttt{nothink} attribution, which is observational
 (self-selected subgroup), though the F1b-merged ablation (P6, DONE) now shows
 that F1b alone installs the mode and the guard result remains single-seed and
 unpaired. Move 37's built-in-prompt measurement supports a
-compute/throughput claim only; functional OOD pass@1 is \pending{} (P1). F2's
+compute/throughput claim, and its two-phase vLLM arm is a functional OOD
+measurement (unpaired, single seed; Section~\ref{sec:ood}); sandboxed
+\texttt{custom\_quick} pass@1 is \pending{} (P1). F2's
 direct probe is refuted outright (Section~\ref{sec:f2probe}), not merely
 unproven.
 \item \textbf{Single-model, single-family scope.} All training uses TACO
@@ -1257,7 +1317,7 @@ uncensored OOD EvalPlus buys $4.46\times$ (HE+) / $4.94\times$ (MBPP+)
 total-token reduction for $-4.27$ / $-6.35$~pp, a loss concentrated not in
 general compression but in a bimodal premature-\texttt{nothink} mode (73.9\% /
 70.5\% of failures at zero CoT; conditional on thinking, F1c exceeds Base on
-both suites). The seven-arm OOD sweep attributes that mode to F1b SFT itself
+both suites). The eight-arm OOD sweep attributes that mode to F1b SFT itself
 (F1b empty-CoT 43.90\% / 40.48\%), and a 16-token end-of-think guard removes
 it, restoring Base accuracy (HE+ $+1.22$~pp, MBPP+ $0.00$~pp) at
 $2.46\times$ / $2.39\times$ total-token reduction; heuristic F3 structural
@@ -1265,13 +1325,15 @@ pruning, by contrast, is a documented negative (0.8476 / 0.7011), and the
 Fathom-Code extreme-compression arm marks the Pareto endpoint
 ($15.50\times$ / $16.35\times$ at 0.7073 / 0.5661, 0\% empty-CoT). Move 37
 routing cuts effective layers/token by 30.2\% at
-$1.42\times$ decode throughput on built-in prompts, pending functional OOD
-pass@1. Three inference-time mechanisms (parallel-mask drafting at
+$1.42\times$ decode throughput on built-in prompts, and its two-phase vLLM
+arm holds 0.8902 / 0.7646 OOD pass@1 at $3.56\times$ / $3.76\times$ compute
+reduction (0\% empty-CoT, unpaired, sandboxed \texttt{custom\_quick} still
+pending). Three inference-time mechanisms (parallel-mask drafting at
 $0.53\times$ with 13.87\% acceptance; a geodesic exit gate at $\cos\approx$
 0.02--0.09 observed range, \texttt{mean\_cos\_in\_l1} 0.036--0.038; zero-shot
 direct logit-lens exit at 0.0\% probe/final agreement) are refuted and removed
 from the design space. The decisive remaining experiments --- Move 37
-functional OOD pass@1 (P1), the remaining LCB/SciCode OOD benches (P2;
+sandboxed pass@1 (P1), the remaining LCB/SciCode OOD benches (P2;
 HE+/MBPP+ contamination audit DONE/CLEAN, Section~\ref{sec:protocol}), the
 uncensored $n=126$ suite (P3), a powered perturbation check (P4) --- are enumerated as
 \pending{} in Section~\ref{sec:pending} and remain to be run before any final
@@ -1330,7 +1392,13 @@ per-problem join on \texttt{task\_id}, 18/18 matched).
 (vs.\ base L2 \texttt{results/eval\_out/base\_l2\_q18\_4k.jsonl}); paired
 stats \texttt{docs/status/PAIRED\_STATS.md}.
 \item Move 37 method/results: \texttt{results/eval\_out/move37\_f1b\_n6\_2k.json}
-(built-in prompts; functional OOD pass@1 \pending{}, P1).
+(built-in prompts); two-phase OOD arm
+\texttt{results/eval\_out/wave6\_pareto\_move37\_f1d/%
+f1c\_guard16\_move37\_twophase\_\{he\_plus,mbpp\_plus\}\_summary.json}
+(sandboxed \texttt{custom\_quick} pass@1 \pending{}, P1).
+\item Move 37 spherical Pareto sweep v3:
+\texttt{results/eval\_out/wave6\_pareto\_move37\_f1d/%
+move37\_spherical\_pareto\_v3.\{md,json\}} (Section~\ref{sec:sphericalgatev3}).
 \item F2 adaptive direct probe:
 \texttt{results/eval\_out/f2\_adaptive\_f1b\_n6\_2k.json} (refuted,
 Section~\ref{sec:f2probe}).

@@ -24,7 +24,7 @@ A leitura: o ganho grande da F3 é **estrutural** (remover rascunhos de código 
 
 ## 2. Bateria OOD L4 (2026-12-20) — contexto de todos os braços
 
-Fonte: `results/eval_out/night1_ablations/*_summary.json` e `results/eval_out/wave3_fathom_move37/*_summary.json` (Fathom-Code). Cada braço é um modelo diferente; a comparação é contra a Base gate do F0 (não pareada) ou entre braços (também não pareada, problemas iguais mas sem JSONL por problema da Base).
+Fonte: `results/eval_out/night1_ablations/*_summary.json`, `results/eval_out/wave3_fathom_move37/*_summary.json` (Fathom-Code) e `results/eval_out/wave6_pareto_move37_f1d/*_summary.json` (Move 37 two-phase). Cada braço é um modelo diferente; a comparação é contra a Base gate do F0 (não pareada) ou entre braços (também não pareada, problemas iguais mas sem JSONL por problema da Base). O braço Move 37 two-phase é o **8º braço oficial** do gate OOD (542 problemas: 164 HE+ + 378 MBPP+).
 
 | Braço | HE+ pass@1 | HE+ total tok | HE+ × | HE+ empty | MBPP+ pass@1 | MBPP+ total tok | MBPP+ × | MBPP+ empty |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -35,8 +35,14 @@ Fonte: `results/eval_out/night1_ablations/*_summary.json` e `results/eval_out/wa
 | **F1b + F3 prompt telegráfico (zero-shot)** | **88,41%** | 1.597,6 | **3,42×** | 0,0% | — | — | — | — |
 | **F3-Structural-Clean LoRA (r = 16)** | **84,76%** | 1.171,6 | **4,67×** | 0,0% | **70,11%** | 934,2 | **4,51×** | 0,0% |
 | **Fathom-Code LoRA (r = 16)** | **70,73%** | **352,7** | **15,50×** | **0,0%** | **56,61%** | **257,8** | **16,35×** | **0,0%** |
+| **Move 37 Two-Phase (F1c + Guard16 + L1→L2)** | **89,02%** | 2.291,3 | **2,39×** (3,56× compute) | **0,0%** | **76,46%** | 1.704,3 | **2,47×** (3,76× compute) | **0,0%** |
 
 Guard 16 e a leitura de Pareto estão em [RESULTADOS_F1.md](RESULTADOS_F1.md) §4.1; aqui ficam os braços específicos da F3 (estrutural e Fathom-Code) e o gate esférico do Move 37. A linha Fathom-Code vem de `results/eval_out/wave3_fathom_move37/` (mesmo protocolo vLLM L2: `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `seed = 42`, cap 16.000).
+
+**Move 37 Two-Phase vLLM (`F1c + Guard16 + L1→L2`, 8º braço oficial).** CoT gerado com `L = 1` (fase think) e código com `L = 2` (fase code), guarda de 16 tokens no `</think>`, mesmo protocolo vLLM (`T = 1.0`, `top_p = 0.95`, `top_k = 0`, `seed = 42`, cap 16.000):
+- **HE+ (n = 164):** **89,02%** (146/164; −1,22 pp vs Base L2 90,24%), `total_mean = 2.291,3`, `cot_mean = 2.116,9`, `effective_sublayers_per_token = 75,04` (vs 112,0 a L2) → **3,56× menos computação que a Base L2**, `empty_cot = 0,0%`, `think_trunc = 9,76%` (16/164 no cap de 4.096; subconjunto fechado limpo 135/148 = 91,22%, truncado 11/16 = 68,75%), 270,3 tok/s.
+- **MBPP+ (n = 378):** **76,46%** (289/378; −2,12 pp vs Base L2 78,57%), `total_mean = 1.704,3`, `cot_mean = 1.634,5`, `effective_sublayers_per_token = 73,64` → **3,76× menos computação que a Base L2**, `empty_cot = 0,0%`, `think_trunc = 7,67%` (29/378; fechado limpo 282/349 = 80,80%, truncado 7/29 = 24,14%), 390,7 tok/s.
+- **Leitura:** o roteamento por fase recupera quase toda a acurácia da Base L2 gastando ~2,4× menos tokens (3,6–3,8× menos computação efetiva) com 0% de empty-CoT; o preço é −1,22/−2,12 pp e truncamento de ~8–10% da fase think. O Δ vs Base continua **não pareado** (sem JSONL por problema da Base).
 
 ## 3. F3 prompt telegráfico zero-shot (F1b + system prompt)
 
@@ -112,7 +118,16 @@ Gate OOD oficial via vLLM (L2, `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `presence
 - **Mas o NLL de código não se recupera:** dNLL(code) **+0,2915** vs **+0,3111** do C6 cross-shuffled → só **6,3%** do gap recuperado (razão **0,937** > 0,50; **V2-1 FAIL**). A distribuição de código fica no nível do controle negativo, apesar da fronteira melhor.
 - **Leitura:** isto é NO_GO definitivo para a média esférica zero-train no regime extremo de ~150:1 (K = 16 hyper-tokens por span). Próximo diagnóstico: varredura de Pareto *bottom-up* da razão de compressão (**2:1 → 32:1**), medindo dNLL no código em cada ponto, em vez de atacar direto o extremo.
 
-**Exp C (nota de execução):** `eval_move37_ood_gate.py` (HF PyTorch, single-stream) atingiu o teto de segurança de 90 min no problema 6/18 e o runtime foi removido de forma limpa; nenhum processo ficou rodando. O gate funcional OOD (pass@1) do Move 37 deve ser rodado via **vLLM**.
+**Exp B v3 (`move37_spherical_pareto_v3`):** 32 prompts, tamanhos de bloco fixos `m ∈ {2, 4, 8, 16, 32}`, NLL em 64 tokens de código pós-`</think>`, L = 2. **ANTI-CEILING PASS** (C8 drop-CoT dNLL **+0,4055**; todos os C6 cross-shuffled ≥ **+0,2873**) — o CoT é usado em todas as razões. **Curva de Pareto completa:**
+- **m = 2:** C4 salience dNLL **+0,0549** (**90,9%** do gap), vencendo estritamente C_keep_top1 **+0,0740** (87,7%) com IC 95% pareado **[−0,0294, −0,0083]** → **superposição esférica construtiva** (média vence poda).
+- **m = 4:** joelho de Pareto (**60,0%** salience vs **62,1%** prune; **TIE**, IC **[−0,0024, +0,0171]**).
+- **m = 8:** cai para **25–28%** de recuperação (TIE, IC **[−0,0095, +0,0269]**).
+- **m = 16:** **inversão de fase** (**PRUNING_WINS**; C_keep_top1 **+0,2375** / 18,2% vs C4 salience **+0,2577** / 11,3%; IC **[+0,0005, +0,0425]**).
+- **m = 32:** colapso (**3,7%** salience vs **5,5%** prune; TIE).
+
+**Leitura:** a compressão esférica por média é **construtiva** na faixa rasa (m = 2, onde cada hyper-token agrega informação complementar), neutra no joelho (m = 4–8) e vira **destrutiva** a partir de m = 16, onde a poda top-1 passa a vencer a média. É a transição de fase construtivo → destrutivo da superposição, agora medida ponto a ponto em vez de atacada no extremo.
+
+**Exp C (nota de execução):** `eval_move37_ood_gate.py` (HF PyTorch, single-stream) atingiu o teto de segurança de 90 min no problema 6/18 e o runtime foi removido de forma limpa; nenhum processo ficou rodando. O gate funcional OOD (pass@1) do Move 37 deve ser rodado via **vLLM**; o braço two-phase vLLM do §2 é a primeira medição funcional OOD do roteamento.
 
 ## 7. O que fica, o que foi refutado, o que avançou
 
@@ -126,6 +141,8 @@ Gate OOD oficial via vLLM (L2, `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `presence
 
 - **F3 prompt telegráfico zero-shot (§3):** 88,41% HE+ com 0% empty e 3,42× menos tokens, sem nenhum treino. É a forma mais barata de supressor de `nothink` já medida (todas as 164 linhas pensam), e a ponte natural para a guarda de 16 tokens do §4.1 do RESULTADOS_F1.
 - **Corpus estrutural −49,56%:** base pronta para um treino futuro com objetivo explícito de preservar acurácia (o LoRA atual não preservou).
+- **Move 37 two-phase (§2):** 89,02% HE+ / 76,46% MBPP+ com 0% empty-CoT e ~2,4× menos tokens (3,56×/3,76× menos computação efetiva) — o roteamento L1→L2 mantém quase toda a acurácia da Base L2.
+- **Superposição esférica construtiva a m = 2 (Exp B v3, §6):** a média salience recupera 90,9% do gap e vence a poda top-1 com IC pareado que exclui zero; a vantagem desaparece em m ≥ 16 (inversão de fase).
 
 ### 7.3 Próximo teste discriminante
 
@@ -143,6 +160,8 @@ Comparar, no mesmo gate OOD, `F1c + Guard 16` **com** e **sem** o prompt telegr�
 | Corpus Fathom-Code | `docs/f3/FATHOM_CODE_DATASET_REPORT_2026-12-20.md` |
 | Gate esférico Move 37 (Exp B v1) | `results/eval_out/wave3_fathom_move37/move37_spherical_gate.{md,json}` |
 | Gate esférico Move 37 (Exp B v2, NO_GO) | `results/eval_out/wave5_hypotheses/move37_spherical_gate_v2.{md,json}` |
+| Gate esférico Move 37 (Exp B v3, sweep de Pareto) | `results/eval_out/wave6_pareto_move37_f1d/move37_spherical_pareto_v3.{md,json}` |
+| Move 37 two-phase vLLM OOD HE+/MBPP+ | `results/eval_out/wave6_pareto_move37_f1d/f1c_guard16_move37_twophase_{he_plus,mbpp_plus}{,_summary}.{json,jsonl}` |
 | Status da Wave 3 | `results/eval_out/wave3_fathom_move37/master_status_wave3.json` |
 | Guard 16 / F1b OOD / F1c OOD | `results/eval_out/night1_ablations/{f1c_guard16,f1b_ood}_*_summary.json`, `vllm_ood_f1c/` |
 | Base L2 gate | `results/results.jsonl` (linhas 9–10), [RESULTADOS_F0.md](RESULTADOS_F0.md) |

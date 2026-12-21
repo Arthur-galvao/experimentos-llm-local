@@ -312,6 +312,69 @@ def fathom_code_ood_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def move37_twophase_ood_rows() -> list[dict[str, Any]]:
+    """Wave 6 Move 37 two-phase (think L1 -> code L2) vLLM OOD rows on HE+ / MBPP+.
+
+    Same summary schema as f1b_ood_rows (overall pass@1/token means + thinking /
+    empty-CoT split with counts only), plus two-phase stitching fields
+    (phase1/phase2 wall, stitch counts, think_trunc_rate). Both rows share
+    run_id=move37_twophase_vllm_ood, phase F2.
+    """
+    bench_alias = {"he_plus": "humaneval+", "mbpp_plus": "mbpp+"}
+    rows: list[dict[str, Any]] = []
+    for rel in (
+        "results/eval_out/wave6_pareto_move37_f1d/f1c_guard16_move37_twophase_he_plus_summary.json",
+        "results/eval_out/wave6_pareto_move37_f1d/f1c_guard16_move37_twophase_mbpp_plus_summary.json",
+    ):
+        d, _ = load_json(rel)
+        n = int(d["n"])
+        sampling = d.get("sampling") or {}
+        rows.append({
+            "run_id": "move37_twophase_vllm_ood", "phase": "F2",
+            "model": d.get("model") or basename(d.get("merged_dir")) or "unknown",
+            "checkpoint": basename(d.get("model_path")),
+            "n_loops": sampling.get("n_recurrent_loops_code"),
+            "eval_tier": "gate",
+            "bench": bench_alias.get(str(d.get("bench")), str(d.get("bench"))),
+            "pass1": float(d["pass1"]),
+            "tokens_cot_mean": float(d["cot_mean"]),
+            "tokens_total_mean": float(d["total_mean"]),
+            "latency_mean_s": float(d["wall_s"]) / n,
+            "config": {
+                "tag": d.get("tag"), "script": d.get("script"),
+                "merged_dir": d.get("merged_dir"),
+                "max_new_tokens": sampling.get("max_new_tokens"), "sampling": sampling,
+                "seed": sampling.get("seed"), "system_prompt_mode": d.get("system_prompt_mode"),
+                "trunc_rate": d.get("trunc_rate"), "think_trunc_rate": d.get("think_trunc_rate"),
+                "empty_cot_rate": d.get("empty_cot_rate"),
+                "phase1_wall_s": d.get("phase1_wall_s"), "phase2_wall_s": d.get("phase2_wall_s"),
+                "total_wall_s": d.get("total_wall_s"), "wall_s": d.get("wall_s"),
+                "tok_per_s": d.get("tok_per_s"),
+                "n_phase2": d.get("n_phase2"), "stitch": d.get("stitch"),
+                "effective_sublayers_per_token": d.get("effective_sublayers_per_token"),
+                "sublayer_tokens": d.get("sublayer_tokens"),
+                "est_tflops": d.get("est_tflops"), "kv_cache_mode": d.get("kv_cache_mode"),
+                "code_mean": d.get("code_mean"),
+                "thinking_pass1": d.get("thinking_pass1"),
+                "empty_cot_pass1": d.get("empty_cot_pass1"),
+                "n_thinking": d.get("n_thinking"), "n_empty_cot": d.get("n_empty_cot"),
+                "min_think_tokens": d.get("min_think_tokens"),
+                "think_close_token_id": d.get("think_close_token_id"),
+                "think_guard_mechanism": d.get("think_guard_mechanism"),
+                "definitions": d.get("definitions"),
+                "per_problem_jsonl": d.get("per_problem_jsonl"), "source_file": rel,
+                "latency_source": "benchmark wall_s/n (derived; source records wall_s only)",
+                "caveats": [
+                    "full-benchmark vLLM OOD eval of merged F1c guard16 checkpoint, Move 37 two-phase (think L1 -> code L2)",
+                    "thinking/empty-CoT split has pass@1 + counts only; per-subgroup token means not recorded",
+                ],
+            },
+            "n_problems": n, "se_pass1": se_pass1(float(d["pass1"]), n),
+            "seed": sampling.get("seed"), "timestamp": timestamp_of(rel),
+        })
+    return rows
+
+
 def perturb_rows() -> list[dict[str, Any]]:
     rel = "results/eval_out/vllm_ood_f1c/f1c_perturb_n12.json"
     d, _ = load_json(rel)
@@ -442,6 +505,7 @@ def main() -> None:
     rows += f1b_ood_rows()
     rows += night1_f3_rows()
     rows += fathom_code_ood_rows()
+    rows += move37_twophase_ood_rows()
     rows += perturb_rows()
     rows += probe_mode_rows(
         "results/eval_out/move37_f1b_n6_2k.json", "move37_f1b_n6_2k", "Move37", "move37", "think_tokens")
