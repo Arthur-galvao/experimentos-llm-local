@@ -127,6 +127,14 @@ Gate OOD oficial via vLLM (L2, `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `presence
 
 **Leitura:** a compressão esférica por média é **construtiva** na faixa rasa (m = 2, onde cada hyper-token agrega informação complementar), neutra no joelho (m = 4–8) e vira **destrutiva** a partir de m = 16, onde a poda top-1 passa a vencer a média. É a transição de fase construtivo → destrutivo da superposição, agora medida ponto a ponto em vez de atacada no extremo.
 
+**Exp B v4 (`move37_adaptive_v4`, 24 prompts, 0 treino, L = 2):** três hipóteses, **T1/T2/T3 = NO-GO**.
+- **T1 (NO-GO) — âncoras adaptativas + merge esférico vs hard drop vs fixo v3.** Os blocos fixos (`C_fixed_v3`) recuperam **90,0%** a `2:1` e **56,6%** a `4:1`; as 6 variantes adaptativas (surprise/angle/hybrid × A sphere-merge / B hard-drop) a `4:1` ficam em **41,3%–47,5%**, todas **perdendo** do fixo com IC 95% pareado inteiramente `> 0` (ex.: A|angle `[+0,0003, +0,0570]`, B|surprise `[+0,0247, +0,0735]`). O salto angular (`angle`, **88,5%** a `2:1`) vence a surprise crua (**74,3%**): tokens de baixa surprise frequentemente carregam conclusões/resultados previsíveis, e âncoras irregulares criam merges destrutivos de `15–50` tokens + descontinuidades de RoPE. O merge esférico (`A`) iguala ou vence o hard drop (`B`) com KL muito menor (ex. a `4:1`: KL 0,0049 vs 0,0047 em angle, mas 0,0166 vs 0,1075 em surprise).
+- **T2 (NO-GO) — profundidade recorrente vs superposição.** A `4:1`, `L = 1/2/4` é plano: fixo **62,8% / 66,4% / 65,0%**; adaptativo **53,2% / 57,0% / 56,5%**. Não há lei `m = L` (`2:1 ↔ L=2`); loops extras a zero-treino não desfazem a superposição esférica.
+- **T3 (NO-GO) — loops verticais substituindo filler descartado.** 48/48 spans de baixa surprise degradaram o NLL dos próximos 16 tokens quando descartados. Subir para `L=4` (IC `[-0,0647, -0,0057]`) e `L=6` (`[-0,0668, -0,0039]`) deu melhora real e estatisticamente significativa, mas só **1,3%** de recuperação (mediana L=4 **1,28%**, L=6 **1,21%**) — muito abaixo dos **50%** exigidos sem treino.
+
+**F1d Wave 7 (diagnóstico de truncamento, 3 linhas):** `100 × 4 = 400` rollouts rodaram limpos; só **1/100** passou (`taco/2182`, **1.843** tokens de CoT / **1.995** totais) porque `max_new_tokens=2048` truncou os problemas TACO (mediana original de CoT **2.080**).
+O safety gate (`< 20` linhas selecionadas) pulou o LoRA.
+
 **Exp C (nota de execução):** `eval_move37_ood_gate.py` (HF PyTorch, single-stream) atingiu o teto de segurança de 90 min no problema 6/18 e o runtime foi removido de forma limpa; nenhum processo ficou rodando. O gate funcional OOD (pass@1) do Move 37 deve ser rodado via **vLLM**; o braço two-phase vLLM do §2 é a primeira medição funcional OOD do roteamento.
 
 ## 7. O que fica, o que foi refutado, o que avançou
@@ -161,6 +169,8 @@ Comparar, no mesmo gate OOD, `F1c + Guard 16` **com** e **sem** o prompt telegr�
 | Gate esférico Move 37 (Exp B v1) | `results/eval_out/wave3_fathom_move37/move37_spherical_gate.{md,json}` |
 | Gate esférico Move 37 (Exp B v2, NO_GO) | `results/eval_out/wave5_hypotheses/move37_spherical_gate_v2.{md,json}` |
 | Gate esférico Move 37 (Exp B v3, sweep de Pareto) | `results/eval_out/wave6_pareto_move37_f1d/move37_spherical_pareto_v3.{md,json}` |
+| Move 37 adaptativo (Exp B v4, T1/T2/T3 NO-GO) | `results/eval_out/wave7_f1d_adaptive_v4/move37_adaptive_v4.{md,json}` |
+| F1d Wave 7 RS stats (diagnóstico de truncamento) | `results/eval_out/wave7_f1d_adaptive_v4/f1d_rs_stats.json` |
 | Move 37 two-phase vLLM OOD HE+/MBPP+ | `results/eval_out/wave6_pareto_move37_f1d/f1c_guard16_move37_twophase_{he_plus,mbpp_plus}{,_summary}.{json,jsonl}` |
 | Status da Wave 3 | `results/eval_out/wave3_fathom_move37/master_status_wave3.json` |
 | Guard 16 / F1b OOD / F1c OOD | `results/eval_out/night1_ablations/{f1c_guard16,f1b_ood}_*_summary.json`, `vllm_ood_f1c/` |
