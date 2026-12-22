@@ -8,6 +8,7 @@ and `AutoModelForCausalLM`.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 from dataclasses import dataclass
@@ -83,6 +84,21 @@ def _detect_sdpa_enable_gqa() -> bool:
 
 
 _HAS_SDPA_ENABLE_GQA: bool = _detect_sdpa_enable_gqa()
+
+
+def _math_sdpa_kernel() -> Any:
+    """Context forcing SDPA onto the MATH kernel, for a differentiable attention bias.
+
+    ``EFFICIENT_ATTENTION``'s backward for ``grad_bias`` is wrong when the bias holds
+    ``-inf`` and ``enable_gqa=True``; MATH is the exact reference kernel.  Falls back to
+    a no-op context when ``torch.nn.attention`` is unavailable (older PyTorch).
+    """
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+    except (ImportError, AttributeError):  # pragma: no cover - old torch
+        return contextlib.nullcontext()
+    return sdpa_kernel(SDPBackend.MATH)
+
 
 DORY_HF_REPO = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
 QWEN_CONTROL_HF_REPO = "Qwen/Qwen3.5-4B"
@@ -603,16 +619,25 @@ class DoryAttention(nn.Module):
                     torch.zeros_like(attn_bias),
                     attn_bias,
                 )
+        elif attention_mask is not None and attention_mask.ndim == 4:
+            # Additive differentiable attention bias: [bsz, 1, 1 or q_len, kv_len]
+            attn_bias = attn_bias + attention_mask[..., -kv_len:].to(
+                device=attn_bias.device, dtype=attn_bias.dtype
+            )
 
         sdpa_kwargs: dict[str, Any] = {"enable_gqa": True} if use_gqa else {}
-        attn_out = F.scaled_dot_product_attention(
-            q_t,
-            k_rep,
-            v_rep,
-            attn_mask=attn_bias,
-            scale=self.scaling,
-            **sdpa_kwargs,
-        )
+        # Only the differentiable-bias path needs the exact MATH kernel; the
+        # inference path keeps the fast Flash/default dispatch untouched.
+        kernel = _math_sdpa_kernel() if attn_bias.requires_grad else contextlib.nullcontext()
+        with kernel:
+            attn_out = F.scaled_dot_product_attention(
+                q_t,
+                k_rep,
+                v_rep,
+                attn_mask=attn_bias,
+                scale=self.scaling,
+                **sdpa_kwargs,
+            )
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, q_len, self.q_size)
 
         sg = (self.s_gate.float() * self._s_gate_factor).square()

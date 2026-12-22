@@ -26,9 +26,11 @@ A leitura: o ganho grande da F3 é **estrutural** (remover rascunhos de código 
 
 Fonte: `results/eval_out/night1_ablations/*_summary.json`, `results/eval_out/wave3_fathom_move37/*_summary.json` (Fathom-Code) e `results/eval_out/wave6_pareto_move37_f1d/*_summary.json` (Move 37 two-phase). Cada braço é um modelo diferente; a comparação é contra a Base gate do F0 (não pareada) ou entre braços (também não pareada, problemas iguais mas sem JSONL por problema da Base). O braço Move 37 two-phase é o **8º braço oficial** do gate OOD (542 problemas: 164 HE+ + 378 MBPP+).
 
+**Convenção de camadas (canônica, vale para os 4 documentos).** A Dory tem 16 sublayers de entrada + 40·L recorrentes + 16 de saída, isto é **S(L) = 32 + 40·L** sublayers por posição → **72 / 112 / 192** para L = 1/2/4, equivalentes a **36 / 56 / 96** blocos de transformer a 2 sublayers por bloco. Toda cifra de "camadas efetivas" neste repositório (incluindo as médias medidas com prefill) se reporta a essa fórmula; a média medida inclui overhead de prefill e por isso não é o valor cru de S(L).
+
 | Braço | HE+ pass@1 | HE+ total tok | HE+ × | HE+ empty | MBPP+ pass@1 | MBPP+ total tok | MBPP+ × | MBPP+ empty |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Base L2 (F0 gate) | **90,24%** | 5.465,6 | 1,00× | 0,0% | **78,57%** | 4.216,0 | 1,00× | 0,0% |
+| Base L2 (F0 gate) | **90,24%** | 5.465,6 | 1,00× | N/A | **78,57%** | 4.216,0 | 1,00× | N/A |
 | F1b SFT puro | 86,59% | 1.259,2 | 4,34× | 43,9% | 72,49% | 1.071,6 | 3,93× | 40,5% |
 | F1c SFT+GRPO | 85,98% | 1.226,0 | 4,46× | 47,6% | 72,22% | 853,8 | 4,94× | 48,7% |
 | F1c + Think-Guard 16 | **91,46%** | 2.219,9 | 2,46× | 0,0% | **78,57%** | 1.767,2 | 2,39× | 0,0% |
@@ -43,6 +45,7 @@ Guard 16 e a leitura de Pareto estão em [RESULTADOS_F1.md](RESULTADOS_F1.md) §
 - **HE+ (n = 164):** **89,02%** (146/164; −1,22 pp vs Base L2 90,24%), `total_mean = 2.291,3`, `cot_mean = 2.116,9`, `effective_sublayers_per_token = 75,04` (vs 112,0 a L2) → **3,56× menos computação que a Base L2**, `empty_cot = 0,0%`, `think_trunc = 9,76%` (16/164 no cap de 4.096; subconjunto fechado limpo 135/148 = 91,22%, truncado 11/16 = 68,75%), 270,3 tok/s.
 - **MBPP+ (n = 378):** **76,46%** (289/378; −2,12 pp vs Base L2 78,57%), `total_mean = 1.704,3`, `cot_mean = 1.634,5`, `effective_sublayers_per_token = 73,64` → **3,76× menos computação que a Base L2**, `empty_cot = 0,0%`, `think_trunc = 7,67%` (29/378; fechado limpo 282/349 = 80,80%, truncado 7/29 = 24,14%), 390,7 tok/s.
 - **Leitura:** o roteamento por fase recupera quase toda a acurácia da Base L2 gastando ~2,4× menos tokens (3,6–3,8× menos computação efetiva) com 0% de empty-CoT; o preço é −1,22/−2,12 pp e truncamento de ~8–10% da fase think. O Δ vs Base continua **não pareado** (sem JSONL por problema da Base).
+- **Transparência do cap da fase 1 (auditoria):** a fase think rodou com `max_think_tokens = 4.096`, **não** com 16.000 (`max_new_tokens` só limita a fase 2), produzindo 9,76% (16/164) de truncamento em HE+ e 7,67% (29/378) em MBPP+. Esses truncamentos explicam essencialmente toda a queda: no subconjunto fechado-limpo (não truncado) o pass@1 é **91,22%** em HE+ e **80,80%** em MBPP+, contra 89,02% / 76,46% no total. Próximos passos de **alta prioridade**: re-rodar com cap de think em 16K e gerar o JSONL pareado por problema da Base L2 para McNemar.
 
 ## 3. F3 prompt telegráfico zero-shot (F1b + system prompt)
 
@@ -132,6 +135,42 @@ Gate OOD oficial via vLLM (L2, `T = 1.0`, `top_p = 0.95`, `top_k = 0`, `presence
 - **T2 (NO-GO) — profundidade recorrente vs superposição.** A `4:1`, `L = 1/2/4` é plano: fixo **62,8% / 66,4% / 65,0%**; adaptativo **53,2% / 57,0% / 56,5%**. Não há lei `m = L` (`2:1 ↔ L=2`); loops extras a zero-treino não desfazem a superposição esférica.
 - **T3 (NO-GO) — loops verticais substituindo filler descartado.** 48/48 spans de baixa surprise degradaram o NLL dos próximos 16 tokens quando descartados. Subir para `L=4` (IC `[-0,0647, -0,0057]`) e `L=6` (`[-0,0668, -0,0039]`) deu melhora real e estatisticamente significativa, mas só **1,3%** de recuperação (mediana L=4 **1,28%**, L=6 **1,21%**) — muito abaixo dos **50%** exigidos sem treino.
 
+**Exp B v5 (`wave8_spherical_gate_v5`, gate esférico aprendido):** 64 prompts de treino / 24 de validação, `max_cot = 3.072`, 2 epochs, LoRA r = 8, NLL em 64 tokens de código, L = 2. `C0 = 0,0280`, `C8 = 0,3586`. Recuperação do gap por razão de compressão (uniform_trained): **91,5%** a 2:1, **73,8%** a 4:1, **58,6%** a 8:1, **51,9%** a 16:1, **49,0%** a 32:1; learned_gate_trained: **92,4% / 73,9% / 59,1% / 52,0% / 48,6%**. Veredito `GO` (≥90% até R=2), mas o IC 95% pareado learned−uniform a 2:1 é **[−0,0074, +0,0003]**, que inclui zero: o gate aprendido **não** supera significativamente a média uniforme treinada. Fonte: `results/eval_out/wave8_spherical_gate_v5/spherical_gate_v5.{md,json}`.
+
+**Exp B v5b (`wave8_spherical_gate_v5b`):** 122 prompts de treino / 24 de validação, `max_cot = 4.096`, 3 epochs, LoRA r = 16, `--gate-max-rounds 5`. `C0 = 0,0112`, `C8 = 0,2633`. Curva de escala da média uniforme treinada (`val_epoch_log.jsonl`, R = 4: 82,2% → 86,2% → 88,2% nos epochs 0→2; R = 8: 72,1% → 75,7% → 78,4%): **95,9%** a 2:1, **88,2%** a 4:1, **78,4%** a 8:1, **68,7%** a 16:1 e **62,5%** a 32:1. No braço learned_gate_trained a 2:1 o IC pareado learned−uniform é **[+0,0057, +0,0205]** (aprendido significativamente *pior*). Fonte: `results/eval_out/wave8_spherical_gate_v5b/spherical_gate_v5.{md,json}` + `val_epoch_log.jsonl`.
+
+**Leitura honesta de v5/v5b (caveats metodológicos da auditoria):**
+1. v5 e v5b **não usaram os mesmos 24 prompts de validação** (`C0`/`C8` diferem: 0,0280/0,3586 vs 0,0112/0,2633); isso foi corrigido em v5c.
+2. Em v5b o `learned_gate_trained` sofreu **dois bugs de implementação** (ST radial sumindo sob o `justnorm` da nGPT e `budget_loss` desanexado: `final_budget_loss = 0,3884` é detached). Portanto v5b estabelece apenas a **curva de escala da média uniforme treinada** (95,9% a 2:1, 88,2% a 4:1, 62,5% a 32:1), **não** um teste justo da seleção aprendida de gate.
+3. A recuperação de NLL em 64 tokens de código in-domain do TACO é um **proxy representacional** — não é pass@1 OOD autorregressivo nem speedup de decode online. A sonda decisiva limpa v5c foi executada e está abaixo.
+
+**Exp B v5c (`wave8_spherical_gate_v5c`, teste limpo decisivo do gate aprendido + controle anti-benchmaxxing):** `val = 40` fixos / `train = 106`, 256 tokens de código, `max_cot = 4.096`, 3 epochs, LoRA `r = 16`, `--gate-extra-rounds 1`, ST tangencial (keep-only simétrico), `budget_loss` diferenciável (`final_budget_loss = 0,0004`), warm-start do gate a partir da uniforme com **`w_head + LoRA` congelados** (elimina o confound do `2E` por epoch). `C0 = 0,0148`, `C8 = 0,3304`. **Veredito do gate aprendido: NO-GO limpo** — em **5/5 razões** o gate aprendido perdeu da `uniform_trained` com IC 95% pareado inteiramente `> 0`:
+
+| R | uniform_trained | learned_gate_trained | IC 95% (learned − uniform) |
+|---:|---:|---:|---|
+| 2:1 | **95,0%** | 91,3% | `[+0,0072, +0,0167]` |
+| 4:1 | **84,0%** | 77,7% | `[+0,0103, +0,0305]` |
+| 8:1 | **69,1%** | 62,1% | `[+0,0114, +0,0343]` |
+| 16:1 | **53,7%** | 49,2% | `[+0,0006, +0,0290]` |
+| 32:1 | **42,0%** | 39,0% | `[+0,0003, +0,0196]` |
+
+**Controle anti-benchmaxxing (`C8_trained_lora`):** `C0 = 0,0148`, `C8_base = 0,3304`, `C8_trained_lora = 0,2387` → **29,1%** do gap aparente vem de adaptação de estilo in-domain do TACO sem ler nenhum CoT. Mesmo descontando esses 29,1%, a `uniform_trained` ainda entrega ganho esférico genuíno sobre o zero-train: **+18,9 pp** a 4:1, **+22,7 pp** a 8:1 e **+19,6 pp** a 16:1. Figura: `docs/paper/figures/png/exp_b_v5c_learned_pareto.png`. Fonte: `results/eval_out/wave8_spherical_gate_v5c/spherical_gate_v5.{md,json}`.
+
+**Exp B v6 (`wave9_spherical_pareto_v6`, Pareto de compressão seletiva com Dory congelada, zero LoRA, `5%..50%`):** Dory **100% congelada** (ZERO LoRA → **0% benchmaxx**), `position_ids` de RoPE **preservados**, treino com máscara de atenção 4D soft diferenciável (guarda `SDPBackend.MATH`) e avaliação com **colapso físico verdadeiro** nos mesmos `40` prompts fixos de validação (256 tokens de código), grade fina `5%, 10%, 15%, 20%, 25%, 30%, 40%, 50%`. Três achados principais, todos significativos:
+
+- **RoPE preservado (`uniform_preserved` vs `uniform_renumbered`):** significativo de `25%` a `50%`; em `50%`, **91,3% vs 89,0%** (**+2,3 pp**), IC `[-0,0115, -0,0029]`.
+- **Gate aprendido congelado (`learned_gate_frozen`):** finalmente venceu a `uniform_preserved` de forma significativa em `25%` (**98,0% vs 96,9%**), `30%` (**97,2% vs 96,0%**) e `40%` (**95,2% vs 93,8%**, IC `[-0,0073, -0,0017]`).
+- **Similaridade de cosseno zero-train (`salience_zero_train`, 0 treino, 0 parâmetro extra):** dominou a curva inteira, vencendo a `uniform_preserved` com **IC 95% < 0 em 7/7 pontos (`5%..40%`)** e batendo/empatando com a `learned_gate_frozen` em todos: **100,1%** (`5%`), **99,9%** (`10%`), **99,4%** (`15%`), **99,2%** (`20%`, 4× mais compressão que a uniforme ainda a ≥99%), **98,3%** (`25%`), **97,5%** (`30%`), **95,1%** (`40%`, joelho de Pareto), **91,3%** (`50%`, empate).
+
+Caveat honesto: NLL teacher-forced em 256 tokens (TACO) com expansão de janela deslizante de 1.024 slots se aplica igualmente aos 4 braços; o `pass@1` funcional OOD e a varredura de limite em razões maiores (`v7`, `10%..93,75%`) são os próximos passos. Figura: `docs/paper/figures/png/exp_b_v6_frozen_pareto.png`. Fonte: `results/eval_out/wave9_spherical_pareto_v6/pareto_v6.{md,json}`.
+
+**Exp B v7 (`eval_spherical_greedy_limit_v7.py`, zero-train, Dory congelada, `10%..93,75%` / até `16:1`):** 0% benchmaxx, `40` prompts de validação (0 de treino), 256 tokens de código, 11 frações (`10%, 20%, 30%, 40%, 50%, 60%, 70%, 75%, 80%, 87,5%, 93,75%`), `C0 = 0,0148`, `C8 = 0,3304`. Curva exata da `uniform_preserved` (RoPE `float32` por centro de massa, `pos = H + mean(indices)`): `10%`→**99,6%**, `20%`→**99,2%**, `30%`→**98,6%**, `40%`→**97,2%**, `50% (2:1)`→**90,8%**, `60% (2,5×)`→**90,7%**, `70% (3,33×)`→**77,1%**, `75% (4:1)`→**67,3%**, `80% (5:1)`→**57,5%**, `87,5% (8:1)`→**39,4%**, `93,75% (16:1)`→**18,5%**. Quatro achados:
+
+- **Limite de Pareto (zero-train):** em Dory congelada o limite é **`60%` (`2,50×`) a `90,7%`** de recuperação do gap (e `40%` ainda a `97,2%`), com um penhasco entre `60%` e `70%` (**90,7% → 77,1%**). O veredito do script é `PARTIAL`.
+- **RoPE por centro de massa em `float32`:** a `uniform_preserved` bate a `uniform_renumbered` de forma significativa (IC < 0) em **9/10 pontos (`20%..87,5%`)**, de graça: **+9,2 pp** em `70%` (**77,1% vs 67,9%**) e **+8,9 pp** em `75%` (**67,3% vs 58,4%**).
+- **Por que o greedy sem teto perde acima de `30%`:** o `greedy_cosine_mass` forma super-clusters por bola de neve (**57,8% vs 77,1%** em `70%`), enquanto blocos balanceados limitam o tamanho do cluster.
+- **Transição de fase merge vs drop:** o `greedy_cosine_mass` bate o `greedy_cosine_drop` de forma significativa em `20%–30%` (IC < 0), mas o `drop` bate o `merge` em `70%–80%` (IC > 0).
+
 **F1d Wave 7 (diagnóstico de truncamento, 3 linhas):** `100 × 4 = 400` rollouts rodaram limpos; só **1/100** passou (`taco/2182`, **1.843** tokens de CoT / **1.995** totais) porque `max_new_tokens=2048` truncou os problemas TACO (mediana original de CoT **2.080**).
 O safety gate (`< 20` linhas selecionadas) pulou o LoRA.
 
@@ -151,6 +190,7 @@ O safety gate (`< 20` linhas selecionadas) pulou o LoRA.
 - **Corpus estrutural −49,56%:** base pronta para um treino futuro com objetivo explícito de preservar acurácia (o LoRA atual não preservou).
 - **Move 37 two-phase (§2):** 89,02% HE+ / 76,46% MBPP+ com 0% empty-CoT e ~2,4× menos tokens (3,56×/3,76× menos computação efetiva) — o roteamento L1→L2 mantém quase toda a acurácia da Base L2.
 - **Superposição esférica construtiva a m = 2 (Exp B v3, §6):** a média salience recupera 90,9% do gap e vence a poda top-1 com IC pareado que exclui zero; a vantagem desaparece em m ≥ 16 (inversão de fase).
+- **Seleção zero-train por similaridade de cosseno (Exp B v6, §6):** `salience_zero_train` (0 treino, 0 parâmetro extra) domina a curva de Pareto congelada e vence a uniforme com IC < 0 em 7/7 pontos de `5%..40%`, chegando a 99,2% de recuperação com 20% removido. É o ponto mais forte: compressão seletiva sem treinar nada.
 
 ### 7.3 Próximo teste discriminante
 
@@ -170,6 +210,11 @@ Comparar, no mesmo gate OOD, `F1c + Guard 16` **com** e **sem** o prompt telegr�
 | Gate esférico Move 37 (Exp B v2, NO_GO) | `results/eval_out/wave5_hypotheses/move37_spherical_gate_v2.{md,json}` |
 | Gate esférico Move 37 (Exp B v3, sweep de Pareto) | `results/eval_out/wave6_pareto_move37_f1d/move37_spherical_pareto_v3.{md,json}` |
 | Move 37 adaptativo (Exp B v4, T1/T2/T3 NO-GO) | `results/eval_out/wave7_f1d_adaptive_v4/move37_adaptive_v4.{md,json}` |
+| Gate esférico aprendido (Exp B v5) | `results/eval_out/wave8_spherical_gate_v5/spherical_gate_v5.{md,json}`, `loss_curve_v5.png` |
+| Gate esférico aprendido, escala (Exp B v5b) | `results/eval_out/wave8_spherical_gate_v5b/spherical_gate_v5.{md,json}`, `val_epoch_log.jsonl`, `scaling_and_val_curve_v5b.png` |
+| Gate esférico aprendido, teste limpo + anti-benchmaxxing (Exp B v5c) | `results/eval_out/wave8_spherical_gate_v5c/spherical_gate_v5.{md,json}` |
+| Pareto de compressão seletiva, Dory congelada (Exp B v6) | `results/eval_out/wave9_spherical_pareto_v6/pareto_v6.{md,json}` |
+| Varredura de limite zero-train `10%..93,75%` (Exp B v7) | `results/eval_out/wave9_spherical_limit_v7/limit_v7.{md,json}`, `docs/paper/figures/png/exp_b_v7_greedy_limit.png` |
 | F1d Wave 7 RS stats (diagnóstico de truncamento) | `results/eval_out/wave7_f1d_adaptive_v4/f1d_rs_stats.json` |
 | Move 37 two-phase vLLM OOD HE+/MBPP+ | `results/eval_out/wave6_pareto_move37_f1d/f1c_guard16_move37_twophase_{he_plus,mbpp_plus}{,_summary}.{json,jsonl}` |
 | Status da Wave 3 | `results/eval_out/wave3_fathom_move37/master_status_wave3.json` |
