@@ -582,7 +582,83 @@ def test_export_sft_picks_shortest_passing_sample_and_formats_empty_think(tmp_pa
     n = export_sft_jsonl(rollout_file, sft_out)
     assert n == 1
     row = json.loads(sft_out.read_text(encoding="utf-8").strip())
-    assert row["completion"].startswith("<think></think>\n")
+    assert row["completion"].startswith("<think></think>")
+
+
+def test_format_sft_completion_matches_official_template() -> None:
+    assert format_sft_completion("passo 1", "print(42)") == "<think>\npasso 1</think>print(42)"
+    assert format_sft_completion("", "print(42)") == "<think></think>print(42)"
+    assert format_sft_completion("  passo 1\n", "\nprint(42)") == "<think>\n  passo 1\n</think>\nprint(42)"
+
+
+def _export_row(task_id: str, prompt: str, tokens: int = 20, **overrides) -> dict:
+    row = {
+        "task_id": task_id,
+        "prompt": prompt,
+        "content": "print(42)",
+        "reasoning": "step",
+        "completion_tokens": tokens,
+        "passed": True,
+        "truncated": False,
+        "empty": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_export_sft_rejects_residual_tags_special_tokens_and_dedups_prompts(tmp_path: Path) -> None:
+    duplicate_prompt = "Resolva este problema exatamente igual para teste de deduplicação."
+    rollout_file = _write_jsonl(
+        tmp_path / "rollouts.jsonl",
+        [
+            _export_row("clean/expensive", duplicate_prompt, tokens=80),
+            _export_row("clean/cheap", "  resolva   este problema exatamente igual para teste de deduplicação. ", tokens=30),
+            _export_row("bad/think", "Prompt limpo 1.", reasoning="vazou </think>"),
+            _export_row("bad/special", "Prompt limpo 2.", content="print(42)<|im_end|>"),
+            _export_row(
+                "bad/mismatch",
+                "Prompt limpo 3.",
+                completion="<think>\nstep\n</think>\nprint(42)",
+            ),
+        ],
+    )
+    sft_out = tmp_path / "sft.jsonl"
+    assert export_sft_jsonl(rollout_file, sft_out) == 1
+    rows = [json.loads(ln) for ln in sft_out.read_text(encoding="utf-8").splitlines()]
+    assert [r["task_id"] for r in rows] == ["clean/cheap"]
+    assert rows[0]["completion"] == "<think>\nstep</think>print(42)"
+
+
+def test_export_sft_only_respects_holdout_exclude_ids_and_leakage_refs(tmp_path: Path) -> None:
+    leaked_prompt = (
+        "Given a directed weighted graph with exactly thirteen or more distinct words "
+        "find the shortest path cost modulo one billion plus seven"
+    )
+    rows = [
+        _export_row("holdout/id", "Prompt bloqueado por holdout."),
+        _export_row("excluded/id", "Prompt bloqueado por exclude ids."),
+        _export_row("leak/id", leaked_prompt),
+        _export_row("clean/id", "Prompt completamente independente e seguro."),
+    ]
+    rollout_file = _write_jsonl(tmp_path / "rollouts.jsonl", rows)
+    holdout = tmp_path / "holdout.txt"
+    holdout.write_text("holdout/id\n", encoding="utf-8")
+    exclude = tmp_path / "exclude.txt"
+    exclude.write_text("excluded/id\n", encoding="utf-8")
+    leakage_ref = _write_jsonl(tmp_path / "leakage.jsonl", [{"task_id": "bench/1", "problem": leaked_prompt}])
+    sft_out = tmp_path / "sft.jsonl"
+
+    rc = cli.main([
+        "--output", str(rollout_file),
+        "--sft-output", str(sft_out),
+        "--export-sft-only",
+        "--sft-holdout", str(holdout),
+        "--exclude-ids", str(exclude),
+        "--leakage-ref", str(leakage_ref),
+    ])
+    assert rc == 0
+    exported = [json.loads(ln) for ln in sft_out.read_text(encoding="utf-8").splitlines()]
+    assert [r["task_id"] for r in exported] == ["clean/id"]
 
 
 def test_script_complies_with_test_critical_ast_guard() -> None:

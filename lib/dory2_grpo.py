@@ -20,7 +20,13 @@ from typing import Any, Mapping, Sequence
 import torch
 import torch.nn.functional as F
 
-from lib.dory2_rollout import format_sft_completion
+from lib.dory2_completion import (
+    CompletionFormatError,
+    canonical_completion_parts,
+    completion_parts_rejection,
+    format_dory2_completion,
+    validate_dory2_completion,
+)
 
 DEFAULT_LEN_ALPHA = 0.1
 DEFAULT_L_REF = 1024.0
@@ -135,11 +141,37 @@ def build_grpo_dataset(
         seen_keys.add((task_id, seed))
 
         prompt = str(row.get("prompt") or "")
-        completion = str(
-            row.get("completion")
-            or format_sft_completion(str(row.get("reasoning") or ""), str(row.get("content") or ""))
-        )
-        if not prompt.strip() or not completion.strip():
+        reasoning_raw = row.get("reasoning")
+        content_raw = row.get("content")
+        if reasoning_raw is not None and not isinstance(reasoning_raw, str):
+            raise ValueError(f"task_id={task_id} seed={seed}: reasoning deve ser string ou null.")
+        if not isinstance(content_raw, str):
+            raise ValueError(f"task_id={task_id} seed={seed}: content deve ser string.")
+        canonical_reasoning, canonical_content = canonical_completion_parts(reasoning_raw, content_raw)
+
+        supplied_completion = row.get("completion")
+        if supplied_completion not in (None, ""):
+            if not isinstance(supplied_completion, str):
+                raise ValueError(f"task_id={task_id} seed={seed}: completion deve ser string.")
+            try:
+                _parsed_reasoning, parsed_content = validate_dory2_completion(
+                    supplied_completion,
+                    reasoning=canonical_reasoning,
+                    content=canonical_content,
+                )
+            except CompletionFormatError as exc:
+                raise ValueError(
+                    f"task_id={task_id} seed={seed}: completion inválida ({exc.reason}: {exc})."
+                ) from exc
+            completion = supplied_completion
+        else:
+            parts_error = completion_parts_rejection(canonical_reasoning, canonical_content)
+            if parts_error is not None:
+                raise ValueError(f"task_id={task_id} seed={seed}: completion inválida ({parts_error}).")
+            completion = format_dory2_completion(canonical_reasoning, canonical_content)
+            parsed_content = canonical_content
+
+        if not prompt.strip() or not completion.strip() or not parsed_content.strip():
             raise ValueError(f"task_id={task_id} seed={seed}: prompt ou completion vazio.")
 
         old_lp = row.get("old_logprobs")

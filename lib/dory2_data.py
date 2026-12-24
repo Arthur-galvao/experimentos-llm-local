@@ -24,6 +24,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
+from lib.dory2_completion import (
+    CompletionFormatError,
+    canonical_completion_parts,
+    completion_parts_rejection,
+    format_dory2_completion,
+    validate_dory2_completion,
+    THINK_CLOSE,
+    THINK_OPEN,
+)
 from lib.dory2_router import effective_layers
 
 SCHEMA_VERSION = "dory2.data.v1"
@@ -31,9 +40,6 @@ DORY2_MODEL_REF = (
     "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
     "@d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be"
 )
-THINK_OPEN = "<think>"
-THINK_CLOSE = "</think>"
-
 SelectionPolicy = Literal["min_tokens", "min_compute"]
 
 _WS_RE = re.compile(r"\s+")
@@ -210,13 +216,6 @@ def extract_ngrams(text: str, n: int) -> set[tuple[str, ...]]:
     return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
 
 
-def format_dory2_completion(reasoning: str | None, content: str) -> str:
-    """Formata completion bruto do assistente conforme chat_template.jinja do Dory2.0."""
-    if reasoning is not None and reasoning.strip():
-        return f"{THINK_OPEN}\n{reasoning}{THINK_CLOSE}{content}"
-    return f"{THINK_OPEN}{THINK_CLOSE}{content}"
-
-
 def stable_split(stable_key: str, val_ratio: float, split_seed: int) -> Literal["train", "val"]:
     """Atribuição determinística e estável de ``train``/``val`` por hash SHA-256."""
     if val_ratio <= 0.0:
@@ -371,10 +370,23 @@ def validate_rollout(
     if reasoning is not None and not isinstance(reasoning, str):
         return None, "invalid_schema"
 
-    if THINK_OPEN in content or THINK_CLOSE in content:
-        return None, "malformed_tags"
-    if reasoning is not None and (THINK_OPEN in reasoning or THINK_CLOSE in reasoning):
-        return None, "malformed_tags"
+    parts_rejection = completion_parts_rejection(reasoning, content)
+    if parts_rejection is not None:
+        return None, parts_rejection
+
+    canonical_reasoning, canonical_content = canonical_completion_parts(reasoning, content)
+    supplied_completion = row.get("completion")
+    if supplied_completion not in (None, ""):
+        if not isinstance(supplied_completion, str):
+            return None, "invalid_schema"
+        try:
+            validate_dory2_completion(
+                supplied_completion,
+                reasoning=canonical_reasoning,
+                content=canonical_content,
+            )
+        except CompletionFormatError as exc:
+            return None, exc.reason
 
     is_nothink = reasoning is None or not reasoning.strip()
     if config.exclude_nothink and is_nothink:
@@ -390,7 +402,7 @@ def validate_rollout(
     if leak_reason is not None:
         return None, leak_reason
 
-    completion = format_dory2_completion(reasoning, content)
+    completion = format_dory2_completion(canonical_reasoning, canonical_content)
     c_hash = sha256_text(completion)
 
     return (

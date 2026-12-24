@@ -54,7 +54,7 @@ def _rollout(
         "prompt": "Solve problem X.",
         "reasoning": "step 1",
         "content": "print(42)",
-        "completion": "<think>\nstep 1\n</think>\nprint(42)",
+        "completion": "<think>\nstep 1</think>print(42)",
     }
     if old_logprobs is not None:
         row["old_logprobs"] = old_logprobs
@@ -164,6 +164,36 @@ def test_build_grpo_dataset_grouping_and_no_fake_logprobs() -> None:
     # Duplicate (task_id, seed) rejected
     with pytest.raises(ValueError, match="duplicado"):
         build_grpo_dataset([_rollout("taco/1", seed=1), _rollout("taco/1", seed=1)])
+
+
+def test_build_grpo_dataset_rejects_malformed_or_leaked_completion() -> None:
+    base = [_rollout("taco/1", seed=1), _rollout("taco/1", seed=2, passed=False)]
+
+    bad_old_format = dict(base[0])
+    bad_old_format["completion"] = "<think>\nstep 1\n</think>\nprint(42)"
+    with pytest.raises(ValueError, match="completion inválida"):
+        build_grpo_dataset([bad_old_format, base[1]])
+
+    bad_special = dict(base[0])
+    bad_special["completion"] = "<think>\nstep 1</think>print(42)<|im_end|>"
+    with pytest.raises(ValueError, match="special_token_leak"):
+        build_grpo_dataset([bad_special, base[1]])
+
+    bad_parts = dict(base[0])
+    bad_parts.pop("completion")
+    bad_parts["reasoning"] = "step </think> vazado"
+    with pytest.raises(ValueError, match="malformed_tags"):
+        build_grpo_dataset([bad_parts, base[1]])
+
+
+def test_build_grpo_dataset_reconstructs_canonical_completion() -> None:
+    rows = []
+    for seed, passed in ((1, True), (2, False)):
+        row = _rollout("taco/1", seed=seed, passed=passed)
+        row.pop("completion")
+        rows.append(row)
+    examples, _ = build_grpo_dataset(rows)
+    assert examples[0]["completion"] == "<think>\nstep 1</think>print(42)"
 
 
 def test_masked_loss_clipping_and_gradients_cpu() -> None:

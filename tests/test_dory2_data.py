@@ -322,6 +322,31 @@ def test_rejects_malformed_tags_bad_schema_and_empty_dataset(tmp_path: Path) -> 
     assert _read_jsonl(out / "val.jsonl") == []
 
 
+def test_supplied_completion_must_match_canonical_parts(tmp_path: Path) -> None:
+    valid = _make_rollout(
+        task_id="valid_completion",
+        completion="<think>\nSomar diretamente os dois inteiros.</think>def soma(a, b):\n    return a + b",
+    )
+    old_format = _make_rollout(
+        task_id="old_format",
+        completion="<think>\nSomar diretamente os dois inteiros.\n</think>\ndef soma(a, b):\n    return a + b",
+    )
+    leaked = _make_rollout(
+        task_id="special_leak",
+        completion="<think>\nSomar diretamente os dois inteiros.</think>def soma(a, b):\n    return a + b<|im_end|>",
+    )
+    content_leak = _make_rollout(task_id="content_leak", content="def soma(a, b): return a + b<|im_start|>")
+    rollouts = _write_jsonl(tmp_path / "rollouts.jsonl", [valid, old_format, leaked, content_leak])
+    out = tmp_path / "out"
+    manifest = build_sft_dataset([rollouts], out, config=BuildConfig(val_ratio=0.0))
+    recs = _read_jsonl(out / "train.jsonl")
+    assert [r["task_id"] for r in recs] == ["valid_completion"]
+    assert manifest["counts"]["rejected_by_reason"] == {
+        "malformed_tags": 1,
+        "special_token_leak": 2,
+    }
+
+
 def test_tasks_hydration_and_cli_module_execution(tmp_path: Path) -> None:
     tasks = _write_jsonl(
         tmp_path / "tasks.jsonl",

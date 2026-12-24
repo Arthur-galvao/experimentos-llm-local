@@ -13,6 +13,10 @@ Desenho experimental e implementação básica (CPU/PyTorch) de **Dr. GRPO offli
 - **Objetivo mascarado**: perda PPO/GRPO com clipping (`clip_eps=0.2`) aplicada estritamente sobre tokens de `completion_mask` (prompt e padding zerados), opcionalmente normalizada por `B * max_completion_len` e com termo KL contra `ref_logprobs`.
 - **Métricas de avaliação**: comparar controle vs tratamento via `python -m scripts.dory2_report` (pareado por `(benchmark, task_id, seed)`): `pass@1` (McNemar + bootstrap IC), `completion_tokens_per_pass`, `seconds_per_pass`, `truncated_rate`, `empty_rate` e fronteira de Pareto.
 
+## Formato canônico de completion
+
+O batch aceita `completion` já serializada somente se ela fizer parse exato no template canônico do Dory2.0 e corresponder a `reasoning`/`content`; na ausência dela, reconstrói com a mesma função compartilhada usada por rollout/data. Tags residuais/desbalanceadas e tokens especiais vazados (ex.: `<|im_start|>`, `<|im_end|>`) abortam o registro com erro de validação em vez de entrar no treino.
+
 ## Regra sobre `old_logprobs` (sem inventar logprobs)
 
 O servidor OpenAI-compatível usado em `scripts.dory2_rollout` normalmente não grava `old_logprobs` por token no JSONL. Este módulo **nunca inventa** `old_logprobs`:

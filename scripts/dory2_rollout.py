@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 from typing import Sequence
 
+from lib.dory2_data import load_holdout_index
 from lib.dory2_rollout import (
     DEFAULT_BASE_URL,
     DEFAULT_BENCHMARK,
@@ -114,6 +115,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Limiar de sobreposição 13-gram para descarte por vazamento (padrão lib.f1a: 0.3).",
     )
     p.add_argument("--exclude-ids", type=Path, default=None, help="Arquivo texto/JSONL com task_ids a excluir.")
+    p.add_argument(
+        "--sft-holdout",
+        type=Path,
+        action="append",
+        default=[],
+        help="JSONL/TXT de holdout aplicado também à exportação --sft-output (pode repetir).",
+    )
+    p.add_argument(
+        "--sft-ngram-size",
+        type=int,
+        default=13,
+        help="Tamanho de n-grama de prompt para holdout da exportação SFT (0 desativa).",
+    )
     p.add_argument("--keep-multi-answer", action="store_true", help="Não descarta problemas com múltiplas saídas válidas.")
     p.add_argument("--keep-functional", action="store_true", help="Não descarta problemas com fn_name (modo funcional).")
     p.add_argument("--no-resume", action="store_true", help="Sobrescreve --output em vez de retomar de onde parou.")
@@ -124,10 +138,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    leakage_texts = load_leakage_texts(
+        args.leakage_ref,
+        include_builtin_local=args.check_builtin_benchmarks,
+        include_hub_benchmarks=args.check_hub_benchmarks,
+    )
+    exclude_ids = load_exclude_ids(args.exclude_ids)
+    sft_holdout = None
+    if args.sft_holdout or exclude_ids:
+        sft_holdout = load_holdout_index(
+            args.sft_holdout,
+            ngram_size=args.sft_ngram_size,
+            extra_task_ids=exclude_ids,
+        )
+
     if args.export_sft_only:
         if args.sft_output is None:
             parser.error("--export-sft-only exige --sft-output.")
-        count = export_sft_jsonl(args.output, args.sft_output)
+        count = export_sft_jsonl(
+            args.output,
+            args.sft_output,
+            holdout=sft_holdout,
+            leakage_texts=leakage_texts or None,
+            overlap_threshold=args.overlap_threshold,
+            exclude_ids=exclude_ids or None,
+        )
         print(json.dumps({"sft_exported": count, "sft_output": str(args.sft_output)}, ensure_ascii=False))
         return 0
 
@@ -135,12 +170,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--taco-path é obrigatório (exceto com --export-sft-only).")
 
     tasks = load_local_taco(args.taco_path)
-    leakage_texts = load_leakage_texts(
-        args.leakage_ref,
-        include_builtin_local=args.check_builtin_benchmarks,
-        include_hub_benchmarks=args.check_hub_benchmarks,
-    )
-    exclude_ids = load_exclude_ids(args.exclude_ids)
 
     stats = run_rollouts(
         tasks,
@@ -171,6 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_memory_mb=args.max_memory_mb,
         resume=not args.no_resume,
         sft_output_path=args.sft_output,
+        sft_holdout=sft_holdout,
     )
     print(json.dumps(stats, ensure_ascii=False))
     return 0
