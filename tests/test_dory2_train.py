@@ -146,6 +146,32 @@ def test_truncated_think_is_discarded_not_partially_supervised() -> None:
     assert tok.eos_token_id in kept_complete[0].labels[kept_complete[0].prompt_tokens :]
 
 
+def test_quoted_terminator_inside_reasoning_does_not_close_truncated_response() -> None:
+    tok = SimpleHashTokenizer()
+    rec = SFTTrainingRecord(
+        "quoted-end",
+        "prompt",
+        "<think>cite <|im_end|> mas continue raciocinando sem fechar",
+    )
+    full = encode_sft_example(rec, tok, max_seq_len=512)
+    assert full.final_terminator_index is not None
+
+    supervised = list(enumerate(full.labels[full.prompt_tokens :], start=full.prompt_tokens))
+    quoted_positions = [
+        idx for idx, token_id in supervised if token_id == tok.eos_token_id and idx < full.final_terminator_index
+    ]
+    assert quoted_positions
+    cut_after_quote = quoted_positions[-1] + 1
+    partial = encode_sft_example(rec, tok, max_seq_len=cut_after_quote)
+    assert partial.truncated is True
+    assert tok.eos_token_id in partial.labels[partial.prompt_tokens :]
+
+    kept, stats = encode_dataset([rec], tok, max_seq_len=cut_after_quote)
+    assert kept == []
+    assert stats["skipped_truncated_incomplete"] == 1
+    assert stats["discarded_total"] == 1
+
+
 def test_truncated_after_terminator_is_kept_without_partial_supervision() -> None:
     tok = SimpleHashTokenizer()
     rec = SFTTrainingRecord("edge", "prompt", "<think>reasoning</think>answer")
@@ -171,6 +197,27 @@ def test_truncated_after_terminator_is_kept_without_partial_supervision() -> Non
     assert kept_incomplete == []
     assert incomplete_stats["skipped_truncated_incomplete"] == 1
     assert incomplete_stats["discarded_total"] == 1
+
+
+def test_im_end_closes_turn_even_when_distinct_eos_is_truncated_afterward() -> None:
+    class DistinctEosTokenizer(SimpleHashTokenizer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.eos_token_id = 999
+
+    tok = DistinctEosTokenizer()
+    rec = SFTTrainingRecord("edge-distinct-eos", "prompt", "<think>reasoning</think>answer")
+    full = encode_sft_example(rec, tok, max_seq_len=512)
+    assert full.input_ids[-1] == 999
+    assert full.final_terminator_index == len(full.input_ids) - 3  # antes de newline + EOS
+
+    # Corta somente newline/EOS depois de `<|im_end|>`; o turno já está fechado.
+    limit_after_im_end = len(full.input_ids) - 2
+    kept, stats = encode_dataset([rec], tok, max_seq_len=limit_after_im_end)
+    assert len(kept) == 1
+    assert kept[0].input_ids[-1] == 11
+    assert stats["kept_truncated"] == 1
+    assert stats["discarded_total"] == 0
 
 
 def test_collate_microbatch_pads_ids_mask_and_labels() -> None:

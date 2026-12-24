@@ -176,6 +176,7 @@ class EncodedSFTExample:
     completion_tokens: int
     supervised_tokens: int
     truncated: bool
+    final_terminator_index: int | None = None
 
 
 @dataclass
@@ -639,6 +640,23 @@ def encode_sft_example(
     if eos_id is not None and (not completion_ids or eos_id not in completion_ids[-2:]):
         completion_ids.append(int(eos_id))
 
+    terminator_ids = supervised_terminator_token_ids(tokenizer)
+    im_end_id = im_end_token_id(tokenizer)
+    completion_terminator_positions = []
+    if im_end_id is not None:
+        completion_terminator_positions = [
+            idx for idx, token_id in enumerate(completion_ids) if token_id == im_end_id
+        ]
+    if not completion_terminator_positions:
+        completion_terminator_positions = [
+            idx for idx, token_id in enumerate(completion_ids) if token_id in terminator_ids
+        ]
+    final_terminator_index = (
+        len(prompt_ids) + completion_terminator_positions[-1]
+        if completion_terminator_positions
+        else None
+    )
+
     full_ids = prompt_ids + completion_ids
     full_labels = [IGNORE_INDEX] * len(prompt_ids) + list(completion_ids)
 
@@ -659,6 +677,7 @@ def encode_sft_example(
         completion_tokens=len(completion_ids),
         supervised_tokens=supervised_tokens,
         truncated=truncated,
+        final_terminator_index=final_terminator_index,
     )
 
 
@@ -758,24 +777,32 @@ class SimpleHashTokenizer:
         return ids
 
 
+def im_end_token_id(tokenizer: TokenizerLike) -> int | None:
+    """Return the single-token `<|im_end|>` id when the tokenizer represents it atomically."""
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        try:
+            token_id = convert(IM_END)
+        except Exception:
+            token_id = None
+        if isinstance(token_id, int) and token_id >= 0:
+            return token_id
+        return None
+    encoded_end = tokenizer.encode(IM_END, add_special_tokens=False)
+    if len(encoded_end) == 1:
+        return int(encoded_end[0])
+    return None
+
+
 def supervised_terminator_token_ids(tokenizer: TokenizerLike) -> set[int]:
     """IDs that close an assistant turn (`<|im_end|>` and/or EOS) for supervision validation."""
     ids: set[int] = set()
     eos_id = getattr(tokenizer, "eos_token_id", None)
     if eos_id is not None:
         ids.add(int(eos_id))
-    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
-    if callable(convert):
-        try:
-            im_end_id = convert(IM_END)
-        except Exception:
-            im_end_id = None
-        if isinstance(im_end_id, int) and im_end_id >= 0:
-            ids.add(im_end_id)
-    else:
-        encoded_end = tokenizer.encode(IM_END, add_special_tokens=False)
-        if len(encoded_end) == 1:
-            ids.add(int(encoded_end[0]))
+    im_end_id = im_end_token_id(tokenizer)
+    if im_end_id is not None:
+        ids.add(im_end_id)
     return ids
 
 
@@ -801,9 +828,11 @@ def encode_dataset(
 
     A sample truncated before its turn terminator is discarded rather than trained partially:
     keeping a prefix of the completion can supervise an open `<think>` without `</think>`, an
-    answer or a turn terminator. Truncation after the terminator is safe because the formatted
-    completion only has trailing whitespace/EOS padding after that point. Discard counters are
-    deliberately disjoint and sum to `discarded_total`.
+    answer or a turn terminator. Only the final terminator of the formatted completion
+    closes the turn; an earlier `<|im_end|>` quoted inside reasoning is not a terminator.
+    Truncation after that final terminator is safe because the formatted completion only has
+    trailing whitespace/EOS padding after that point. Discard counters are deliberately
+    disjoint and sum to `discarded_total`.
     """
     examples: list[EncodedSFTExample] = []
     input_count = 0
@@ -814,7 +843,6 @@ def encode_dataset(
     kept_truncated = 0
     total_prompt_tokens = 0
     total_supervised_tokens = 0
-    terminator_ids = supervised_terminator_token_ids(tokenizer)
 
     for rec in records:
         input_count += 1
@@ -830,8 +858,9 @@ def encode_dataset(
         if ex.supervised_tokens == 0:
             skipped_zero_supervised += 1
             continue
-        supervised = [tok for tok in ex.labels if tok != IGNORE_INDEX]
-        has_terminator = bool(terminator_ids) and any(tok in terminator_ids for tok in supervised)
+        has_terminator = (
+            ex.final_terminator_index is not None and len(ex.input_ids) > ex.final_terminator_index
+        )
         if ex.truncated and not has_terminator:
             skipped_truncated_incomplete += 1
             continue
