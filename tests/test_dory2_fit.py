@@ -158,8 +158,9 @@ def test_memory_accounting_matches_8gb_reference() -> None:
     assert estimate["physical_layers"] == 52
     assert estimate["kv_slots"] == 6
     assert estimate["kv_mib"] == pytest.approx(96.0)
-    assert estimate["gdp_conv_state_mib"] == pytest.approx(27.68)
-    assert estimate["cpu_layers"] == 24
+    assert estimate["gdp_conv_state_mib"] == pytest.approx(29.88, abs=0.02)
+    assert estimate["gpu_layers"] == 27
+    assert estimate["cpu_layers"] == 25
     assert estimate["estimated_vram_mib"] < 7400
 
 
@@ -225,7 +226,8 @@ def test_oom_fallback_reduces_ngl_preserves_protocol_and_records_peaks(contract_
     assert generated[0]["model"] == "dory"
     assert generated[0]["max_tokens"] == 64
     assert generated[0]["seed"] == 42
-    assert generated[0]["num_loops"] == 2
+    assert generated[0]["thinking"] is False
+    assert "num_loops" not in generated[0]
 
     assert len(popen.commands) == 2
     stable_flags = ("-m", "--alias", "--ctx-size", "--parallel", "--override-kv")

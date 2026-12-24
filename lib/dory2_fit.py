@@ -10,6 +10,7 @@ textual de OOM CUDA/GGML no stderr ou erro retornado pelo servidor.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -24,6 +25,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from lib.dory2_budget import (
+    GDP_CONV_STATE_BYTES_PER_SEQUENCE,
+    GDP_RECURRENT_STATE_BYTES_PER_SEQUENCE,
+    MAX_GPU_LAYERS,
+    NUM_HIDDEN_LAYERS,
+    SAFETENSORS_INDEX_TOTAL_BYTES,
+    InferenceInputs,
+    estimate_inference as budget_estimate_inference,
+    gdp_state_slots,
+)
 from lib.dory2_client import Dory2ClientError, generate, list_models
 from lib.dory2_serve import (
     DEFAULT_ALIAS,
@@ -40,12 +51,11 @@ from lib.dory2_serve import (
 
 SCHEMA_VERSION = "dory2_fit.v1"
 
-# Números verificados em docs/dory2/8gb.md (commit a3790fc2).  A estimativa de
-# pesos por camada é uma aproximação operacional para planejamento; as medidas
-# reais continuam sendo os picos coletados em --execute.
-PHYSICAL_LAYERS = 52
+# Números derivados de lib/dory2_budget.py e docs/dory2/8gb.md (fontes fixadas).
+# As estimativas estáticas servem para triagem; as medidas reais são os picos de --execute.
+PHYSICAL_LAYERS = NUM_HIDDEN_LAYERS
 GGUF_TOTAL_BYTES = 8_243_634_912
-GGUF_WEIGHT_BYTES = 8_232_405_632
+GGUF_WEIGHT_BYTES = SAFETENSORS_INDEX_TOTAL_BYTES
 GGUF_TOTAL_MIB = GGUF_TOTAL_BYTES / 1024**2
 GGUF_WEIGHT_MIB = GGUF_WEIGHT_BYTES / 1024**2
 LAYER_OFFLOAD_MIB = 121.0
@@ -55,7 +65,9 @@ COMPUTE_RESERVE_MIB = 512.0
 HOST_PROCESS_BASE_MIB = 1024.0
 FULL_ATTENTION_SLOTS_LAST_LOOP = 6
 KV_BYTES_PER_TOKEN_PER_SLOT_FP16 = 4096
-GDP_CONV_STATE_MIB_PER_LAYER_SEQ = 0.814
+GDP_CONV_STATE_MIB_PER_LAYER_SEQ = (
+    GDP_RECURRENT_STATE_BYTES_PER_SEQUENCE + GDP_CONV_STATE_BYTES_PER_SEQUENCE
+) / 1024**2
 DEFAULT_VRAM_TOTAL_MIB = 8192
 DEFAULT_VRAM_USABLE_MIB = 7400
 DEFAULT_NGL_LADDER = (32, 28, 24, 20, 16, 12, 8, 0)
@@ -216,8 +228,13 @@ class FitContractError(FitError):
 
 
 def _positive_finite(value: float, name: str) -> None:
-    if not isinstance(value, (int, float)) or not float(value) > 0:
-        raise ValueError(f"{name} deve ser positivo")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not float(value) > 0
+    ):
+        raise ValueError(f"{name} deve ser positivo e finito")
 
 
 def parse_ngl_ladder(text: str) -> tuple[int, ...]:
@@ -253,24 +270,26 @@ def validate_fit_config(config: FitConfig) -> tuple[int, ...]:
     ladder = tuple(resolve_profile(config).ngl_ladder)
     if not ladder:
         raise ValueError("A escada de -ngl não pode ser vazia")
-    if any(not isinstance(item, int) or item < 0 or item > PHYSICAL_LAYERS for item in ladder):
-        raise ValueError(f"Cada -ngl deve ser inteiro entre 0 e {PHYSICAL_LAYERS}")
+    if any(type(item) is not int or item < 0 or item > MAX_GPU_LAYERS for item in ladder):
+        raise ValueError(f"Cada -ngl deve ser inteiro entre 0 e {MAX_GPU_LAYERS}")
     if any(cur <= nxt for cur, nxt in zip(ladder, ladder[1:])):
         raise ValueError("A escada de -ngl deve ser estritamente decrescente")
-    if config.loops not in (1, 2, 3, 4):
+    if isinstance(config.loops, bool) or config.loops not in (1, 2, 3, 4):
         raise ValueError("loops deve ser 1, 2, 3 ou 4")
     if config.kv_mode not in ("per_loop", "last_loop"):
         raise ValueError("kv_mode deve ser per_loop ou last_loop")
-    if config.parallel != 1:
+    if isinstance(config.parallel, bool) or config.parallel != 1:
         raise ValueError("O caminho de fit em 8 GB exige parallel=1")
-    if not 1 <= config.port <= 65535:
+    if isinstance(config.port, bool) or not 1 <= config.port <= 65535:
         raise ValueError("port deve estar entre 1 e 65535")
-    if config.gpu_index < 0:
+    if isinstance(config.gpu_index, bool) or config.gpu_index < 0:
         raise ValueError("gpu_index não pode ser negativo")
-    if config.ctx_size <= 0:
+    if isinstance(config.ctx_size, bool) or config.ctx_size <= 0:
         raise ValueError("ctx_size deve ser positivo")
-    if config.max_tokens <= 0:
+    if isinstance(config.max_tokens, bool) or config.max_tokens <= 0:
         raise ValueError("max_tokens deve ser positivo")
+    if config.max_tokens >= config.ctx_size:
+        raise ValueError("max_tokens deve ser menor que ctx_size")
     if not config.alias:
         raise ValueError("alias não pode ser vazio")
     if not config.probe_prompt:
@@ -284,8 +303,8 @@ def validate_fit_config(config: FitConfig) -> tuple[int, ...]:
 
 
 def virtual_gdp_layers(loops: int) -> int:
-    """Número de camadas GDP virtuais: 6 entrada + 11*K recorrentes + 6 saída."""
-    return 12 + 11 * loops
+    """Número de camadas GDP virtuais (delegado a ``lib.dory2_budget.gdp_state_slots``)."""
+    return gdp_state_slots(loops, "last_loop")
 
 
 def estimate_memory(
@@ -298,33 +317,76 @@ def estimate_memory(
     vram_budget_mib: float = DEFAULT_VRAM_USABLE_MIB,
     ram_budget_mib: float | None = None,
 ) -> dict[str, float | int | bool | None]:
-    """Estimativa conservadora de KV, estados GDP e offload em MiB.
+    """Estimativa conservadora de KV, estados GDP e offload delegada a ``lib.dory2_budget``.
 
-    Em ``last_loop`` há seis slots ``full_attention``.  Cada slot usa cerca de
-    4096 bytes FP16 por token (K+V), de modo que 4K tokens ocupam ~96 MiB.
-    Estados GDP+Conv não crescem com o contexto, mas permanecem por loop.
+    Reutiliza o inventário exato de pesos BF16, a convenção ``llama.cpp``
+    (``i_gpu_start = max(53 - ngl, 0)``, ``lm_head`` como unidade ``+1``) e os
+    estados GDP/convolução em FP32 por loop.
     """
-    # 6 camadas full_attention: 1 entrada + 3 recorrentes + 2 saída -> 6 em last_loop, 3 + 3*K em per_loop.
-    kv_slots = FULL_ATTENTION_SLOTS_LAST_LOOP if kv_mode == "last_loop" else 3 + 3 * loops
-    kv_mib = kv_slots * KV_BYTES_PER_TOKEN_PER_SLOT_FP16 * ctx_size / 1024**2
-    gdp_mib = virtual_gdp_layers(loops) * GDP_CONV_STATE_MIB_PER_LAYER_SEQ * parallel
-    gpu_weight_mib = 0.0 if ngl == 0 else FIXED_GPU_RESIDENT_MIB + ngl * LAYER_OFFLOAD_MIB
     cuda_context_mib = 0.0 if ngl == 0 else CUDA_CONTEXT_MIB
     compute_reserve_mib = 0.0 if ngl == 0 else COMPUTE_RESERVE_MIB
+    report = budget_estimate_inference(
+        InferenceInputs(
+            machine="custom",
+            num_loops=loops,
+            ctx=ctx_size,
+            kv_mode=kv_mode,
+            cache_type="f16",
+            n_gpu_layers=ngl,
+            parallel_sequences=parallel,
+            embedding_on_gpu=False,
+            lm_head_on_gpu=None,
+            loop_modules_on_gpu=ngl > 0,
+            compute_buffer_mib=compute_reserve_mib,
+            gpu_runtime_overhead_mib=cuda_context_mib,
+            host_process_overhead_mib=HOST_PROCESS_BASE_MIB,
+            gguf_container_overhead_mib=0.0,
+            gpu_os_slack_gib=0.0,
+            ram_os_slack_gib=0.0,
+            vram_gb=max(vram_budget_mib / 1024.0, 1e-3),
+            ram_gb=max((ram_budget_mib or (24 * 1024)) / 1024.0, 1e-3),
+        )
+    )
+    comps = {row["name"]: row for row in report["components"]}
+    mib = 1024.0**2
+    kv_mib = (
+        comps["full_attention_kv_cache_gpu"]["bytes"]
+        + comps["full_attention_kv_cache_host"]["bytes"]
+    ) / mib
+    gdp_mib = (
+        comps["gdp_recurrent_states_gpu"]["bytes"]
+        + comps["gdp_recurrent_states_host"]["bytes"]
+        + comps["gdp_convolution_history_gpu"]["bytes"]
+        + comps["gdp_convolution_history_host"]["bytes"]
+    ) / mib
+    weight_names = (
+        "decoder_layers_on_gpu",
+        "decoder_layers_on_host",
+        "embedding",
+        "lm_head",
+        "loop_conditioning_and_final_norm",
+    )
+    gpu_weight_mib = sum(
+        comps[name]["bytes"] for name in weight_names if comps[name]["location"] == "gpu"
+    ) / mib
+    cpu_weight_mib = sum(
+        comps[name]["bytes"] for name in weight_names if comps[name]["location"] == "host"
+    ) / mib
     estimated_vram_mib = (
         0.0
         if ngl == 0
-        else gpu_weight_mib + cuda_context_mib + compute_reserve_mib + kv_mib + gdp_mib
+        else sum(row["bytes"] for row in report["components"] if row["location"] == "gpu") / mib
     )
-    cpu_layers = max(0, PHYSICAL_LAYERS - ngl)
-    cpu_weight_mib = (FIXED_GPU_RESIDENT_MIB if ngl == 0 else 0.0) + cpu_layers * LAYER_OFFLOAD_MIB
-    estimated_ram_mib = HOST_PROCESS_BASE_MIB + cpu_weight_mib + kv_mib + gdp_mib
+    estimated_ram_mib = (
+        sum(row["bytes"] for row in report["components"] if row["location"] == "host") / mib
+    )
+    derived = report["derived"]
     return {
         "ngl": ngl,
         "physical_layers": PHYSICAL_LAYERS,
-        "gpu_layers": ngl,
-        "cpu_layers": cpu_layers,
-        "kv_slots": kv_slots,
+        "gpu_layers": derived["gpu_decoder_layers"],
+        "cpu_layers": derived["host_decoder_layers"],
+        "kv_slots": derived["full_attention_slots"],
         "kv_mib": round(kv_mib, 2),
         "gdp_conv_state_mib": round(gdp_mib, 2),
         "gpu_weight_mib": round(gpu_weight_mib, 2),
@@ -358,11 +420,14 @@ def make_attempt_command(config: FitConfig, ngl: int) -> CommandSpec:
     )
     spec = build_serve_command(serve_cfg)
     argv = list(spec.argv)
+    env = dict(spec.env)
     if config.server:
         # Mesma convenção de scripts/dory2_matrix.py: --server substitui apenas
-        # o executável; todos os flags e metadados gerados pelo builder permanecem.
+        # o executável; ajustamos LD_LIBRARY_PATH ao diretório do binário informado.
         argv = [config.server, *argv[1:]]
-    env = dict(spec.env)
+        if os.name == "posix":
+            server_dir = str(Path(config.server).resolve().parent)
+            env["LD_LIBRARY_PATH"] = server_dir
     env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_index)
     return CommandSpec(
         argv=argv,
@@ -705,11 +770,17 @@ class ResourceMonitor:
 
     def sample_once(self) -> None:
         if self.gpu_sampler is not None:
-            value = self.gpu_sampler()
+            try:
+                value = self.gpu_sampler()
+            except Exception:
+                value = None
             if value is not None:
                 self.gpu_peak_mib = max(self.gpu_peak_mib or 0.0, float(value))
         if self.ram_sampler is not None:
-            value = self.ram_sampler()
+            try:
+                value = self.ram_sampler()
+            except Exception:
+                value = None
             if value is not None:
                 self.ram_peak_mib = max(self.ram_peak_mib or 0.0, float(value))
 
@@ -747,28 +818,35 @@ def _validate_attempt_contract(config: FitConfig, command: CommandSpec) -> str |
 
 def _terminate_owned_child(process: Any) -> None:
     """Encerra somente o objeto Popen criado pela tentativa atual."""
+    terminated = False
     try:
-        if process.poll() is None:
-            process.terminate()
+        if process.poll() is not None:
+            return
+        process.terminate()
+        terminated = True
     except Exception:
-        return
-    try:
-        process.wait(timeout=10)
-        return
-    except TypeError:
-        try:
-            process.wait()
-            return
-        except Exception:
-            return
-    except subprocess.TimeoutExpired:
         pass
-    except Exception:
-        return
+    if terminated:
+        try:
+            process.wait(timeout=10)
+            return
+        except TypeError:
+            try:
+                process.wait()
+                return
+            except Exception:
+                pass
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            pass
     try:
         if process.poll() is None:
             process.kill()
-            process.wait()
+            try:
+                process.wait(timeout=5)
+            except TypeError:
+                process.wait()
     except Exception:
         pass
 
@@ -908,7 +986,6 @@ def run_attempt(
                         seed=config.seed,
                         thinking=False,
                         timeout=remaining,
-                        num_loops=config.loops,
                     )
                 except Exception as exc:
                     body = getattr(exc, "body", "")
@@ -944,17 +1021,24 @@ def run_attempt(
                     else:
                         record["probe_ok"] = True
     finally:
-        if monitor is not None:
-            monitor.stop()
-            record["gpu_peak_mib"] = (
-                round(monitor.gpu_peak_mib, 2) if monitor.gpu_peak_mib is not None else None
-            )
-            record["ram_peak_mib"] = (
-                round(monitor.ram_peak_mib, 2) if monitor.ram_peak_mib is not None else None
-            )
-        if process is not None:
-            _terminate_owned_child(process)
-        stderr_file.close()
+        try:
+            if monitor is not None:
+                monitor.stop()
+                record["gpu_peak_mib"] = (
+                    round(monitor.gpu_peak_mib, 2) if monitor.gpu_peak_mib is not None else None
+                )
+                record["ram_peak_mib"] = (
+                    round(monitor.ram_peak_mib, 2) if monitor.ram_peak_mib is not None else None
+                )
+        finally:
+            try:
+                if process is not None:
+                    _terminate_owned_child(process)
+            finally:
+                try:
+                    stderr_file.close()
+                except Exception:
+                    pass
 
     if probe_elapsed_s is not None:
         record["probe_elapsed_s"] = round(probe_elapsed_s, 3)
@@ -1011,6 +1095,13 @@ def execute_fit(
             if limitation not in dynamic_limitations:
                 dynamic_limitations.append(limitation)
         if record["status"] == "success":
+            if record["ngl"] > 0 and record["gpu_peak_mib"] is None:
+                note = (
+                    "nvidia-smi não retornou amostra de VRAM por PID nesta tentativa "
+                    "(ex.: WDDM/WSL2 ou sonda curta): gpu_peak_mib ficou null."
+                )
+                if not any("gpu_peak_mib" in item for item in dynamic_limitations):
+                    dynamic_limitations.append(note)
             selected = {
                 "ngl": record["ngl"],
                 "argv": list(item["argv"]),
