@@ -99,7 +99,7 @@ def test_depth_selection_picks_most_economical_verified_across_loops(tmp_path: P
     assert m_tokens["depth_distillation_stats"]["selected_by_loops"] == {"4": 1}
     assert m_tokens["depth_distillation_stats"]["token_savings_pct"] == pytest.approx(64.29, abs=0.01)
 
-    # Em min_compute: L1=420*1=420, L2=210*2=420 (empate -> menor completion_tokens=210 vence!), L4=150*4=600
+    # Em min_compute: L1=420*52=21840, L2=210*76=15960, L4=150*124=18600
     out_compute = tmp_path / "out_min_compute"
     m_compute = build_sft_dataset(
         [rollouts],

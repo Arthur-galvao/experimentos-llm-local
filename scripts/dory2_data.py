@@ -75,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--selection-policy",
         choices=("min_tokens", "min_compute"),
         default="min_tokens",
-        help="Critério de seleção econômica entre loops: min_tokens (padrão) ou min_compute (tokens*loops).",
+        help="Critério de seleção econômica entre loops: min_tokens (padrão) ou min_compute (tokens × camadas efetivas).",
     )
     p.add_argument(
         "--min-loops",

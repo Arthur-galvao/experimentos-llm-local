@@ -141,8 +141,8 @@ def test_capacity_weight_and_format_recommendation() -> None:
 
     assert estimate_capacity_weight(n_5060_16) > estimate_capacity_weight(n_5060_8) > estimate_capacity_weight(n_4060_8)
     assert recommend_checkpoint_format(n_5060_16) == "bf16_or_nvfp4"
-    assert recommend_checkpoint_format(n_5060_8) == "nvfp4_or_gguf_quantized"
-    assert recommend_checkpoint_format(n_4060_8) == "gguf_quantized"
+    assert recommend_checkpoint_format(n_5060_8) == "nvfp4_or_gguf_bf16_partial_offload"
+    assert recommend_checkpoint_format(n_4060_8) == "gguf_bf16_partial_offload"
 
 
 def test_multi_gpu_single_host_apportionment() -> None:

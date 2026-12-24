@@ -18,7 +18,7 @@ from typing import Any, Callable
 
 from lib.sandbox import SandboxResult, check_solution
 
-SUPPORTED_BENCHMARKS = ("humaneval+", "mbpp+", "custom_v4", "custom_v4_full", "lcb_quick", "lcb_full")
+SUPPORTED_BENCHMARKS = ("humaneval+", "mbpp+", "custom_v4", "custom_v4_full", "lcb_v6_quick", "lcb_v6_full")
 VALID_KV_MODES = ("per_loop", "last_loop")
 MIN_LOOPS = 1
 MAX_LOOPS = 4
@@ -49,8 +49,10 @@ REQUIRED_RESULT_FIELDS = (
 GenerateFn = Callable[..., dict[str, Any]]
 
 _BENCHMARK_ALIASES: dict[str, str] = {
-    "lcb_quick": "lcb_quick",
-    "lcb_full": "lcb_full",
+    "lcb_quick": "lcb_v6_quick",
+    "lcb_full": "lcb_v6_full",
+    "lcb_v6_quick": "lcb_v6_quick",
+    "lcb_v6_full": "lcb_v6_full",
     "humaneval+": "humaneval+",
     "humaneval_plus": "humaneval+",
     "humanevalplus": "humaneval+",
@@ -98,6 +100,7 @@ class EvalConfig:
     model: str = DEFAULT_MODEL
     max_tokens: int = DEFAULT_MAX_TOKENS
     thinking: bool = True
+    per_request_loops: bool = False
     temperature: float = DEFAULT_TEMPERATURE
     top_p: float = DEFAULT_TOP_P
     shard_index: int = 0
@@ -180,22 +183,32 @@ def load_tasks_jsonl(path: str | Path) -> list[dict[str, Any]]:
     return tasks
 
 
+def _custom_tasks(benchmark: str, shard_index: int = 0, num_shards: int = 1,
+                  limit: int | None = None) -> list[dict[str, Any]]:
+    from lib.custom_bench import CUSTOM_PROTOCOL_ID, FAMILIES, INSTANCES_PER_FAMILY, make_problem
+
+    # Mesma ordem de build_custom_suite, sem gerar os testes dos demais PCs.
+    subset = "quick" if benchmark == "custom_v4" else "full"
+    total = INSTANCES_PER_FAMILY[subset] * len(FAMILIES)
+    tasks = []
+    for position in range(shard_index, total, num_shards)[:limit]:
+        index, family = divmod(position, len(FAMILIES))
+        task = make_problem(FAMILIES[family], index)
+        task["eval_protocol"] = CUSTOM_PROTOCOL_ID
+        tasks.append(task)
+    return tasks
+
+
 def load_tasks(benchmark: str, *, tasks_file: str | Path | None = None) -> list[dict[str, Any]]:
     """Carrega a lista determinística de tarefas para o benchmark escolhido."""
     bench = normalize_benchmark(benchmark)
     if tasks_file is not None:
         return load_tasks_jsonl(tasks_file)
     if bench in ("custom_v4", "custom_v4_full"):
-        from lib.custom_bench import CUSTOM_PROTOCOL_ID, build_custom_suite
-
-        subset = "quick" if bench == "custom_v4" else "full"
-        suite = build_custom_suite(subset)
-        for item in suite:
-            item.setdefault("eval_protocol", CUSTOM_PROTOCOL_ID)
-        return suite
-    if bench in ("lcb_quick", "lcb_full"):
+        return _custom_tasks(bench)
+    if bench in ("lcb_v6_quick", "lcb_v6_full"):
         from lib.dory2_lcb import iter_tasks
-        tasks = list(iter_tasks(bench.split("_")[1], require_tests=True))
+        tasks = list(iter_tasks(bench.rsplit("_", 1)[1], require_tests=True))
         for task in tasks:
             task["eval_protocol"] = task["protocol_id"]
         return tasks
@@ -258,6 +271,8 @@ def _validate_existing_record(obj: Any, *, lineno: int, path: Path, config: Eval
             f"Incompatibilidade na retomada em {path} (linha {lineno}): "
             f"max_tokens={obj['max_tokens']!r} != esperado {config.max_tokens!r}."
         )
+    if obj.get("per_request_loops", False) != config.per_request_loops:
+        raise ResumeIntegrityError(f"{path}:{lineno}: modo de loops incompatível")
     for name in ("temperature", "top_p", "shard_index", "num_shards"):
         if name in obj and obj[name] != getattr(config, name):
             raise ResumeIntegrityError(f"{path}:{lineno}: {name} incompatível na retomada")
@@ -299,7 +314,7 @@ def load_existing_results(output_path: str | Path, config: EvalConfig) -> dict[s
         try:
             obj = json.loads(stripped.decode("utf-8"))
         except Exception as exc:
-            if is_last:
+            if is_last and not raw_line.endswith(b"\n"):
                 truncated_tail = True
                 print(
                     f"[dory2_eval] AVISO: última linha truncada em {path} (linha {lineno}); "
@@ -312,6 +327,8 @@ def load_existing_results(output_path: str | Path, config: EvalConfig) -> dict[s
             ) from exc
 
         record = _validate_existing_record(obj, lineno=lineno, path=path, config=config)
+        if record["task_id"] in records:
+            raise ResumeIntegrityError(f"{path}:{lineno}: task_id duplicado")
         records[record["task_id"]] = record
         valid_byte_end += len(raw_line)
 
@@ -430,6 +447,7 @@ def _call_generate_with_retries(
                 thinking=config.thinking,
                 temperature=config.temperature,
                 top_p=config.top_p,
+                **({"num_loops": config.loops} if config.per_request_loops else {}),
                 **({"system_prompt": system_prompt} if system_prompt else {}),
             )
             return _validate_generation_response(raw, task_id)
@@ -475,7 +493,7 @@ def evaluate_candidate(task: dict[str, Any], content: str) -> tuple[SandboxResul
         )
     except Exception as exc:
         raise InfraError(f"Falha de infra ao executar sandbox para {task_id}: {exc}") from exc
-    return sb, str(task.get("eval_protocol", "sandbox_unit_tests"))
+    return sb, str(task.get("eval_protocol", task.get("protocol_id", "sandbox_unit_tests")))
 
 
 def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -509,13 +527,16 @@ def run_eval(
 ) -> dict[str, Any]:
     """Executa avaliação completa ou retomada para o shard configurado."""
     out_path = Path(output_path)
-    all_tasks = list(tasks) if tasks is not None else load_tasks(config.benchmark, tasks_file=tasks_file)
-    selected = shard_tasks(
-        all_tasks,
-        shard_index=config.shard_index,
-        num_shards=config.num_shards,
-        limit=config.limit,
-    )
+    if tasks is None and tasks_file is None and config.benchmark in ("custom_v4", "custom_v4_full"):
+        selected = _custom_tasks(config.benchmark, config.shard_index, config.num_shards, config.limit)
+    else:
+        all_tasks = tasks if tasks is not None else load_tasks(config.benchmark, tasks_file=tasks_file)
+        selected = shard_tasks(
+            all_tasks,
+            shard_index=config.shard_index,
+            num_shards=config.num_shards,
+            limit=config.limit,
+        )
 
     existing = load_existing_results(out_path, config)
     selected_ids = {str(task["task_id"]) for task in selected}
@@ -532,6 +553,10 @@ def run_eval(
     for task in selected:
         task_id = str(task["task_id"])
         task_spec = {key: value for key, value in task.items() if key != "grader"}
+        if config.benchmark in ("custom_v4", "custom_v4_full") and "cases" in task:
+            # O timeout local depende da duração da referência na máquina.
+            task_spec.pop("sandbox_kwargs", None)
+            task_spec.pop("cases")  # test_code já inclui todos os casos.
         fingerprint = hashlib.sha256(json.dumps(task_spec, sort_keys=True, default=str).encode()).hexdigest()
         if task_id in existing:
             if existing[task_id].get("task_sha256", fingerprint) != fingerprint:
@@ -553,6 +578,8 @@ def run_eval(
 
         content = gen["content"]
         sb, eval_protocol = evaluate_candidate(task, content)
+        if sb.error_type in {"NoTests", "InfraError", "SandboxInfraError", "SandboxError", "RunnerError"}:
+            raise InfraError(f"Falha no sandbox de {task_id}: {sb.error_type}")
 
         record: dict[str, Any] = {
             "task_id": task_id,
@@ -571,12 +598,14 @@ def run_eval(
             "loops": config.loops,
             "kv_mode": config.kv_mode,
             "thinking": config.thinking,
+            "per_request_loops": config.per_request_loops,
             "max_tokens": config.max_tokens,
             "temperature": config.temperature,
             "top_p": config.top_p,
             "shard_index": config.shard_index,
             "num_shards": config.num_shards,
             "eval_protocol": eval_protocol,
+            "sandbox_timeout_s": task.get("sandbox_kwargs", {}).get("timeout_s"),
             "eval_elapsed_s": round(float(sb.elapsed_s), 4),
             "timed_out": bool(sb.timed_out),
             "memory_exceeded": bool(sb.memory_exceeded),
@@ -605,6 +634,7 @@ def run_eval(
             "loops": config.loops,
             "kv_mode": config.kv_mode,
             "thinking": config.thinking,
+            "per_request_loops": config.per_request_loops,
             "shard_index": config.shard_index,
             "num_shards": config.num_shards,
             "resumed": resumed_count,

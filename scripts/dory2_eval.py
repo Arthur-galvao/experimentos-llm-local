@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--arm", default="default", help="Nome do braço experimental (padrão: default).")
     parser.add_argument("--seed", type=int, default=42, help="Semente de geração (padrão: 42).")
+    parser.add_argument("--per-request-loops", action="store_true", help="Envia num_loops ao vLLM Dory2")
     parser.add_argument("--loops", type=int, default=2, help="Número de loops recorrentes do Dory2.0 (1..4, padrão: 2).")
     parser.add_argument(
         "--kv-mode",
@@ -106,6 +107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arm=args.arm,
             seed=args.seed,
             loops=args.loops,
+            per_request_loops=args.per_request_loops,
             kv_mode=args.kv_mode,
             base_url=args.base_url,
             model=args.model,

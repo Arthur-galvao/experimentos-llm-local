@@ -56,7 +56,7 @@ python -m scripts.dory2_data \
 
 ### Principais opções
 - `--train-sources` / `--exclude-benchmarks`: filtra origens pelo campo `benchmark`.
-- `--selection-policy`: `min_tokens` (padrão; menor `completion_tokens` entre loops) ou `min_compute` (menor `completion_tokens * loops`).
+- `--selection-policy`: `min_tokens` (padrão; menor `completion_tokens` entre loops) ou `min_compute` (menor `completion_tokens * (28 + 24 * loops)`).
 - `--min-loops` / `--max-loops`: restringe o intervalo de profundidade (ex.: `--min-loops 2` para destilar apenas de professores mais profundos).
 - `--exclude-nothink`: descarta rollouts com `reasoning` vazio ou `null`.
 - `--holdout`: aceita JSONL (`task_id` e/ou `prompt`) ou TXT (um `task_id` por linha). Bloqueia vazamento por `task_id`, prompt normalizado exato e sobreposição de n-gramas (`--ngram-size`, `--overlap-threshold`).

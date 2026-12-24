@@ -178,8 +178,8 @@ def test_zero_and_unknown_handling() -> None:
     rows = [
         _row("t1", benchmark="", arm="b", seed=0, passed=False, prompt_tokens=0, completion_tokens=0, reasoning_tokens=None, elapsed_s=0.0, empty=True, model="", loops=None, kv_mode=""),
         _row("t1", benchmark="", arm="c", seed=0, passed=False, prompt_tokens=0, completion_tokens=0, reasoning_tokens=None, elapsed_s=0.0, empty=True, model="", loops=None, kv_mode=""),
-        _row("t2", benchmark="", arm="b", seed=0, passed=False, prompt_tokens=10, completion_tokens=0, reasoning_tokens=None, elapsed_s=0.0, empty=True),
-        _row("t2", benchmark="", arm="c", seed=0, passed=False, prompt_tokens=10, completion_tokens=0, reasoning_tokens=5, elapsed_s=0.0, empty=False),
+        _row("t2", benchmark="", arm="b", seed=0, passed=False, prompt_tokens=10, completion_tokens=0, reasoning_tokens=None, elapsed_s=0.0, empty=True, model="", loops=None, kv_mode=""),
+        _row("t2", benchmark="", arm="c", seed=0, passed=False, prompt_tokens=10, completion_tokens=0, reasoning_tokens=5, elapsed_s=0.0, empty=False, model="", loops=None, kv_mode=""),
     ]
     records = [parse_record(r, warnings=warnings) for r in rows]
     report = build_report(records, baseline="b", candidate="c", n_boot=100, warnings=warnings)
@@ -407,3 +407,146 @@ def test_cli_end_to_end(tmp_path: Path) -> None:
     )
     assert proc_err.returncode == 2
     assert "ERROR:" in proc_err.stderr
+
+
+def test_protocol_id_and_eval_protocol_capture() -> None:
+    recs_ok = [
+        parse_record(_row("t1", arm="b", protocol_id="p1", eval_protocol="ep1")),
+        parse_record(_row("t1", arm="c", protocol_id="p1", eval_protocol="ep1")),
+    ]
+    rep = build_report(recs_ok, baseline="b", candidate="c", n_boot=20)
+    proto = rep["protocol_by_benchmark"]["humaneval"]
+    assert "protocol_id=p1" in proto
+    assert "eval_protocol=ep1" in proto
+
+    recs_bad = [
+        parse_record(_row("t1", arm="b", protocol_id="p1", eval_protocol="ep1")),
+        parse_record(_row("t1", arm="c", protocol_id="p2", eval_protocol="ep1")),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_bad, baseline="b", candidate="c", n_boot=20)
+
+
+def test_task_sha256_pair_verification() -> None:
+    recs_ok = [
+        parse_record(_row("t1", arm="b", task_sha256="abc123")),
+        parse_record(_row("t1", arm="c", task_sha256="abc123")),
+    ]
+    rep = build_report(recs_ok, baseline="b", candidate="c", n_boot=20)
+    assert rep["overall"]["paired"]["n_pairs"] == 1
+
+    # Different hashes on same pair -> reject
+    recs_diff = [
+        parse_record(_row("t1", arm="b", task_sha256="abc123")),
+        parse_record(_row("t1", arm="c", task_sha256="def456")),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_diff, baseline="b", candidate="c", n_boot=20)
+
+    # Present on one side, missing on other -> reject
+    recs_one = [
+        parse_record(_row("t1", arm="b", task_sha256="abc123")),
+        parse_record(_row("t1", arm="c")),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_one, baseline="b", candidate="c", n_boot=20)
+
+
+def test_arm_config_consistency_per_benchmark() -> None:
+    # Differing thinking within same arm & benchmark -> reject
+    recs_think = [
+        parse_record(_row("t1", arm="b", thinking=True)),
+        parse_record(_row("t2", arm="b", thinking=False)),
+        parse_record(_row("t1", arm="c", thinking=True)),
+        parse_record(_row("t2", arm="c", thinking=True)),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_think, baseline="b", candidate="c", n_boot=20)
+
+    # Differing loops within same arm & benchmark -> reject
+    recs_loops = [
+        parse_record(_row("t1", arm="b", loops=1)),
+        parse_record(_row("t2", arm="b", loops=2)),
+        parse_record(_row("t1", arm="c", loops=2)),
+        parse_record(_row("t2", arm="c", loops=2)),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_loops, baseline="b", candidate="c", n_boot=20)
+
+    # Differing kv_mode within same arm & benchmark -> reject
+    recs_kv = [
+        parse_record(_row("t1", arm="b", kv_mode="last_loop")),
+        parse_record(_row("t2", arm="b", kv_mode="full")),
+        parse_record(_row("t1", arm="c", kv_mode="last_loop")),
+        parse_record(_row("t2", arm="c", kv_mode="last_loop")),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_kv, baseline="b", candidate="c", n_boot=20)
+
+    # Differing model within same arm & benchmark -> reject
+    recs_model = [
+        parse_record(_row("t1", arm="b", model="m1")),
+        parse_record(_row("t2", arm="b", model="m2")),
+        parse_record(_row("t1", arm="c", model="m1")),
+        parse_record(_row("t2", arm="c", model="m1")),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_model, baseline="b", candidate="c", n_boot=20)
+
+    # Consistent per (arm, benchmark), different between baseline and candidate -> OK
+    recs_ok = [
+        parse_record(_row("t1", arm="b", loops=1, kv_mode="last_loop", thinking=False)),
+        parse_record(_row("t2", arm="b", loops=1, kv_mode="last_loop", thinking=False)),
+        parse_record(_row("t1", arm="c", loops=2, kv_mode="full", thinking=True)),
+        parse_record(_row("t2", arm="c", loops=2, kv_mode="full", thinking=True)),
+    ]
+    rep = build_report(recs_ok, baseline="b", candidate="c", n_boot=20)
+    assert rep["overall"]["paired"]["n_pairs"] == 2
+
+
+def test_shard_coverage_both_arms() -> None:
+    # Complete coverage 0..1 on both arms -> OK
+    recs_ok = [
+        parse_record(_row("t1", arm="b", shard_index=0, num_shards=2)),
+        parse_record(_row("t2", arm="b", shard_index=1, num_shards=2)),
+        parse_record(_row("t1", arm="c", shard_index=0, num_shards=2)),
+        parse_record(_row("t2", arm="c", shard_index=1, num_shards=2)),
+    ]
+    rep = build_report(recs_ok, baseline="b", candidate="c", n_boot=20)
+    assert rep["overall"]["paired"]["n_pairs"] == 2
+
+    # Missing shard 2 in candidate -> reject
+    recs_miss_cand = [
+        parse_record(_row("t1", arm="b", shard_index=0, num_shards=2)),
+        parse_record(_row("t2", arm="b", shard_index=1, num_shards=2)),
+        parse_record(_row("t1", arm="c", shard_index=0, num_shards=3)),
+        parse_record(_row("t2", arm="c", shard_index=1, num_shards=3)),
+    ]
+    with pytest.raises(MissingPairError):
+        build_report(recs_miss_cand, baseline="b", candidate="c", n_boot=20)
+
+    # Missing shard 1 in baseline -> reject
+    recs_miss_base = [
+        parse_record(_row("t1", arm="b", shard_index=0, num_shards=2)),
+        parse_record(_row("t2", arm="b", shard_index=0, num_shards=2)),
+        parse_record(_row("t1", arm="c", shard_index=0, num_shards=2)),
+        parse_record(_row("t2", arm="c", shard_index=1, num_shards=2)),
+    ]
+    with pytest.raises(MissingPairError):
+        build_report(recs_miss_base, baseline="b", candidate="c", n_boot=20)
+
+    # Mixed sharded and unsharded in same arm -> reject
+    recs_mixed = [
+        parse_record(_row("t1", arm="b", shard_index=0, num_shards=1)),
+        parse_record(_row("t2", arm="b")),
+        parse_record(_row("t1", arm="c", shard_index=0, num_shards=1)),
+        parse_record(_row("t2", arm="c", shard_index=0, num_shards=1)),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(recs_mixed, baseline="b", candidate="c", n_boot=20)
+
+    # Invalid shard_index >= num_shards or half-specified -> reject
+    with pytest.raises(ReportValidationError):
+        parse_record(_row("t1", arm="b", shard_index=2, num_shards=2))
+    with pytest.raises(ReportValidationError):
+        parse_record(_row("t1", arm="b", shard_index=0))

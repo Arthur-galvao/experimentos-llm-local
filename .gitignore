@@ -30,3 +30,8 @@ drive/
 # Ambientes virtuais locais
 .venv/
 venv/
+
+# Dory 2.0 local
+outputs/
+/llama.cpp-dory/
+/lab/dory2_inventory.csv

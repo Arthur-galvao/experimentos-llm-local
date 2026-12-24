@@ -15,14 +15,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 from typing import Sequence
-
-if __package__ in (None, ""):
-    _REPO_ROOT = Path(__file__).resolve().parent.parent
-    if str(_REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(_REPO_ROOT))
 
 from lib.dory2_rollout import (
     DEFAULT_BASE_URL,
@@ -62,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Não gera novos rollouts; apenas exporta --sft-output a partir de --output já existente.",
     )
 
+    p.add_argument("--per-request-loops", action="store_true", help="Envia num_loops ao vLLM Dory2")
     p.add_argument("--loops", type=int, choices=VALID_LOOPS, default=DEFAULT_LOOPS, help="Número de loops recorrentes (1-4).")
     p.add_argument(
         "--kv-mode",
@@ -88,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Habilita/desabilita raciocínio (<think>) no cliente Dory2.0.",
     )
     p.add_argument("--samples-per-task", type=int, default=1, help="Número de rollouts por tarefa (seeds seed..seed+k-1).")
-    p.add_argument("--limit", type=int, default=None, help="Limita o pool filtrado às N primeiras tarefas antes do sharding.")
+    p.add_argument("--limit", type=int, default=None, help="Limita às N primeiras tarefas em cada shard.")
     p.add_argument("--benchmark", type=str, default=DEFAULT_BENCHMARK, help="Campo benchmark gravado no Resultado JSONL.")
 
     p.add_argument("--min-tests", type=int, default=DEFAULT_MIN_TESTS, help="Mínimo de pares I/O válidos por problema.")
@@ -153,6 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_url=args.base_url,
         model=args.model,
         loops=args.loops,
+        per_request_loops=args.per_request_loops,
         kv_mode=args.kv_mode,
         arm=args.arm,
         seed=args.seed,

@@ -256,6 +256,11 @@ def generate(
         raise Dory2ClientError("Server response missing non-empty 'choices' list")
     choice = choices[0] if isinstance(choices[0], dict) else {}
     message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    if not any(key in message for key in ("content", "reasoning", "reasoning_content")):
+        raise Dory2ClientError("Missing assistant message in completion")
+    for key in ("content", "reasoning", "reasoning_content"):
+        if message.get(key) is not None and not isinstance(message[key], str):
+            raise Dory2ClientError(f"Invalid assistant message field: {key}")
     finish_reason = choice.get("finish_reason")
 
     reasoning_field = message.get("reasoning_content")
@@ -270,8 +275,10 @@ def generate(
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
 
-    prompt_tokens_raw = usage.get("prompt_tokens", timings.get("prompt_n", 0))
-    completion_tokens_raw = usage.get("completion_tokens", timings.get("predicted_n", 0))
+    prompt_tokens_raw = usage.get("prompt_tokens", timings.get("prompt_n"))
+    completion_tokens_raw = usage.get("completion_tokens", timings.get("predicted_n"))
+    if any(type(count) is not int or count < 0 for count in (prompt_tokens_raw, completion_tokens_raw)):
+        raise Dory2ClientError("Missing or invalid token counts in completion")
     prompt_tokens = int(prompt_tokens_raw or 0)
     completion_tokens = int(completion_tokens_raw or 0)
     reasoning_tokens = _extract_reasoning_tokens(usage)

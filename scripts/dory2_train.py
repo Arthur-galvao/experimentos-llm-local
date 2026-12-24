@@ -2,15 +2,12 @@
 """CLI para fine-tuning SFT LoRA do NVIDIA Dory2.0-4B via NeMo AutoModel.
 
 Uso:
-    # Dry-run em CPU (valida JSONL, mascara assistant-only, VRAM, YAML, save/resume):
+    # Dry-run em CPU (valida JSONL, mascara assistant-only, VRAM, template YAML, save/resume):
     python -m scripts.dory2_train --data data/train.jsonl --output-dir outputs/dry --dry-run
 
-    # Apenas exportar receita NeMo AutoModel + estimativa de VRAM (sem baixar pesos):
-    python -m scripts.dory2_train --data data/train.jsonl --export-nemo-yaml configs/out.yaml --dry-run
-
-    # Treino real em GPU (>=16 GB VRAM ou 8 GB + --cpu-offload):
+    # Treino real em GPU >= 16 GB VRAM (Linux + Python >= 3.11 + CUDA + nemo-automodel):
     python -m scripts.dory2_train --data data/train.jsonl --output-dir outputs/dory2_lora \
-        --num-loops 2 --max-seq-len 1024 --lora-r 16 --checkpoint-group-size 2 --resume auto
+        --num-loops 2 --max-seq-len 1024 --lora-r 16 --checkpoint-group-size 2 --vram-gb 16 --resume auto
 """
 
 from __future__ import annotations
@@ -42,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--val-ratio", type=float, default=0.1, help="Fracao de validacao se --val-data nao for dado.")
     p.add_argument("--output-dir", default="outputs/dory2_sft_lora", help="Diretorio de checkpoints e metricas.")
     p.add_argument("--model", default=DORY2_MODEL_ID, help="Repo HF ou caminho local do checkpoint Dory2.")
-    p.add_argument("--revision", default=DORY2_HF_REVISION, help="Revisao HF fixada.")
+    p.add_argument("--revision", default=DORY2_HF_REVISION, help="Revisao HF fixada (obrigatoria).")
     p.add_argument("--system-prompt", default="", help="Mensagem de sistema opcional.")
 
     # Loop & sequence
@@ -67,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--target-modules",
         default=None,
-        help="Lista separada por virgula sobrescrevendo --lora-preset (ex: q_proj,k_proj,v_proj,o_proj).",
+        help="Lista separada por virgula sobrescrevendo --lora-preset.",
     )
     p.add_argument(
         "--no-memory-efficient-lora",
@@ -83,9 +80,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup-steps", type=int, default=0, help="Passos de warmup linear.")
     p.add_argument("--max-grad-norm", type=float, default=1.0, help="Clipping de norma de gradiente.")
     p.add_argument("--epochs", type=int, default=1, help="Numero de epocas.")
-    p.add_argument("--max-steps", type=int, default=None, help="Limite maximo de passos de otimizador.")
-    p.add_argument("--micro-batch-size", type=int, default=1, help="Micro-batch por passo.")
-    p.add_argument("--grad-accum", type=int, default=8, help="Passos de acumulacao de gradiente.")
+    p.add_argument("--max-steps", type=int, default=None, help="Limite maximo total de passos de otimizador.")
+    p.add_argument("--micro-batch-size", type=int, default=1, help="Exemplos por micro-batch (com right-padding).")
+    p.add_argument("--grad-accum", type=int, default=8, help="Micro-batches por passo de otimizador.")
 
     # Memory & backends
     p.add_argument("--dtype", default="bfloat16", choices=("bfloat16", "float32"), help="Precisao dos pesos.")
@@ -96,11 +93,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Grouped activation checkpointing nativo do Dory2 (0 desativa).",
     )
     p.add_argument("--checkpoint-free-layers", type=int, default=0, help="Ultimas camadas sem checkpoint.")
-    p.add_argument(
-        "--cpu-offload",
-        action="store_true",
-        help="Ativa FSDP2 CPUOffloadPolicy para GPUs de 8 GB VRAM + 32 GB RAM (mais lento via PCIe).",
-    )
     p.add_argument(
         "--quantization",
         default="none",
@@ -117,10 +109,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume", default=None, help="'auto' (ultimo step-*) ou caminho de checkpoint.")
     p.add_argument("--vram-gb", type=float, default=8.0, help="VRAM da GPU alvo para diagnostico (default: 8.0).")
     p.add_argument("--seed", type=int, default=1111, help="Seed deterministica.")
-    p.add_argument("--export-nemo-yaml", default=None, help="Caminho opcional para exportar YAML do NeMo AutoModel.")
+    p.add_argument(
+        "--export-nemo-yaml",
+        default=None,
+        help="Caminho opcional para exportar template de referencia YAML do NeMo AutoModel.",
+    )
     p.add_argument("--normalize-missing-think", action="store_true", help="Prepend <think></think> se ausente.")
     p.add_argument("--allow-duplicate-task-ids", action="store_true", help="Permite task_id repetido no JSONL.")
-    p.add_argument("--dry-run", action="store_true", help="Executa validacao completa e smoke loop em CPU.")
+    p.add_argument("--dry-run", action="store_true", help="Executa o loop unificado em CPU com modelo sintetico.")
     return p
 
 
@@ -160,7 +156,6 @@ def config_from_args(args: argparse.Namespace) -> Dory2TrainConfig:
         dtype=args.dtype,
         checkpoint_group_size=args.checkpoint_group_size,
         checkpoint_free_layers=args.checkpoint_free_layers,
-        cpu_offload=args.cpu_offload,
         quantization=args.quantization,
         backend_attn=args.backend_attn,
         backend_linear=args.backend_linear,

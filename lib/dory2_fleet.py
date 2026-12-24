@@ -334,7 +334,7 @@ def validate_inventory(
         if node.vram_free_gb < BF16_SAFE_VRAM_FREE_GB:
             warnings.append(
                 f"{node.host}[gpu{node.gpu_index}]: VRAM livre {node.vram_free_gb:.2f} GiB insuficiente para BF16; "
-                "use formato compacto (NVFP4 em Blackwell ou GGUF quantizado) com kv_mode last-loop."
+                "use GGUF BF16 com offload parcial ou quantize localmente (Q4_K_M), com kv_mode last_loop."
             )
 
         eligible.append(node)
@@ -368,8 +368,8 @@ def recommend_checkpoint_format(node: FleetNode) -> str:
     if node.vram_free_gb >= BF16_SAFE_VRAM_FREE_GB:
         return "bf16_or_nvfp4" if is_blackwell else "bf16_or_gguf"
     if is_blackwell:
-        return "nvfp4_or_gguf_quantized"
-    return "gguf_quantized"
+        return "nvfp4_or_gguf_bf16_partial_offload"
+    return "gguf_bf16_partial_offload"
 
 
 def estimate_capacity_weight(node: FleetNode) -> float:

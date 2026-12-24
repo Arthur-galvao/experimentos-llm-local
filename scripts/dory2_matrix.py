@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -34,8 +35,11 @@ def shards_for(plan: Path | None, host: str | None, gpu: int = 0) -> list[tuple[
         return [(0, 1)]
     if not plan or not host:
         raise ValueError("Informe --plan e --host juntos")
-    rows = json.loads(plan.read_text(encoding="utf-8"))["assignments"]
+    inventory = json.loads(plan.read_text(encoding="utf-8"))
+    rows = inventory["assignments"]
     n = len(rows)
+    if inventory.get("num_shards", n) != n:
+        raise ValueError("Plano incompleto")
     indices = set()
     selected = []
     for row in rows:
@@ -54,8 +58,16 @@ def shards_for(plan: Path | None, host: str | None, gpu: int = 0) -> list[tuple[
 def server(command: list[str], port: int, timeout: int, gpu: int):
     # Uma porta ocupada poderia atribuir respostas de outro modelo ao experimento.
     with socket.socket() as probe:
+        if os.name == "posix":
+            # Permite reutilizar a porta em TIME_WAIT entre braços consecutivos.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", port))
-    process = subprocess.Popen(command, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)})
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
+    binary = shutil.which(command[0])
+    if binary and os.name == "posix":
+        paths = [str(Path(binary).resolve().parent), env.get("LD_LIBRARY_PATH")]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(path for path in paths if path)
+    process = subprocess.Popen(command, env=env)
     try:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -92,6 +104,9 @@ def file_digest(path: Path) -> str:
 def pin_run(args, shards):
     """Recusa misturar pesos, protocolo ou revisões ao retomar uma saída."""
     args.output.mkdir(parents=True, exist_ok=True)
+    path = args.output / "run.json"
+    if not path.exists() and any(args.output.glob("*.jsonl")):
+        raise ValueError(f"Resultados sem manifesto em {args.output}")
     manifest = {
         "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "gguf_sha256": file_digest(args.gguf),
@@ -102,9 +117,9 @@ def pin_run(args, shards):
         "seed": args.seed,
         "max_tokens": args.max_tokens,
         "context": args.context,
+        "samples_per_task": args.samples_per_task,
         "gpu_layers": args.gpu_layers,
     }
-    path = args.output / "run.json"
     try:
         with path.open("x", encoding="utf-8") as stream:
             json.dump(manifest, stream, indent=2)
@@ -121,6 +136,7 @@ def jobs(args, shards):
         spec = build_serve_command(ServeConfig(
             backend="llama", loops=loops, kv_mode=kv_mode, port=args.port,
             n_gpu_layers=args.gpu_layers, ctx_size=args.context, model_path=str(args.gguf),
+            reasoning="on" if thinking else "off",
         ))
         launch = [args.server, *spec.argv[1:]]
         commands = []
@@ -134,7 +150,7 @@ def jobs(args, shards):
                 "--shard-index", str(i), "--num-shards", str(n), "--output", str(output),
             ]
             if args.taco_path:
-                cmd += ["--taco-path", str(args.taco_path)]
+                cmd += ["--taco-path", str(args.taco_path), "--samples-per-task", str(args.samples_per_task)]
             if args.limit:
                 cmd += ["--limit", str(args.limit)]
             if not thinking:
@@ -156,7 +172,8 @@ def main(argv=None):
     parser.add_argument("--context", type=int, default=4096)
     parser.add_argument("--benchmark", default="custom_v4", choices=(*SUPPORTED_BENCHMARKS, "taco"))
     parser.add_argument("--taco-path", type=Path)
-    parser.add_argument("--limit", type=int)
+    parser.add_argument("--samples-per-task", type=int, default=1, help="Amostras TACO com seeds consecutivas")
+    parser.add_argument("--limit", type=int, help="Máximo de tarefas por shard")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--output", type=Path, required=True)
@@ -165,8 +182,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 0 < args.max_tokens < args.context <= 262144:
         parser.error("Exige 0 < max_tokens < context <= 262144")
+    if args.gpu < 0 or args.startup_timeout <= 0:
+        parser.error("Exige índice de GPU não negativo e timeout positivo")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit deve ser positivo")
+    if args.samples_per_task < 1 or (not args.taco_path and args.samples_per_task != 1):
+        parser.error("--samples-per-task deve ser positivo e só vale para TACO")
     if (args.benchmark == "taco") != bool(args.taco_path):
         parser.error("--benchmark taco requer --taco-path e vice-versa")
     shards = shards_for(args.plan, args.host, args.gpu)

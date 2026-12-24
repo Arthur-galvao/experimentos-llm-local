@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import os
 import sys
 import types
 from pathlib import Path
 
 import pytest
 
+from lib import dory2_rollout as mod
 from lib.dory2_rollout import (
+    RolloutIntegrityError,
+    SandboxInfraError,
     export_sft_jsonl,
     filter_tasks,
     format_sft_completion,
@@ -19,11 +24,24 @@ from lib.dory2_rollout import (
     run_rollouts,
     shard_tasks,
 )
+from lib.sandbox import SandboxResult
 from scripts import dory2_rollout as cli
 
 
 def _make_io_tests(n: int = 5) -> list[dict[str, str]]:
     return [{"input": f"{i}\n", "output": f"{i * 2}\n"} for i in range(1, n + 1)]
+
+
+def _make_task(tid: str = "taco/1", problem: str = "Read integer x and print 2*x.", tests: list[dict[str, str]] | None = None) -> dict:
+    return {
+        "task_id": tid,
+        "problem": problem,
+        "prompt": problem,
+        "tests": tests if tests is not None else _make_io_tests(5),
+        "fn_name": None,
+        "test_code": None,
+        "entry_point": None,
+    }
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> Path:
@@ -104,13 +122,13 @@ def test_filter_tasks_anti_leakage_multi_answer_and_exclude_ids(tmp_path: Path) 
     excl_file.write_text("# ids a ignorar\ntaco/excluded\n", encoding="utf-8")
 
     tasks = [
-        {"task_id": "taco/ok", "problem": "Read integer n and print n times two.", "prompt": "P1", "tests": _make_io_tests(5), "fn_name": None, "test_code": None},
-        {"task_id": "taco/ok", "problem": "Duplicate id.", "prompt": "Pdup", "tests": _make_io_tests(5), "fn_name": None, "test_code": None},
-        {"task_id": "taco/excluded", "problem": "Should be excluded by id.", "prompt": "Pex", "tests": _make_io_tests(5), "fn_name": None, "test_code": None},
-        {"task_id": "taco/leaked", "problem": leaked_statement + " please.", "prompt": "Plk", "tests": _make_io_tests(5), "fn_name": None, "test_code": None},
-        {"task_id": "taco/multi", "problem": "If multiple valid solutions exist, print any of them.", "prompt": "Pma", "tests": _make_io_tests(5), "fn_name": None, "test_code": None},
-        {"task_id": "taco/func", "problem": "Implement solve(x).", "prompt": "Pfn", "tests": _make_io_tests(5), "fn_name": "solve", "test_code": None},
-        {"task_id": "taco/few", "problem": "Too few tests.", "prompt": "Pfw", "tests": _make_io_tests(2), "fn_name": None, "test_code": None},
+        _make_task("taco/ok", "Read integer n and print n times two."),
+        _make_task("taco/ok", "Duplicate id."),
+        _make_task("taco/excluded", "Should be excluded by id."),
+        _make_task("taco/leaked", leaked_statement + " please."),
+        _make_task("taco/multi", "If multiple valid solutions exist, print any of them."),
+        {**_make_task("taco/func", "Implement solve(x)."), "fn_name": "solve"},
+        _make_task("taco/few", "Too few tests.", tests=_make_io_tests(2)),
     ]
 
     leakage_texts = load_leakage_texts([ref_file])
@@ -141,37 +159,14 @@ def test_shard_tasks_disjoint_and_complete() -> None:
         shard_tasks(tasks, 0, 0)
 
 
-def test_run_rollouts_verifies_in_sandbox_resumes_and_exports_sft(tmp_path: Path) -> None:
+def test_run_rollouts_verifies_in_sandbox_fsyncs_and_exports_sft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tasks = [
-        {
-            "task_id": "taco/pass",
-            "problem": "TASK_PASS: Read integer x and print 2*x.",
-            "prompt": "TASK_PASS: Read integer x and print 2*x.",
-            "tests": _make_io_tests(5),
-            "fn_name": None,
-            "test_code": None,
-            "entry_point": None,
-        },
-        {
-            "task_id": "taco/fail",
-            "problem": "TASK_FAIL: Read integer x and print 2*x.",
-            "prompt": "TASK_FAIL: Read integer x and print 2*x.",
-            "tests": _make_io_tests(5),
-            "fn_name": None,
-            "test_code": None,
-            "entry_point": None,
-        },
-        {
-            "task_id": "taco/trunc",
-            "problem": "TASK_TRUNC: Read integer x and print 2*x.",
-            "prompt": "TASK_TRUNC: Read integer x and print 2*x.",
-            "tests": _make_io_tests(5),
-            "fn_name": None,
-            "test_code": None,
-            "entry_point": None,
-        },
+        _make_task("taco/pass", "TASK_PASS: Read integer x and print 2*x."),
+        _make_task("taco/fail", "TASK_FAIL: Read integer x and print 2*x."),
+        _make_task("taco/trunc", "TASK_TRUNC: Read integer x and print 2*x."),
     ]
-
     fake_gen, calls = _fake_generate_factory(
         {
             "TASK_FAIL": {
@@ -197,6 +192,15 @@ def test_run_rollouts_verifies_in_sandbox_resumes_and_exports_sft(tmp_path: Path
         }
     )
 
+    fsync_calls: list[int] = []
+    real_fsync = os.fsync
+
+    def _spy_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+
     out_path = tmp_path / "rollouts.jsonl"
     sft_path = tmp_path / "sft.jsonl"
 
@@ -214,10 +218,11 @@ def test_run_rollouts_verifies_in_sandbox_resumes_and_exports_sft(tmp_path: Path
         generate_fn=fake_gen,
     )
     assert stats1["generated"] == 3
-    assert stats1["passed"] == 2  # taco/pass and taco/trunc pass sandbox, but taco/trunc is truncated
+    assert stats1["passed"] == 2
     assert stats1["failed"] == 1
     assert stats1["truncated"] == 1
-    assert stats1["sft_exported"] == 1  # only passed & non-truncated & non-empty
+    assert stats1["sft_exported"] == 1
+    assert len(fsync_calls) >= 4  # 3 registros + 1 arquivo SFT
 
     rows = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(rows) == 3
@@ -236,6 +241,8 @@ def test_run_rollouts_verifies_in_sandbox_resumes_and_exports_sft(tmp_path: Path
         "model",
         "loops",
         "kv_mode",
+        "max_tokens",
+        "tests_sha256",
         "prompt",
         "content",
         "reasoning",
@@ -243,7 +250,7 @@ def test_run_rollouts_verifies_in_sandbox_resumes_and_exports_sft(tmp_path: Path
     }
     for row in rows:
         assert required.issubset(row.keys())
-        assert row["benchmark"] == "taco"
+        assert row["max_tokens"] == 4096
         assert row["arm"] == "dory2_L2_last"
         assert row["model"] == "dory"
         assert row["loops"] == 2
@@ -261,10 +268,7 @@ def test_run_rollouts_verifies_in_sandbox_resumes_and_exports_sft(tmp_path: Path
     assert sft_rows[0]["task_id"] == "taco/pass"
     assert "<think>" in sft_rows[0]["completion"] and "</think>" in sft_rows[0]["completion"]
 
-    # Simula linha truncada de crash sem '\n' e valida resume sem regenerar tarefas prontas.
-    with out_path.open("a", encoding="utf-8") as fh:
-        fh.write('{"task_id": "corrupted_partial')
-
+    # Retomada limpa não regera nada
     n_calls_before = len(calls)
     stats2 = run_rollouts(
         tasks,
@@ -281,7 +285,177 @@ def test_run_rollouts_verifies_in_sandbox_resumes_and_exports_sft(tmp_path: Path
     )
     assert stats2["generated"] == 0
     assert stats2["skipped"] == 3
+    assert stats2["recovered_last"] is False
     assert len(calls) == n_calls_before
+
+
+def test_resume_recovers_only_interrupted_last_record_safely(tmp_path: Path) -> None:
+    tasks = [_make_task("taco/0", "P0"), _make_task("taco/1", "P1")]
+    fake_gen, calls = _fake_generate_factory()
+    out_path = tmp_path / "rollouts.jsonl"
+
+    run_rollouts(
+        tasks[:1],
+        output_path=out_path,
+        model="dory",
+        loops=2,
+        kv_mode="last_loop",
+        arm="dory2_L2_last",
+        seed=42,
+        max_tokens=2048,
+        generate_fn=fake_gen,
+    )
+    # Simula queda de energia no meio da gravação do segundo registro (sem '\n')
+    with out_path.open("ab") as fb:
+        fb.write(b'{"task_id": "taco/1", "seed": 42, "partial')
+
+    stats = run_rollouts(
+        tasks,
+        output_path=out_path,
+        model="dory",
+        loops=2,
+        kv_mode="last_loop",
+        arm="dory2_L2_last",
+        seed=42,
+        max_tokens=2048,
+        resume=True,
+        generate_fn=fake_gen,
+    )
+    assert stats["recovered_last"] is True
+    assert stats["skipped"] == 1
+    assert stats["generated"] == 1
+    assert len(calls) == 2
+
+    rows = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines()]
+    assert [r["task_id"] for r in rows] == ["taco/0", "taco/1"]
+
+
+def test_resume_refuses_corrupted_lines_and_duplicates(tmp_path: Path) -> None:
+    tasks = [_make_task("taco/0", "P0"), _make_task("taco/1", "P1")]
+    fake_gen, _ = _fake_generate_factory()
+    out_path = tmp_path / "rollouts.jsonl"
+
+    run_rollouts(
+        tasks,
+        output_path=out_path,
+        model="dory",
+        loops=2,
+        kv_mode="last_loop",
+        arm="dory2_L2_last",
+        seed=42,
+        max_tokens=2048,
+        generate_fn=fake_gen,
+    )
+    valid_lines = out_path.read_text(encoding="utf-8").splitlines(keepends=True)
+
+    # 1. Linha corrompida no meio do arquivo
+    mid_corrupt = tmp_path / "mid_corrupt.jsonl"
+    mid_corrupt.write_text(valid_lines[0] + "{not valid json\n" + valid_lines[1], encoding="utf-8")
+    with pytest.raises(RolloutIntegrityError, match="corrompido"):
+        run_rollouts(tasks, output_path=mid_corrupt, arm="dory2_L2_last", max_tokens=2048, generate_fn=fake_gen)
+
+    # 2. Linha completa (com '\n') corrompida no final do arquivo
+    eof_corrupt = tmp_path / "eof_corrupt.jsonl"
+    eof_corrupt.write_text(valid_lines[0] + "{broken_complete_line\n", encoding="utf-8")
+    with pytest.raises(RolloutIntegrityError, match="corrompido"):
+        run_rollouts(tasks, output_path=eof_corrupt, arm="dory2_L2_last", max_tokens=2048, generate_fn=fake_gen)
+
+    # 3. Registro duplicado (task_id, seed)
+    dup_path = tmp_path / "dup.jsonl"
+    dup_path.write_text(valid_lines[0] + valid_lines[0], encoding="utf-8")
+    with pytest.raises(RolloutIntegrityError, match="duplicado"):
+        run_rollouts(tasks, output_path=dup_path, arm="dory2_L2_last", max_tokens=2048, generate_fn=fake_gen)
+
+    # 4. export_sft_jsonl também recusa corrupção
+    with pytest.raises(RolloutIntegrityError):
+        export_sft_jsonl(mid_corrupt, tmp_path / "sft.jsonl")
+
+
+@pytest.mark.parametrize(
+    "override_kwargs",
+    [
+        {"model": "other-model"},
+        {"arm": "other_arm"},
+        {"seed": 999},
+        {"loops": 4},
+        {"kv_mode": "per_loop"},
+        {"max_tokens": 1024},
+        {"temperature": 0.7},
+        {"top_p": 0.9},
+        {"thinking": False},
+        {"shard_index": 1, "num_shards": 2},
+    ],
+)
+def test_resume_refuses_incompatible_run_metadata(tmp_path: Path, override_kwargs: dict) -> None:
+    tasks = [_make_task("taco/0", "P0"), _make_task("taco/1", "P1")]
+    fake_gen, _ = _fake_generate_factory()
+    out_path = tmp_path / "rollouts.jsonl"
+
+    base_kwargs = dict(
+        output_path=out_path,
+        model="dory",
+        loops=2,
+        kv_mode="last_loop",
+        arm="dory2_L2_last",
+        seed=42,
+        max_tokens=2048,
+        temperature=1.0,
+        top_p=0.95,
+        thinking=True,
+        shard_index=0,
+        num_shards=1,
+        generate_fn=fake_gen,
+    )
+    run_rollouts(tasks, **base_kwargs)
+
+    mutated = {**base_kwargs, **override_kwargs}
+    with pytest.raises(RolloutIntegrityError):
+        run_rollouts(tasks, **mutated)
+
+
+def test_resume_refuses_prompt_and_tests_mismatch(tmp_path: Path) -> None:
+    tasks = [_make_task("taco/0", "Prompt original")]
+    fake_gen, _ = _fake_generate_factory()
+    out_path = tmp_path / "rollouts.jsonl"
+
+    run_rollouts(tasks, output_path=out_path, arm="dory2_L2_last", max_tokens=2048, generate_fn=fake_gen)
+
+    # Prompt alterado
+    changed_prompt = [_make_task("taco/0", "Prompt ALTERADO")]
+    with pytest.raises(RolloutIntegrityError, match="prompt incompatível"):
+        run_rollouts(changed_prompt, output_path=out_path, arm="dory2_L2_last", max_tokens=2048, generate_fn=fake_gen)
+
+    # Testes alterados
+    alt_tests = [{"input": f"{i}\n", "output": f"{i * 3}\n"} for i in range(1, 6)]
+    changed_tests = [_make_task("taco/0", "Prompt original", tests=alt_tests)]
+    with pytest.raises(RolloutIntegrityError, match="testes incompatíveis"):
+        run_rollouts(changed_tests, output_path=out_path, arm="dory2_L2_last", max_tokens=2048, generate_fn=fake_gen)
+
+
+def test_sandbox_infra_failures_raise_without_recording_false_negative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tasks = [_make_task("taco/0", "P0")]
+    fake_gen, _ = _fake_generate_factory()
+    out_path = tmp_path / "rollouts.jsonl"
+
+    # 1. Exceção de infraestrutura (ex.: OSError ao criar subprocesso)
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("cannot fork subprocess")
+
+    monkeypatch.setattr(mod, "check_solution", _raise_oserror)
+    with pytest.raises(SandboxInfraError, match="cannot fork"):
+        run_rollouts(tasks, output_path=out_path, generate_fn=fake_gen)
+    assert out_path.read_text(encoding="utf-8") == ""
+
+    # 2. SandboxResult com error_type de infraestrutura
+    def _return_infra(*args, **kwargs):
+        return SandboxResult(False, False, False, 1, "", "runner crash", 0.0, "InfraError")
+
+    monkeypatch.setattr(mod, "check_solution", _return_infra)
+    with pytest.raises(SandboxInfraError, match="InfraError"):
+        run_rollouts(tasks, output_path=out_path, generate_fn=fake_gen)
+    assert out_path.read_text(encoding="utf-8") == ""
 
 
 def test_cli_lazy_import_dory2_client_and_sharding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -370,7 +544,6 @@ def test_cli_lazy_import_dory2_client_and_sharding(tmp_path: Path, monkeypatch: 
     assert calls[0]["temperature"] == 1.0
     assert calls[0]["top_p"] == 0.95
 
-    # Exportação SFT standalone via CLI
     sft_only = tmp_path / "sft_only.jsonl"
     rc_export = cli.main(["--output", str(out0), "--sft-output", str(sft_only), "--export-sft-only"])
     assert rc_export == 0
@@ -410,6 +583,28 @@ def test_export_sft_picks_shortest_passing_sample_and_formats_empty_think(tmp_pa
     assert n == 1
     row = json.loads(sft_out.read_text(encoding="utf-8").strip())
     assert row["completion"].startswith("<think></think>\n")
+
+
+def test_script_complies_with_test_critical_ast_guard() -> None:
+    """Garante conformidade de `scripts/dory2_rollout.py` com a regra AST de `tests/test_critical.py`."""
+    sf = Path(__file__).resolve().parent.parent / "scripts" / "dory2_rollout.py"
+    tree = ast.parse(sf.read_text(encoding="utf-8"), filename=str(sf))
+    has_main_def = False
+    has_main_guard = False
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            has_main_def = True
+        elif isinstance(node, ast.If):
+            test_src = ast.unparse(node.test)
+            assert "__name__" in test_src and "__main__" in test_src, f"If de topo proibido: {test_src}"
+            has_main_guard = True
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue
+        elif isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        else:
+            raise AssertionError(f"Código solto no nível de módulo: {ast.dump(node)}")
+    assert has_main_def and has_main_guard
 
 
 def test_invalid_loops_and_kv_mode_rejected(tmp_path: Path) -> None:

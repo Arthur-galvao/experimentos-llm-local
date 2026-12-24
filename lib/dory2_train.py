@@ -1,17 +1,25 @@
 """Dory2.0-4B SFT LoRA training core via official NVIDIA NeMo AutoModel.
 
-Official references verified:
-- Model: nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 (rev d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be)
-- Upstream trainer/model: NVIDIA-NeMo/Automodel (rev 5ce6040c0b56a48999b97042c4f4cc0f5de63b41)
-  `nemo_automodel.components.models.dory2.Dory2ForCausalLM`
+Verified upstream references:
+- HF checkpoint: nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+  revision d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be
+- NeMo AutoModel: NVIDIA-NeMo/Automodel
+  revision 5ce6040c0b56a48999b97042c4f4cc0f5de63b41
+  - `nemo_automodel.components.models.dory2.Dory2ForCausalLM.forward(..., labels=..., num_loops=...)`
+    returns `CausalLMOutputWithPast(loss=..., logits=...)` when `labels` is passed and `compute_logits=True`.
+  - `nemo_automodel._transformers.auto_model.NeMoAutoModelForCausalLM.from_pretrained(..., revision=...)`
+    resolves `revision` and loads custom `Dory2ForCausalLM` weights onto `cuda:0` on single-GPU init.
+  - `nemo_automodel.components._peft.lora.apply_lora_to_linear_modules` freezes base params
+    (`requires_grad_(False)`) and attaches trainable `LinearLoRA` (`lora_A`, `lora_B`).
+  - `nemo_automodel._transformers.model_init.py` skips custom model loaders when `BitsAndBytesConfig`
+    is passed, falling back to HF `AutoModelForCausalLM`, which fails because `dory2` is not in HF
+    `transformers` and has no remote code.
 
-Important facts:
-- Dory2.0 is a custom NeMo AutoModel architecture (`model_type="dory2"`), NOT in Hugging Face
-  `transformers` `AutoModelForCausalLM` and has no remote code (`modeling_dory2.py`).
-- 4-bit BitsAndBytes QLoRA is NOT natively supported for custom NeMo AutoModel models
-  (`model_init.py` falls back to HF AutoModel when `quantization_config` is passed, which fails).
-- BF16 weights alone are 8,232,405,632 bytes (~7.67 GiB), so single-GPU 8 GB VRAM training
-  without CPU offload or multi-GPU sharding is physically infeasible.
+Hardware reality:
+- BF16 weights alone are 8,232,405,632 bytes (~7.67 GiB).
+- On a single 8 GB GPU (RTX 4060 / 5060 Ti 8GB), `NeMoAutoModelForCausalLM.from_pretrained` cannot
+  materialize the full BF16 weights at initialization. Block/CPU offload via FSDP2 + `DeviceMesh` +
+  meta-init before weight loading is NOT implemented here (pending experiment).
 """
 
 from __future__ import annotations
@@ -26,7 +34,7 @@ import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 import yaml
 
@@ -39,6 +47,8 @@ NEMO_AUTOMODEL_REVISION = "5ce6040c0b56a48999b97042c4f4cc0f5de63b41"
 # Exact BF16 safetensors total_size from model.safetensors.index.json
 DORY2_BF16_WEIGHT_BYTES = 8_232_405_632
 DORY2_BF16_WEIGHT_GIB = DORY2_BF16_WEIGHT_BYTES / (1024.0**3)
+# Minimum single-GPU VRAM required just to materialize BF16 weights + CUDA context at init
+MIN_SINGLE_GPU_INIT_VRAM_GIB = DORY2_BF16_WEIGHT_GIB + 1.0
 
 # Official Dory2.0-4B architecture constants (config.json)
 DORY2_ARCH = {
@@ -77,9 +87,9 @@ THINK_CLOSE = "</think>"
 IGNORE_INDEX = -100
 
 # Verified linear projection names from nemo_automodel/components/models/dory2/layers.py
-# Note: Dory2MLP uses squared-ReLU with up_proj/down_proj only (NO gate_proj).
-# Dory2GatedDeltaProduct uses q_proj, k_proj, v_proj, z_proj, out_proj, a_proj, b_proj.
-# Dory2Attention uses q_proj, k_proj, v_proj, o_proj.
+# Dory2MLP: up_proj, down_proj (squared-ReLU, NO gate_proj)
+# Dory2Attention: q_proj, k_proj, v_proj, o_proj
+# Dory2GatedDeltaProduct: q_proj, k_proj, v_proj, z_proj, out_proj, a_proj, b_proj
 LORA_TARGET_PRESETS: dict[str, tuple[str, ...]] = {
     "attn": ("q_proj", "k_proj", "v_proj", "o_proj"),
     "gdp": ("q_proj", "k_proj", "v_proj", "z_proj", "out_proj", "a_proj", "b_proj"),
@@ -171,7 +181,7 @@ class Dory2TrainConfig:
     exclude_modules: tuple[str, ...] = DEFAULT_EXCLUDE_MODULES
     use_memory_efficient_lora: bool = True
     use_triton_lora: bool = False
-    # Optimization (follows Dory2 official recipe: Adam betas=(0.9, 0.95), wd=0, cosine to 0)
+    # Optimization (Dory2 recipe: Adam betas=(0.9, 0.95), wd=0, cosine to 0)
     lr: float = 1e-4
     min_lr: float = 0.0
     weight_decay: float = 0.0
@@ -188,7 +198,6 @@ class Dory2TrainConfig:
     dtype: str = "bfloat16"
     checkpoint_group_size: int = 2
     checkpoint_free_layers: int = 0
-    cpu_offload: bool = False
     quantization: str = "none"
     # Backends (NeMo AutoModel BackendConfig)
     backend_attn: str = "sdpa"
@@ -219,10 +228,10 @@ class Dory2TrainConfig:
         if self.quantization not in SUPPORTED_QUANTIZATION:
             raise ValueError(
                 f"quantization='{self.quantization}' NAO e suportado para Dory2ForCausalLM no NeMo AutoModel. "
-                "Motivo verificado no upstream (nemo_automodel/_transformers/model_init.py): "
-                "ao passar BitsAndBytesConfig, o NeMo AutoModel desativa o loader customizado do Dory2 e "
-                "cai no AutoModelForCausalLM do Hugging Face, que falha porque 'dory2' nao existe em "
-                "transformers e o repositorio HF nao contem remote code. Use quantization='none' (BF16 + LoRA)."
+                "Motivo verificado em nemo_automodel/_transformers/model_init.py: ao passar BitsAndBytesConfig, "
+                "o NeMo AutoModel ignora o loader customizado do Dory2 e cai no AutoModelForCausalLM do HF, "
+                "que falha porque 'dory2' nao existe em transformers e nao ha remote code. "
+                "Use quantization='none' (BF16 + LoRA)."
             )
         if not (1 <= self.num_loops <= DORY2_ARCH["loop_conditioning_max_loops"]):
             raise ValueError(
@@ -260,6 +269,8 @@ class Dory2TrainConfig:
             raise ValueError(f"backend_gdp invalido '{self.backend_gdp}', use {VALID_GDP_BACKENDS}")
         if self.dtype not in ("bfloat16", "float32"):
             raise ValueError(f"dtype invalido '{self.dtype}', use 'bfloat16' ou 'float32'")
+        if not self.revision or not self.revision.strip():
+            raise ValueError("revision nao pode ser vazio")
         self.resolved_target_modules()
 
 
@@ -276,21 +287,16 @@ def estimate_lora_trainable_params(cfg: Dory2TrainConfig) -> int:
     m = DORY2_ARCH["linear_num_householder"]
     n_val_heads = DORY2_ARCH["linear_num_value_heads"]
 
-    # Layer counts in released 52-layer checkpoint: 6 full_attention, 22 linear_attention (GDP), 24 mlp
-    n_attn = 6
-    n_gdp = 22
-    n_mlp = 24
+    # Released 52-layer checkpoint: 6 full_attention, 22 linear_attention (GDP), 24 mlp
+    n_attn, n_gdp, n_mlp = 6, 22, 24
 
     total = 0
     if "q_proj" in targets:
-        total += n_attn * r * (h + q_dim)
-        total += n_gdp * r * (h + key_dim)
+        total += n_attn * r * (h + q_dim) + n_gdp * r * (h + key_dim)
     if "k_proj" in targets:
-        total += n_attn * r * (h + kv_dim)
-        total += n_gdp * r * (h + m * key_dim)
+        total += n_attn * r * (h + kv_dim) + n_gdp * r * (h + m * key_dim)
     if "v_proj" in targets:
-        total += n_attn * r * (h + kv_dim)
-        total += n_gdp * r * (h + m * val_dim)
+        total += n_attn * r * (h + kv_dim) + n_gdp * r * (h + m * val_dim)
     if "o_proj" in targets:
         total += n_attn * r * (q_dim + h)
     if "z_proj" in targets:
@@ -308,21 +314,31 @@ def estimate_lora_trainable_params(cfg: Dory2TrainConfig) -> int:
     return total
 
 
-def estimate_vram_budget(cfg: Dory2TrainConfig) -> dict[str, Any]:
-    """Itemized GPU VRAM and host RAM budget estimate for Dory2.0-4B SFT LoRA.
+def check_vram_fits_initialization(total_vram_gib: float, dtype: str = "bfloat16") -> tuple[bool, str]:
+    """Verify whether a single GPU can even materialize Dory2.0-4B base weights at init."""
+    scale = 1.0 if dtype == "bfloat16" else 2.0
+    needed_gib = (DORY2_BF16_WEIGHT_GIB * scale) + 1.0
+    if total_vram_gib < needed_gib:
+        return (
+            False,
+            f"GPU tem {total_vram_gib:.2f} GiB de VRAM, insuficiente para materializar o Dory2.0-4B "
+            f"em {dtype} na inicializacao (minimo ~{needed_gib:.2f} GiB: "
+            f"{DORY2_BF16_WEIGHT_GIB * scale:.2f} GiB de pesos + overhead CUDA). "
+            "Offload por bloco/CPU com FSDP2+DeviceMesh+meta-init ainda e experimento pendente; "
+            "use uma GPU >= 16 GB ou FSDP2 multi-GPU.",
+        )
+    return True, "ok"
 
-    Conservative analytical estimate grounded in Dory2.0-4B's exact BF16 weight size
-    (8,232,405,632 bytes = 7.67 GiB).
-    """
+
+def estimate_vram_budget(cfg: Dory2TrainConfig) -> dict[str, Any]:
+    """Analytical single-GPU VRAM estimate grounded in Dory2.0-4B's 7.67 GiB BF16 weights."""
     bytes_per_weight = 2.0 if cfg.dtype == "bfloat16" else 4.0
     base_weights_gib = (DORY2_BF16_WEIGHT_BYTES * (bytes_per_weight / 2.0)) / (1024.0**3)
-    gpu_weights_gib = base_weights_gib * 0.25 if cfg.cpu_offload else base_weights_gib
 
     lora_params = estimate_lora_trainable_params(cfg)
-    # LoRA weights (bf16/fp32) + grads (fp32) + Adam m & v (2x fp32) ~= 16 bytes/param
+    # LoRA weights + grads + Adam m & v ~= 16 bytes/param
     lora_and_optim_gib = (lora_params * 16.0) / (1024.0**3)
 
-    # Effective executed layers per forward: 14 input + 24 * num_loops + 14 output
     exec_layers = (
         DORY2_ARCH["n_input_layers"]
         + DORY2_ARCH["n_recurrent_layers"] * cfg.num_loops
@@ -332,44 +348,32 @@ def estimate_vram_budget(cfg: Dory2TrainConfig) -> dict[str, Any]:
     h = DORY2_ARCH["hidden_size"]
     vocab = DORY2_ARCH["vocab_size"]
 
-    # Activation checkpoints: ~1 hidden tensor per checkpoint boundary + peak recompute buffer
     if cfg.checkpoint_group_size > 0:
         n_saved = math.ceil(exec_layers / cfg.checkpoint_group_size) + cfg.checkpoint_free_layers
-        # Each saved checkpoint boundary + active group recompute workspace (attention/GDP/MLP)
         act_bytes = (n_saved * tokens * h * 2) + (cfg.checkpoint_group_size * tokens * h * 16)
     else:
         act_bytes = exec_layers * tokens * h * 18
 
-    # Logits tensor [B, T, vocab] in fp32 for cross-entropy
     logits_bytes = tokens * vocab * 4
     activations_gib = (act_bytes + logits_bytes) / (1024.0**3)
 
     cuda_overhead_gib = 0.65
-    total_vram_gib = gpu_weights_gib + lora_and_optim_gib + activations_gib + cuda_overhead_gib
+    total_vram_gib = base_weights_gib + lora_and_optim_gib + activations_gib + cuda_overhead_gib
     usable_vram_gib = max(0.0, cfg.vram_gb - 0.5)
-    fits_single_gpu = total_vram_gib <= usable_vram_gib
+    fits_init, init_msg = check_vram_fits_initialization(cfg.vram_gb, cfg.dtype)
+    fits_single_gpu = fits_init and (total_vram_gib <= usable_vram_gib)
 
     warnings: list[str] = []
-    if not cfg.cpu_offload and cfg.vram_gb <= 8.5:
-        warnings.append(
-            f"Pesos BF16 do Dory2.0-4B ocupam {base_weights_gib:.2f} GiB sozinhos; "
-            f"nao cabem em uma GPU de {cfg.vram_gb:.1f} GB sem cpu_offload ou FSDP multi-GPU "
-            "(4-bit QLoRA nao e suportado pelo NeMo AutoModel para Dory2)."
-        )
+    if not fits_init:
+        warnings.append(init_msg)
     elif not fits_single_gpu:
         warnings.append(
             f"Pico estimado ({total_vram_gib:.2f} GiB) excede VRAM utilizavel ({usable_vram_gib:.2f} GiB). "
-            "Reduza --max-seq-len, --num-loops, ou aumente --checkpoint-group-size / use --cpu-offload."
-        )
-    if cfg.cpu_offload:
-        warnings.append(
-            "cpu_offload ativo: exige ~16-24 GiB de RAM do sistema (OK em 32 GB RAM) "
-            "com throughput reduzido por transferencias PCIe."
+            "Reduza --max-seq-len, --micro-batch-size ou --num-loops."
         )
 
     return {
         "base_weights_gib": round(base_weights_gib, 3),
-        "gpu_weights_gib": round(gpu_weights_gib, 3),
         "lora_trainable_params": lora_params,
         "lora_and_optim_gib": round(lora_and_optim_gib, 3),
         "activations_and_logits_gib": round(activations_gib, 3),
@@ -377,6 +381,7 @@ def estimate_vram_budget(cfg: Dory2TrainConfig) -> dict[str, Any]:
         "estimated_peak_vram_gib": round(total_vram_gib, 3),
         "target_vram_gb": cfg.vram_gb,
         "usable_vram_gib": round(usable_vram_gib, 3),
+        "fits_initialization": fits_init,
         "fits_single_gpu": fits_single_gpu,
         "exec_layers_per_forward": exec_layers,
         "warnings": warnings,
@@ -488,12 +493,7 @@ def format_dory2_assistant_completion(
     *,
     normalize_missing_think: bool = False,
 ) -> str:
-    """Format raw assistant completion (including <think>...</think>) + <|im_end|> terminator.
-
-    Preserves raw `<think>...</think>` verbatim without double-opening `<think>`.
-    When `normalize_missing_think=True`, mirrors official `chat_template.jinja` by prepending
-    `<think></think>` if neither tag is present.
-    """
+    """Format raw assistant completion (including <think>...</think>) + <|im_end|> terminator."""
     text = completion.strip()
     if normalize_missing_think and THINK_OPEN not in text and THINK_CLOSE not in text:
         text = f"{THINK_OPEN}{THINK_CLOSE}{text}"
@@ -510,12 +510,7 @@ def encode_sft_example(
     system_prompt: str = "",
     normalize_missing_think: bool = False,
 ) -> EncodedSFTExample:
-    """Tokenize one SFT record with strict assistant-only loss masking.
-
-    All system, user, and `<|im_start|>assistant\\n` tokens get `label = -100` (`IGNORE_INDEX`).
-    Only the assistant completion tokens (including `<think>...</think>` and `<|im_end|>`)
-    receive supervised token-ID labels.
-    """
+    """Tokenize one SFT record with strict assistant-only loss masking (-100 on prompt)."""
     prefix_text = format_dory2_prompt_prefix(record.prompt, system_prompt=system_prompt)
     completion_text = format_dory2_assistant_completion(
         record.completion,
@@ -525,7 +520,6 @@ def encode_sft_example(
     prompt_ids = list(tokenizer.encode(prefix_text, add_special_tokens=False))
     completion_ids = list(tokenizer.encode(completion_text, add_special_tokens=False))
 
-    # Ensure EOS (<|im_end|>, id=11) is present if tokenizer didn't emit it
     eos_id = getattr(tokenizer, "eos_token_id", None)
     if eos_id is not None and (not completion_ids or eos_id not in completion_ids[-2:]):
         completion_ids.append(int(eos_id))
@@ -551,6 +545,70 @@ def encode_sft_example(
         supervised_tokens=supervised_tokens,
         truncated=truncated,
     )
+
+
+def collate_microbatch(
+    examples: list[EncodedSFTExample],
+    *,
+    pad_token_id: int = DORY2_ARCH["pad_token_id"],
+) -> dict[str, Any]:
+    """Right-pad a list of EncodedSFTExample into a dense micro-batch dict."""
+    if not examples:
+        raise ValueError("collate_microbatch recebeu lista vazia")
+    max_len = max(len(e.input_ids) for e in examples)
+    batch_ids: list[list[int]] = []
+    batch_mask: list[list[int]] = []
+    batch_labels: list[list[int]] = []
+    supervised_total = 0
+    for ex in examples:
+        pad_n = max_len - len(ex.input_ids)
+        batch_ids.append(ex.input_ids + [pad_token_id] * pad_n)
+        batch_mask.append(ex.attention_mask + [0] * pad_n)
+        batch_labels.append(ex.labels + [IGNORE_INDEX] * pad_n)
+        supervised_total += ex.supervised_tokens
+    return {
+        "task_ids": [ex.task_id for ex in examples],
+        "input_ids": batch_ids,
+        "attention_mask": batch_mask,
+        "labels": batch_labels,
+        "batch_size": len(examples),
+        "seq_len": max_len,
+        "supervised_tokens": supervised_total,
+    }
+
+
+def build_epoch_order(num_examples: int, seed: int, epoch: int) -> list[int]:
+    """Deterministic per-epoch sample permutation so resume continues exact order."""
+    order = list(range(num_examples))
+    rng = random.Random(seed + epoch * 100_003)
+    rng.shuffle(order)
+    return order
+
+
+def iter_microbatches(
+    examples: list[EncodedSFTExample],
+    order: list[int],
+    micro_batch_size: int,
+) -> list[list[EncodedSFTExample]]:
+    """Slice an epoch's ordered examples into micro-batches (keeping trailing partial micro-batch)."""
+    batches: list[list[EncodedSFTExample]] = []
+    for start in range(0, len(order), micro_batch_size):
+        end = start + micro_batch_size
+        chunk_idx = order[start:end]
+        batches.append([examples[i] for i in chunk_idx])
+    return batches
+
+
+def iter_step_groups(
+    microbatches: list[list[EncodedSFTExample]],
+    grad_accum_steps: int,
+) -> list[list[list[EncodedSFTExample]]]:
+    """Group micro-batches into optimizer-step chunks, preserving any final partial group."""
+    groups: list[list[list[EncodedSFTExample]]] = []
+    for start in range(0, len(microbatches), grad_accum_steps):
+        end = start + grad_accum_steps
+        groups.append(microbatches[start:end])
+    return groups
 
 
 class SimpleHashTokenizer:
@@ -666,8 +724,72 @@ def check_runtime_environment() -> dict[str, Any]:
     }
 
 
-def build_nemo_automodel_recipe(cfg: Dory2TrainConfig) -> dict[str, Any]:
-    """Generate a valid NVIDIA NeMo AutoModel SFT LoRA recipe dict for Dory2.0-4B."""
+def verify_base_frozen_and_lora_trainable(model: Any) -> dict[str, int]:
+    """Contract check: every non-LoRA base parameter MUST be frozen, and >=1 LoRA param trainable."""
+    trainable_lora = 0
+    frozen_base = 0
+    unfrozen_base: list[str] = []
+
+    for name, param in model.named_parameters():
+        is_lora = "lora_" in name
+        if is_lora:
+            if getattr(param, "requires_grad", False):
+                trainable_lora += 1
+        else:
+            if getattr(param, "requires_grad", False):
+                unfrozen_base.append(name)
+            else:
+                frozen_base += 1
+
+    if unfrozen_base:
+        preview = ", ".join(unfrozen_base[:5])
+        raise RuntimeError(
+            f"Contrato violado: {len(unfrozen_base)} parametros da base estao descongelados ({preview})"
+        )
+    if trainable_lora == 0:
+        raise RuntimeError("Contrato violado: nenhum parametro LoRA (lora_*) esta treinavel")
+
+    return {"trainable_lora_tensors": trainable_lora, "frozen_base_tensors": frozen_base}
+
+
+def extract_lora_adapter_state(model: Any) -> dict[str, Any]:
+    """Return ONLY trainable LoRA adapter tensors (never base model weights)."""
+    verify_base_frozen_and_lora_trainable(model)
+    adapter: dict[str, Any] = {}
+    for name, param in model.named_parameters():
+        if "lora_" in name and getattr(param, "requires_grad", False):
+            val = param.detach().cpu() if hasattr(param, "detach") else param
+            adapter[name] = val
+    return adapter
+
+
+def extract_or_compute_loss(output: Any, labels: Any, *, loss_fn: Callable[[Any, Any], Any] | None = None) -> Any:
+    """Extract `loss` from NeMo `Dory2ForCausalLM` output, or compute shifted CE from `logits`.
+
+    Upstream `Dory2ForCausalLM.forward(..., labels=labels)` returns `CausalLMOutputWithPast(loss=..., logits=...)`
+    when `compute_logits=True`. If a wrapper/model returns only `logits` (`loss is None`), this falls back
+    to shifted cross-entropy (`logits[..., :-1, :]` vs `labels[..., 1:]`, `ignore_index=-100`).
+    """
+    loss = output.get("loss") if isinstance(output, dict) else getattr(output, "loss", None)
+    if loss is not None:
+        return loss
+
+    logits = output.get("logits") if isinstance(output, dict) else getattr(output, "logits", None)
+    if logits is None:
+        raise RuntimeError("Saida do modelo nao contem 'loss' nem 'logits'")
+
+    if loss_fn is not None:
+        return loss_fn(logits, labels)
+
+    import torch.nn.functional as F  # type: ignore
+
+    shift_logits = logits[..., :-1, :].float().reshape(-1, logits.shape[-1])
+    shift_labels = labels[..., 1:].reshape(-1)
+    return F.cross_entropy(shift_logits, shift_labels, ignore_index=IGNORE_INDEX)
+
+
+def build_nemo_automodel_recipe_template(cfg: Dory2TrainConfig) -> dict[str, Any]:
+    """Build a REFERENCE NeMo AutoModel SFT LoRA YAML template (requires adding dataset/dataloader)."""
     cfg.validate()
     model_section: dict[str, Any] = {
         "_target_": "nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained",
@@ -694,18 +816,8 @@ def build_nemo_automodel_recipe(cfg: Dory2TrainConfig) -> dict[str, Any]:
     else:
         model_section["n_recurrent_loops"] = cfg.num_loops
 
-    distributed_section: dict[str, Any] = {
-        "strategy": "fsdp2",
-        "dp_size": "none",
-        "tp_size": 1,
-        "cp_size": 1,
-        "sequence_parallel": False,
-        "activation_checkpointing": False,  # Replaced by Dory2's checkpoint_group_size
-    }
-    if cfg.cpu_offload:
-        distributed_section["cpu_offload"] = True
-
-    recipe: dict[str, Any] = {
+    return {
+        "template_status": "REFERENCE_ONLY_ADD_DATASET_AND_DATALOADER_BEFORE_AUTOMODEL_CLI",
         "recipe": "TrainFinetuneRecipeForNextTokenPrediction",
         "seed": cfg.seed,
         "step_scheduler": {
@@ -732,7 +844,14 @@ def build_nemo_automodel_recipe(cfg: Dory2TrainConfig) -> dict[str, Any]:
             "model_save_format": "safetensors",
             "save_consolidated": False,
         },
-        "distributed": distributed_section,
+        "distributed": {
+            "strategy": "fsdp2",
+            "dp_size": "none",
+            "tp_size": 1,
+            "cp_size": 1,
+            "sequence_parallel": False,
+            "activation_checkpointing": False,
+        },
         "loss_fn": {
             "_target_": "nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy",
         },
@@ -760,20 +879,23 @@ def build_nemo_automodel_recipe(cfg: Dory2TrainConfig) -> dict[str, Any]:
             "hf_revision": cfg.revision,
         },
     }
-    return recipe
 
 
 def export_nemo_recipe_yaml(cfg: Dory2TrainConfig, out_path: str | Path) -> Path:
-    """Write NeMo AutoModel recipe YAML to disk."""
+    """Write reference NeMo AutoModel YAML template to disk."""
     dest = Path(out_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    recipe = build_nemo_automodel_recipe(cfg)
-    dest.write_text(yaml.safe_dump(recipe, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    recipe = build_nemo_automodel_recipe_template(cfg)
+    header = (
+        "# TEMPLATE DE REFERENCIA NeMo AutoModel (NAO executavel diretamente sem secao dataset/dataloader).\n"
+        "# Para rodar com o JSONL padrao {task_id, prompt, completion}, use `python -m scripts.dory2_train`.\n"
+    )
+    dest.write_text(header + yaml.safe_dump(recipe, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return dest
 
 
 def cosine_lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_ratio: float) -> float:
-    """Cosine decay multiplier with optional linear warmup (matches Dory2 official schedule)."""
+    """Cosine decay multiplier with optional linear warmup."""
     if total_steps <= 0:
         return 1.0
     if warmup_steps > 0 and step < warmup_steps:
@@ -820,20 +942,57 @@ def save_trainer_checkpoint(
     *,
     step: int,
     epoch: int,
+    next_group_idx: int,
     best_val_loss: float | None,
     cfg: Dory2TrainConfig,
     extra_state: dict[str, Any] | None = None,
     model: Any | None = None,
     optimizer: Any | None = None,
 ) -> Path:
-    """Save trainer state + LoRA adapter weights (if PyTorch model provided) for resume."""
+    """Save trainer cursor/state + ONLY trainable LoRA adapter weights (never base weights)."""
     ckpt_dir = Path(output_dir) / f"step-{step:06d}"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_lora_keys: list[str] = []
+    if model is not None:
+        lora_state = extract_lora_adapter_state(model)
+        saved_lora_keys = sorted(lora_state.keys())
+        if not isinstance(model, _DryRunLoRAModel):
+            import torch  # type: ignore
+
+            try:
+                from safetensors.torch import save_file  # type: ignore
+
+                save_file(lora_state, str(ckpt_dir / "lora_adapter.safetensors"))
+            except ImportError:
+                torch.save(lora_state, ckpt_dir / "lora_adapter.pt")
+        else:
+            serializable = {
+                k: (v.to_serializable() if hasattr(v, "to_serializable") else v)
+                for k, v in lora_state.items()
+            }
+            (ckpt_dir / "lora_adapter.json").write_text(
+                json.dumps(serializable, indent=2),
+                encoding="utf-8",
+            )
+
+    if optimizer is not None:
+        if not isinstance(optimizer, _DryRunOptimizer):
+            import torch  # type: ignore
+
+            torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
+        elif hasattr(optimizer, "state_dict"):
+            (ckpt_dir / "optimizer.json").write_text(
+                json.dumps(optimizer.state_dict(), indent=2),
+                encoding="utf-8",
+            )
 
     state: dict[str, Any] = {
         "step": step,
         "epoch": epoch,
+        "next_group_idx": next_group_idx,
         "best_val_loss": best_val_loss,
+        "saved_lora_keys": saved_lora_keys,
         "saved_at_unix": time.time(),
         "config": asdict(cfg),
     }
@@ -843,27 +1002,6 @@ def save_trainer_checkpoint(
         json.dumps(state, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-
-    if model is not None:
-        import torch  # type: ignore
-
-        lora_state = {
-            k: v.detach().cpu()
-            for k, v in model.state_dict().items()
-            if "lora_" in k or v.requires_grad
-        }
-        try:
-            from safetensors.torch import save_file  # type: ignore
-
-            save_file(lora_state, str(ckpt_dir / "lora_adapter.safetensors"))
-        except ImportError:
-            torch.save(lora_state, ckpt_dir / "lora_adapter.pt")
-
-    if optimizer is not None:
-        import torch  # type: ignore
-
-        torch.save(optimizer.state_dict(), ckpt_dir / "optimizer.pt")
-
     return ckpt_dir
 
 
@@ -873,30 +1011,43 @@ def load_trainer_checkpoint(
     model: Any | None = None,
     optimizer: Any | None = None,
 ) -> dict[str, Any]:
-    """Restore trainer state + optional LoRA weights and optimizer state."""
+    """Restore trainer state/cursor + LoRA adapter weights and optimizer state."""
     path = Path(ckpt_dir)
     state = json.loads((path / "trainer_state.json").read_text(encoding="utf-8"))
 
     if model is not None:
-        import torch  # type: ignore
-
+        expected_keys = {k for k, v in model.named_parameters() if v.requires_grad and "lora_" in k}
         sf_path = path / "lora_adapter.safetensors"
         pt_path = path / "lora_adapter.pt"
-        if sf_path.exists():
+        js_path = path / "lora_adapter.json"
+        if isinstance(model, _DryRunLoRAModel):
+            adapter = json.loads(js_path.read_text(encoding="utf-8"))
+        elif sf_path.exists():
             from safetensors.torch import load_file  # type: ignore
 
-            lora_state = load_file(str(sf_path))
-            model.load_state_dict(lora_state, strict=False)
+            adapter = load_file(str(sf_path))
         elif pt_path.exists():
-            lora_state = torch.load(pt_path, map_location="cpu", weights_only=True)
-            model.load_state_dict(lora_state, strict=False)
-
-    if optimizer is not None:
-        opt_path = path / "optimizer.pt"
-        if opt_path.exists():
             import torch  # type: ignore
 
-            optimizer.load_state_dict(torch.load(opt_path, map_location="cpu", weights_only=False))
+            adapter = torch.load(pt_path, map_location="cpu", weights_only=True)
+        else:
+            raise FileNotFoundError(f"Adaptador LoRA ausente em {path}")
+        if set(adapter) != expected_keys:
+            raise ValueError("Adaptador LoRA incompatível com o modelo")
+        if isinstance(model, _DryRunLoRAModel):
+            model.load_lora_state_dict(adapter)
+        else:
+            model.load_state_dict(adapter, strict=False)
+
+    if optimizer is not None:
+        opt_pt = path / "optimizer.pt"
+        opt_js = path / "optimizer.json"
+        if isinstance(optimizer, _DryRunOptimizer):
+            optimizer.load_state_dict(json.loads(opt_js.read_text(encoding="utf-8")))
+        else:
+            import torch  # type: ignore
+
+            optimizer.load_state_dict(torch.load(opt_pt, map_location="cpu", weights_only=True))
 
     return state
 
@@ -909,35 +1060,56 @@ def append_metric(output_dir: str | Path, record: dict[str, Any]) -> None:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def _load_real_dory2_model_and_tokenizer(cfg: Dory2TrainConfig) -> tuple[Any, Any]:
-    """Load official Dory2ForCausalLM via NeMo AutoModel and apply LoRA adapters."""
+def load_real_dory2_model_and_tokenizer(
+    cfg: Dory2TrainConfig,
+    *,
+    deps: dict[str, Any] | None = None,
+) -> tuple[Any, Any]:
+    """Load official Dory2ForCausalLM via NeMo AutoModel, enforce init VRAM preflight & LoRA freeze.
+
+    Accepts optional `deps` injection for CPU contract testing without downloading weights.
+    """
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-    try:
-        import torch  # type: ignore
-        from transformers import AutoTokenizer  # type: ignore
-        from nemo_automodel import NeMoAutoModelForCausalLM  # type: ignore
-        from nemo_automodel.components._peft.lora import (  # type: ignore
-            PeftConfig,
-            apply_lora_to_linear_modules,
-        )
-        from nemo_automodel.components.models.common import BackendConfig  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError(
-            "Dependencias de treino real ausentes. Instale requirements-dory2-train.txt "
-            "(NVIDIA NeMo AutoModel >= 5ce6040c, torch >= 2.10, transformers == 5.22.2) "
-            "ou execute com --dry-run para validacao em CPU."
-        ) from exc
+    if deps is None:
+        try:
+            import torch  # type: ignore
+            from transformers import AutoTokenizer  # type: ignore
+            from nemo_automodel import NeMoAutoModelForCausalLM  # type: ignore
+            from nemo_automodel.components._peft.lora import (  # type: ignore
+                PeftConfig,
+                apply_lora_to_linear_modules,
+            )
+            from nemo_automodel.components.models.common import BackendConfig  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "Dependencias de treino real ausentes. Instale requirements-dory2-train.txt "
+                "(NVIDIA NeMo AutoModel @ 5ce6040c, torch >= 2.10, transformers == 5.22.2) "
+                "ou execute com --dry-run para validacao em CPU."
+            ) from exc
+    else:
+        torch = deps["torch"]
+        AutoTokenizer = deps["AutoTokenizer"]
+        NeMoAutoModelForCausalLM = deps["NeMoAutoModelForCausalLM"]
+        PeftConfig = deps["PeftConfig"]
+        apply_lora_to_linear_modules = deps["apply_lora_to_linear_modules"]
+        BackendConfig = deps["BackendConfig"]
 
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "GPU CUDA nao detectada. Para validar pipeline, mascaras, save/resume e receita em CPU, use --dry-run."
+            "GPU CUDA nao detectada. Para validar pipeline, mascaras, save/resume em CPU, use --dry-run."
         )
+
+    props = torch.cuda.get_device_properties(0)
+    total_vram_gib = props.total_memory / (1024.0**3)
+    fits_init, init_msg = check_vram_fits_initialization(total_vram_gib, cfg.dtype)
+    if not fits_init:
+        raise RuntimeError(init_msg)
 
     torch_dtype = torch.bfloat16 if cfg.dtype == "bfloat16" else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id, revision=cfg.revision)
-    if tokenizer.pad_token_id is None:
+    if getattr(tokenizer, "pad_token_id", None) is None:
         tokenizer.pad_token_id = DORY2_ARCH["pad_token_id"]
 
     backend = BackendConfig(
@@ -974,135 +1146,163 @@ def _load_real_dory2_model_and_tokenizer(cfg: Dory2TrainConfig) -> tuple[Any, An
             f"Nenhum modulo LoRA correspondeu a target_modules={cfg.resolved_target_modules()}"
         )
 
-    if cfg.cpu_offload:
-        from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard  # type: ignore
-
-        fully_shard(model, offload_policy=CPUOffloadPolicy())
-    else:
-        model.to(torch.device("cuda", torch.cuda.current_device()))
-
+    verify_base_frozen_and_lora_trainable(model)
+    model.to(torch.device("cuda", torch.cuda.current_device()))
     return model, tokenizer
 
 
-def _run_cpu_dry_run_loop(
+def train_model_loop(
     cfg: Dory2TrainConfig,
+    *,
+    model: Any,
+    optimizer: Any,
     train_examples: list[EncodedSFTExample],
     val_examples: list[EncodedSFTExample],
-    resume_state: dict[str, Any] | None,
+    resume_ckpt: Path | None,
+    pad_token_id: int = DORY2_ARCH["pad_token_id"],
+    tensorize_batch: Callable[[dict[str, Any]], tuple[Any, Any, Any]],
+    backward_step: Callable[[Any, int], float],
+    optimizer_step: Callable[[Any, float, float], None],
+    eval_microbatch_loss: Callable[[Any, dict[str, Any]], float],
+    peak_vram_fn: Callable[[], float] | None = None,
+    mode_label: str = "real_gpu",
 ) -> dict[str, Any]:
-    """Deterministic CPU dry-run exercising stepping, validation, LR schedule, and save/resume.
-
-    Uses a tiny PyTorch LoRA module if `torch` is installed, otherwise runs a pure-Python
-    numeric simulation of assistant-only masked cross-entropy so CPU tests work everywhere.
-    """
+    """Unified training loop supporting micro-batching, partial last group, max_steps, and exact resume."""
     out_dir = Path(cfg.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    start_step = int(resume_state["step"]) if resume_state else 0
-    best_val_loss = resume_state.get("best_val_loss") if resume_state else None
-    total_steps = cfg.max_steps or max(1, min(4, math.ceil(len(train_examples) / cfg.grad_accum_steps)))
-    target_end_step = start_step + total_steps if (resume_state and cfg.max_steps is None) else total_steps
+    verify_base_frozen_and_lora_trainable(model)
+
+    start_step = 0
+    resume_epoch = 1
+    resume_group_idx = 0
+    best_val_loss: float | None = None
+
+    # Vincula o cursor à sequência tokenizada, inclusive máscara e ordem das tarefas.
+    signature = hashlib.sha256()
+    for split in (train_examples, val_examples):
+        signature.update(str(len(split)).encode())
+        for example in split:
+            signature.update(json.dumps([example.task_id, example.input_ids, example.labels]).encode())
+    run_info = {"mode": mode_label, "data_sha256": signature.hexdigest()}
+
+    if resume_ckpt is not None:
+        saved = load_trainer_checkpoint(resume_ckpt)
+        if saved.get("extra") != run_info:
+            raise ValueError("Modo de treino ou dados incompatíveis com o checkpoint")
+        for key in ("model_id", "revision", "seed", "num_loops", "use_loop_schedule",
+                    "micro_batch_size", "grad_accum_steps", "lora_r", "lora_alpha", "lora_dropout"):
+            if saved["config"][key] != getattr(cfg, key):
+                raise ValueError(f"Checkpoint incompatível com {key}")
+        state = load_trainer_checkpoint(resume_ckpt, model=model, optimizer=optimizer)
+        start_step = int(state["step"])
+        resume_epoch = int(state.get("epoch", 1))
+        resume_group_idx = int(state.get("next_group_idx", 0))
+        best_val_loss = state.get("best_val_loss")
+
+    microbatches_per_epoch = max(1, math.ceil(len(train_examples) / cfg.micro_batch_size))
+    steps_per_epoch = max(1, math.ceil(microbatches_per_epoch / cfg.grad_accum_steps))
+    total_steps = steps_per_epoch * cfg.epochs
+    if cfg.max_steps is not None:
+        total_steps = min(total_steps, cfg.max_steps)
     min_ratio = cfg.min_lr / cfg.lr if cfg.lr > 0 else 0.0
 
+    def _run_validation() -> float | None:
+        if not val_examples:
+            return None
+        if hasattr(model, "eval"):
+            model.eval()
+        total_nll = 0.0
+        total_toks = 0
+        val_order = list(range(len(val_examples)))
+        for mb in iter_microbatches(val_examples, val_order, cfg.micro_batch_size):
+            batch = collate_microbatch(mb, pad_token_id=pad_token_id)
+            if batch["seq_len"] < 2 or batch["supervised_tokens"] == 0:
+                continue
+            loss_val = float(eval_microbatch_loss(model, batch))
+            if math.isfinite(loss_val):
+                weight = max(1, batch["supervised_tokens"])
+                total_nll += loss_val * weight
+                total_toks += weight
+        if hasattr(model, "train"):
+            model.train()
+        return (total_nll / total_toks) if total_toks > 0 else None
+
+    step = start_step
     steps_executed = 0
     last_train_loss: float | None = None
     last_val_loss: float | None = best_val_loss
     saved_checkpoints: list[str] = []
+    seen_task_ids: list[str] = []
 
-    has_torch = importlib.util.find_spec("torch") is not None
-    if has_torch:
-        import torch  # type: ignore
-        import torch.nn as nn  # type: ignore
-        import torch.nn.functional as F  # type: ignore
-
-        torch.manual_seed(cfg.seed)
-        vocab = 4096
-        hidden = 32
-        r = min(cfg.lora_r, 8)
-
-        class _TinyDory2LoRAModel(nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.embed = nn.Embedding(vocab, hidden)
-                self.q_proj = nn.Linear(hidden, hidden, bias=False)
-                self.lora_A = nn.Parameter(torch.randn(r, hidden) * 0.02)
-                self.lora_B = nn.Parameter(torch.zeros(hidden, r))
-                self.lm_head = nn.Linear(hidden, vocab, bias=False)
-                for p in (self.embed.weight, self.q_proj.weight, self.lm_head.weight):
-                    p.requires_grad_(False)
-
-            def forward(self, input_ids: Any, labels: Any) -> Any:
-                h = self.embed(input_ids)
-                delta = (h @ self.lora_A.t()) @ self.lora_B.t()
-                h = self.q_proj(h) + delta * (cfg.lora_alpha / max(1, r))
-                logits = self.lm_head(h)
-                shift_logits = logits[:, :-1, :].reshape(-1, vocab)
-                shift_labels = labels[:, 1:].reshape(-1)
-                return F.cross_entropy(shift_logits, shift_labels, ignore_index=IGNORE_INDEX)
-
-        model = _TinyDory2LoRAModel()
-        optimizer = torch.optim.Adam(
-            [p for p in model.parameters() if p.requires_grad],
-            lr=cfg.lr,
-            betas=(cfg.adam_beta1, cfg.adam_beta2),
-            eps=cfg.adam_eps,
-            weight_decay=cfg.weight_decay,
-        )
-        if resume_state and cfg.resume:
-            ckpt_path = resolve_resume_dir(cfg.resume, cfg.output_dir)
-            if ckpt_path is not None:
-                load_trainer_checkpoint(ckpt_path, model=model, optimizer=optimizer)
-
-        def _eval_val_torch() -> float | None:
-            if not val_examples:
-                return None
-            model.eval()
-            losses = []
-            with torch.no_grad():
-                for ex in val_examples:
-                    if len(ex.input_ids) < 2:
-                        continue
-                    ids = torch.tensor([ex.input_ids], dtype=torch.long)
-                    lbl = torch.tensor([ex.labels], dtype=torch.long)
-                    loss_val = float(model(ids, lbl).item())
-                    if math.isfinite(loss_val):
-                        losses.append(loss_val)
-            model.train()
-            return sum(losses) / len(losses) if losses else None
-
+    if hasattr(model, "train"):
         model.train()
-        idx = 0
-        for step in range(start_step + 1, target_end_step + 1):
-            optimizer.zero_grad(set_to_none=True)
-            accum_loss = 0.0
-            valid_micros = 0
-            for _ in range(cfg.grad_accum_steps):
-                ex = train_examples[idx % len(train_examples)]
-                idx += 1
-                if len(ex.input_ids) < 2:
-                    continue
-                ids = torch.tensor([ex.input_ids], dtype=torch.long)
-                lbl = torch.tensor([ex.labels], dtype=torch.long)
-                loss = model(ids, lbl) / cfg.grad_accum_steps
-                loss.backward()
-                accum_loss += float(loss.item())
-                valid_micros += 1
-            if valid_micros == 0:
-                break
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in model.parameters() if p.requires_grad],
-                cfg.max_grad_norm,
-            )
-            lr_now = cfg.lr * cosine_lr_multiplier(step - 1, target_end_step, cfg.warmup_steps, min_ratio)
-            for pg in optimizer.param_groups:
-                pg["lr"] = lr_now
-            optimizer.step()
-            last_train_loss = round(accum_loss, 6)
-            steps_executed += 1
-            append_metric(out_dir, {"split": "train", "step": step, "loss": last_train_loss, "lr": lr_now})
 
-            if val_examples and (step % cfg.val_every_steps == 0 or step == target_end_step):
-                vloss = _eval_val_torch()
+    for epoch in range(resume_epoch, cfg.epochs + 1):
+        if step >= total_steps:
+            break
+        order = build_epoch_order(len(train_examples), cfg.seed, epoch)
+        microbatches = iter_microbatches(train_examples, order, cfg.micro_batch_size)
+        groups = iter_step_groups(microbatches, cfg.grad_accum_steps)
+
+        start_g = resume_group_idx if epoch == resume_epoch else 0
+        for g_idx in range(start_g, len(groups)):
+            if step >= total_steps:
+                break
+            group = groups[g_idx]
+            group_size = len(group)
+            if hasattr(optimizer, "zero_grad"):
+                optimizer.zero_grad(set_to_none=True)
+
+            # Deterministic per-step loop count (fixed or mixed-depth 1..cfg.num_loops)
+            if cfg.use_loop_schedule:
+                loop_rng = random.Random(cfg.seed + (step + 1) * 7919)
+                step_loops = loop_rng.randint(1, cfg.num_loops)
+            else:
+                step_loops = cfg.num_loops
+
+            accum_loss = 0.0
+            for mb in group:
+                batch = collate_microbatch(mb, pad_token_id=pad_token_id)
+                seen_task_ids.extend(batch["task_ids"])
+                ids, mask, lbl = tensorize_batch(batch)
+                out = model(
+                    input_ids=ids,
+                    attention_mask=mask,
+                    labels=lbl,
+                    use_cache=False,
+                    num_loops=step_loops,
+                )
+                loss = extract_or_compute_loss(out, lbl)
+                accum_loss += backward_step(loss, group_size)
+                # Libera os logits do vocabulário completo antes do próximo forward.
+                del out, loss
+
+            lr_now = cfg.lr * cosine_lr_multiplier(step, total_steps, cfg.warmup_steps, min_ratio)
+            optimizer_step(optimizer, lr_now, cfg.max_grad_norm)
+
+            step += 1
+            steps_executed += 1
+            last_train_loss = round(accum_loss, 6)
+
+            next_epoch = epoch + 1 if (g_idx + 1) >= len(groups) else epoch
+            next_g_idx = 0 if (g_idx + 1) >= len(groups) else (g_idx + 1)
+
+            metric_row: dict[str, Any] = {
+                "split": "train",
+                "epoch": epoch,
+                "step": step,
+                "loss": last_train_loss,
+                "lr": lr_now,
+                "num_loops": step_loops,
+                "group_microbatches": group_size,
+            }
+            if peak_vram_fn is not None:
+                metric_row["peak_vram_gib"] = peak_vram_fn()
+            append_metric(out_dir, metric_row)
+
+            if val_examples and (step % cfg.val_every_steps == 0 or step == total_steps):
+                vloss = _run_validation()
                 if vloss is not None:
                     last_val_loss = round(vloss, 6)
                     if best_val_loss is None or last_val_loss < best_val_loss:
@@ -1111,65 +1311,33 @@ def _run_cpu_dry_run_loop(
                         out_dir,
                         {
                             "split": "val",
+                            "epoch": epoch,
                             "step": step,
                             "loss": last_val_loss,
                             "ppl": round(math.exp(min(20.0, last_val_loss)), 4),
                         },
                     )
 
-            if step % cfg.save_every_steps == 0 or step == target_end_step:
+            if step % cfg.save_every_steps == 0 or step == total_steps:
                 ckpt = save_trainer_checkpoint(
                     out_dir,
                     step=step,
-                    epoch=1,
+                    epoch=next_epoch,
+                    next_group_idx=next_g_idx,
                     best_val_loss=best_val_loss,
                     cfg=cfg,
-                    extra_state={"dry_run": True, "backend": "tiny_torch_lora"},
+                    extra_state=run_info,
                     model=model,
                     optimizer=optimizer,
                 )
                 saved_checkpoints.append(str(ckpt))
-    else:
-        # Pure-Python deterministic dry-run (runs even on minimal Python 3.10+ without torch)
-        for step in range(start_step + 1, target_end_step + 1):
-            ex = train_examples[(step - 1) % len(train_examples)]
-            lr_now = cfg.lr * cosine_lr_multiplier(step - 1, target_end_step, cfg.warmup_steps, min_ratio)
-            # Synthetic decreasing surrogate loss proportional to supervised token entropy
-            last_train_loss = round(math.log(max(2, ex.supervised_tokens + 2)) * (0.95**step), 6)
-            steps_executed += 1
-            append_metric(out_dir, {"split": "train", "step": step, "loss": last_train_loss, "lr": lr_now})
-
-            if val_examples and (step % cfg.val_every_steps == 0 or step == target_end_step):
-                mean_sup = sum(e.supervised_tokens for e in val_examples) / len(val_examples)
-                last_val_loss = round(math.log(max(2.0, mean_sup + 2.0)) * (0.96**step), 6)
-                if best_val_loss is None or last_val_loss < best_val_loss:
-                    best_val_loss = last_val_loss
-                append_metric(
-                    out_dir,
-                    {
-                        "split": "val",
-                        "step": step,
-                        "loss": last_val_loss,
-                        "ppl": round(math.exp(min(20.0, last_val_loss)), 4),
-                    },
-                )
-
-            if step % cfg.save_every_steps == 0 or step == target_end_step:
-                ckpt = save_trainer_checkpoint(
-                    out_dir,
-                    step=step,
-                    epoch=1,
-                    best_val_loss=best_val_loss,
-                    cfg=cfg,
-                    extra_state={"dry_run": True, "backend": "pure_python"},
-                )
-                saved_checkpoints.append(str(ckpt))
 
     return {
-        "mode": "dry_run_torch" if has_torch else "dry_run_python",
+        "mode": mode_label,
         "start_step": start_step,
-        "end_step": start_step + steps_executed,
+        "end_step": step,
         "steps_executed": steps_executed,
+        "seen_task_ids": seen_task_ids,
         "last_train_loss": last_train_loss,
         "last_val_loss": last_val_loss,
         "best_val_loss": best_val_loss,
@@ -1177,20 +1345,163 @@ def _run_cpu_dry_run_loop(
     }
 
 
-def _run_real_gpu_loop(
+class _DryRunScalarParam:
+    """Tiny pure-Python parameter double so dry-run exercises the EXACT unified train_model_loop."""
+
+    def __init__(self, value: float, requires_grad: bool) -> None:
+        self.value = float(value)
+        self.grad = 0.0
+        self.requires_grad = requires_grad
+
+    def to_serializable(self) -> float:
+        return self.value
+
+
+class _DryRunLoRAModel:
+    """Tiny deterministic CPU model double implementing Dory2ForCausalLM's forward/LoRA contract."""
+
+    def __init__(self, seed: int = 1111) -> None:
+        rng = random.Random(seed)
+        self._params: dict[str, _DryRunScalarParam] = {
+            "model.layers.0.mixer.q_proj.weight": _DryRunScalarParam(1.0, requires_grad=False),
+            "model.layers.0.mixer.q_proj.lora_A.weight": _DryRunScalarParam(
+                rng.uniform(0.05, 0.2), requires_grad=True
+            ),
+            "model.layers.0.mixer.q_proj.lora_B.weight": _DryRunScalarParam(0.0, requires_grad=True),
+            "lm_head.weight": _DryRunScalarParam(1.0, requires_grad=False),
+        }
+        self.recorded_calls: list[dict[str, Any]] = []
+        self.training = True
+
+    def named_parameters(self) -> list[tuple[str, _DryRunScalarParam]]:
+        return list(self._params.items())
+
+    def load_lora_state_dict(self, data: dict[str, float]) -> None:
+        for k, v in data.items():
+            if k in self._params and "lora_" in k:
+                self._params[k].value = float(v)
+
+    def train(self) -> None:
+        self.training = True
+
+    def eval(self) -> None:
+        self.training = False
+
+    def __call__(
+        self,
+        *,
+        input_ids: list[list[int]],
+        attention_mask: list[list[int]],
+        labels: list[list[int]],
+        use_cache: bool = False,
+        num_loops: int | None = None,
+    ) -> dict[str, Any]:
+        self.recorded_calls.append(
+            {
+                "batch_size": len(input_ids),
+                "seq_len": len(input_ids[0]) if input_ids else 0,
+                "use_cache": use_cache,
+                "num_loops": num_loops,
+            }
+        )
+        sup_tokens = sum(1 for row in labels for tok in row if tok != IGNORE_INDEX)
+        a = self._params["model.layers.0.mixer.q_proj.lora_A.weight"]
+        b = self._params["model.layers.0.mixer.q_proj.lora_B.weight"]
+        # Smooth convex surrogate over supervised tokens so loss decreases with Adam/SGD updates
+        target = 0.5
+        pred = a.value * b.value
+        loss = (pred - target) ** 2 + 0.01 * math.log(max(2, sup_tokens + 1))
+        return {"loss": (loss, a, b, pred - target), "logits": None}
+
+
+class _DryRunOptimizer:
+    def __init__(self, params: list[_DryRunScalarParam], lr: float) -> None:
+        self.params = params
+        self.lr = lr
+        self.step_count = 0
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for p in self.params:
+            p.grad = 0.0
+
+    def step(self, lr: float, max_grad_norm: float) -> None:
+        self.lr = lr
+        norm = math.sqrt(sum(p.grad * p.grad for p in self.params))
+        scale = min(1.0, max_grad_norm / norm) if norm > 0 else 1.0
+        for p in self.params:
+            p.value -= lr * p.grad * scale
+        self.step_count += 1
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"lr": self.lr, "step_count": self.step_count}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.lr = float(state.get("lr", self.lr))
+        self.step_count = int(state.get("step_count", 0))
+
+
+def _run_dry_run_via_unified_loop(
     cfg: Dory2TrainConfig,
-    model: Any,
     train_examples: list[EncodedSFTExample],
     val_examples: list[EncodedSFTExample],
     resume_ckpt: Path | None,
 ) -> dict[str, Any]:
-    """Real GPU SFT LoRA loop over Dory2ForCausalLM with assistant-only loss, val, and save/resume."""
+    """Run the EXACT unified train_model_loop on CPU using the tiny LoRA model double."""
+    model = _DryRunLoRAModel(seed=cfg.seed)
+    trainable = [p for _, p in model.named_parameters() if p.requires_grad]
+    optimizer = _DryRunOptimizer(trainable, lr=cfg.lr)
+
+    def _tensorize(batch: dict[str, Any]) -> tuple[Any, Any, Any]:
+        return batch["input_ids"], batch["attention_mask"], batch["labels"]
+
+    def _backward(loss_bundle: Any, group_size: int) -> float:
+        loss_val, a, b, err = loss_bundle
+        scale = 1.0 / max(1, group_size)
+        # d/da ((a*b - target)^2) = 2 * err * b ; d/db = 2 * err * a
+        a.grad += (2.0 * err * b.value) * scale
+        b.grad += (2.0 * err * a.value) * scale
+        return float(loss_val) * scale
+
+    def _opt_step(opt: _DryRunOptimizer, lr_now: float, max_grad_norm: float) -> None:
+        opt.step(lr_now, max_grad_norm)
+
+    def _eval_mb(m: _DryRunLoRAModel, batch: dict[str, Any]) -> float:
+        out = m(
+            input_ids=batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            labels=batch["labels"],
+            use_cache=False,
+            num_loops=cfg.num_loops,
+        )
+        return float(out["loss"][0])
+
+    return train_model_loop(
+        cfg,
+        model=model,
+        optimizer=optimizer,
+        train_examples=train_examples,
+        val_examples=val_examples,
+        resume_ckpt=resume_ckpt,
+        tensorize_batch=_tensorize,
+        backward_step=_backward,
+        optimizer_step=_opt_step,
+        eval_microbatch_loss=_eval_mb,
+        mode_label="dry_run_cpu",
+    )
+
+
+def _run_real_gpu_via_unified_loop(
+    cfg: Dory2TrainConfig,
+    model: Any,
+    tokenizer: Any,
+    train_examples: list[EncodedSFTExample],
+    val_examples: list[EncodedSFTExample],
+    resume_ckpt: Path | None,
+) -> dict[str, Any]:
+    """Run the unified train_model_loop on CUDA with real PyTorch tensors."""
     import torch  # type: ignore
 
-    out_dir = Path(cfg.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda", torch.cuda.current_device())
-
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.Adam(
         trainable_params,
@@ -1199,150 +1510,59 @@ def _run_real_gpu_loop(
         eps=cfg.adam_eps,
         weight_decay=cfg.weight_decay,
     )
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = DORY2_ARCH["pad_token_id"]
 
-    start_step = 0
-    best_val_loss: float | None = None
-    if resume_ckpt is not None:
-        state = load_trainer_checkpoint(resume_ckpt, model=model, optimizer=optimizer)
-        start_step = int(state["step"])
-        best_val_loss = state.get("best_val_loss")
+    def _tensorize(batch: dict[str, Any]) -> tuple[Any, Any, Any]:
+        return (
+            torch.tensor(batch["input_ids"], dtype=torch.long, device=device),
+            torch.tensor(batch["attention_mask"], dtype=torch.long, device=device),
+            torch.tensor(batch["labels"], dtype=torch.long, device=device),
+        )
 
-    steps_per_epoch = max(1, math.ceil(len(train_examples) / (cfg.micro_batch_size * cfg.grad_accum_steps)))
-    total_steps = cfg.max_steps or (steps_per_epoch * cfg.epochs)
-    min_ratio = cfg.min_lr / cfg.lr if cfg.lr > 0 else 0.0
+    def _backward(loss_tensor: Any, group_size: int) -> float:
+        scaled = loss_tensor / float(max(1, group_size))
+        scaled.backward()
+        return float(scaled.item())
 
-    def _eval_val() -> float | None:
-        if not val_examples:
-            return None
-        model.eval()
-        total_nll = 0.0
-        total_toks = 0
+    def _opt_step(opt: Any, lr_now: float, max_grad_norm: float) -> None:
+        torch.nn.utils.clip_grad_norm_(trainable_params, max_grad_norm)
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+        opt.step()
+
+    def _eval_mb(m: Any, batch: dict[str, Any]) -> float:
         with torch.no_grad():
-            for ex in val_examples:
-                ids = torch.tensor([ex.input_ids], dtype=torch.long, device=device)
-                mask = torch.tensor([ex.attention_mask], dtype=torch.long, device=device)
-                lbl = torch.tensor([ex.labels], dtype=torch.long, device=device)
-                out = model(
-                    input_ids=ids,
-                    attention_mask=mask,
-                    labels=lbl,
-                    use_cache=False,
-                    num_loops=cfg.num_loops,
-                )
-                n_sup = max(1, ex.supervised_tokens - 1)
-                total_nll += float(out.loss.item()) * n_sup
-                total_toks += n_sup
-        model.train()
-        return (total_nll / total_toks) if total_toks > 0 else None
-
-    rng = random.Random(cfg.seed)
-    order = list(range(len(train_examples)))
-    model.train()
-
-    step = start_step
-    steps_executed = 0
-    last_train_loss: float | None = None
-    last_val_loss: float | None = best_val_loss
-    saved_checkpoints: list[str] = []
-
-    for epoch in range(1, cfg.epochs + 1):
-        rng.shuffle(order)
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
-        accum_count = 0
-
-        for idx in order:
-            if step >= total_steps:
-                break
-            ex = train_examples[idx]
-            ids = torch.tensor([ex.input_ids], dtype=torch.long, device=device)
-            mask = torch.tensor([ex.attention_mask], dtype=torch.long, device=device)
-            lbl = torch.tensor([ex.labels], dtype=torch.long, device=device)
-
-            # Optional mixed-depth training over 1..cfg.num_loops
-            step_loops = rng.randint(1, cfg.num_loops) if cfg.use_loop_schedule else cfg.num_loops
-            out = model(
+            ids, mask, lbl = _tensorize(batch)
+            out = m(
                 input_ids=ids,
                 attention_mask=mask,
                 labels=lbl,
                 use_cache=False,
-                num_loops=step_loops,
+                num_loops=cfg.num_loops,
             )
-            loss = out.loss / cfg.grad_accum_steps
-            loss.backward()
-            accum_loss += float(loss.item())
-            accum_count += 1
+            loss_tensor = extract_or_compute_loss(out, lbl)
+            return float(loss_tensor.item())
 
-            if accum_count >= cfg.grad_accum_steps:
-                torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
-                lr_now = cfg.lr * cosine_lr_multiplier(step, total_steps, cfg.warmup_steps, min_ratio)
-                for pg in optimizer.param_groups:
-                    pg["lr"] = lr_now
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
+    def _peak_vram() -> float:
+        return round(torch.cuda.max_memory_allocated() / (1024.0**3), 3)
 
-                step += 1
-                steps_executed += 1
-                last_train_loss = round(accum_loss, 6)
-                accum_loss = 0.0
-                accum_count = 0
-
-                peak_gib = round(torch.cuda.max_memory_allocated() / (1024.0**3), 3)
-                append_metric(
-                    out_dir,
-                    {
-                        "split": "train",
-                        "epoch": epoch,
-                        "step": step,
-                        "loss": last_train_loss,
-                        "lr": lr_now,
-                        "num_loops": step_loops,
-                        "peak_vram_gib": peak_gib,
-                    },
-                )
-
-                if val_examples and (step % cfg.val_every_steps == 0 or step == total_steps):
-                    vloss = _eval_val()
-                    if vloss is not None:
-                        last_val_loss = round(vloss, 6)
-                        if best_val_loss is None or last_val_loss < best_val_loss:
-                            best_val_loss = last_val_loss
-                        append_metric(
-                            out_dir,
-                            {
-                                "split": "val",
-                                "epoch": epoch,
-                                "step": step,
-                                "loss": last_val_loss,
-                                "ppl": round(math.exp(min(20.0, last_val_loss)), 4),
-                            },
-                        )
-
-                if step % cfg.save_every_steps == 0 or step == total_steps:
-                    ckpt = save_trainer_checkpoint(
-                        out_dir,
-                        step=step,
-                        epoch=epoch,
-                        best_val_loss=best_val_loss,
-                        cfg=cfg,
-                        model=model,
-                        optimizer=optimizer,
-                    )
-                    saved_checkpoints.append(str(ckpt))
-
-        if step >= total_steps:
-            break
-
-    return {
-        "mode": "real_gpu",
-        "start_step": start_step,
-        "end_step": step,
-        "steps_executed": steps_executed,
-        "last_train_loss": last_train_loss,
-        "last_val_loss": last_val_loss,
-        "best_val_loss": best_val_loss,
-        "saved_checkpoints": saved_checkpoints,
-    }
+    return train_model_loop(
+        cfg,
+        model=model,
+        optimizer=optimizer,
+        train_examples=train_examples,
+        val_examples=val_examples,
+        resume_ckpt=resume_ckpt,
+        pad_token_id=int(pad_id),
+        tensorize_batch=_tensorize,
+        backward_step=_backward,
+        optimizer_step=_opt_step,
+        eval_microbatch_loss=_eval_mb,
+        peak_vram_fn=_peak_vram,
+        mode_label="real_gpu",
+    )
 
 
 def run_training(
@@ -1368,16 +1588,17 @@ def run_training(
             cfg.val_data_path,
             allow_duplicate_task_ids=cfg.allow_duplicate_task_ids,
         )
+        if {r.task_id for r in records}.intersection(r.task_id for r in val_records):
+            raise ValueError("task_id compartilhado entre treino e validação")
         train_records = records
     else:
         train_records, val_records = split_train_val(records, cfg.val_ratio, cfg.seed)
         val_data_stats = {"split_from_train": True, "num_records": len(val_records)}
 
-    recipe_dest = Path(export_yaml_path) if export_yaml_path else (out_dir / "nemo_automodel_recipe.yaml")
+    recipe_dest = Path(export_yaml_path) if export_yaml_path else (out_dir / "nemo_automodel_recipe_template.yaml")
     export_nemo_recipe_yaml(cfg, recipe_dest)
 
     resume_ckpt = resolve_resume_dir(cfg.resume, out_dir)
-    resume_state = load_trainer_checkpoint(resume_ckpt) if resume_ckpt is not None else None
 
     if cfg.dry_run:
         tok: TokenizerLike = tokenizer if tokenizer is not None else SimpleHashTokenizer()
@@ -1397,10 +1618,12 @@ def run_training(
         )
         if not train_examples:
             raise ValueError("Nenhum exemplo de treino restou apos tokenizacao/truncamento (supervised_tokens == 0)")
-
-        loop_result = _run_cpu_dry_run_loop(cfg, train_examples, val_examples, resume_state)
+        loop_result = _run_dry_run_via_unified_loop(cfg, train_examples, val_examples, resume_ckpt)
     else:
-        model, real_tok = _load_real_dory2_model_and_tokenizer(cfg)
+        import torch
+
+        torch.manual_seed(cfg.seed)
+        model, real_tok = load_real_dory2_model_and_tokenizer(cfg)
         train_examples, train_enc_stats = encode_dataset(
             train_records,
             real_tok,
@@ -1417,14 +1640,16 @@ def run_training(
         )
         if not train_examples:
             raise ValueError("Nenhum exemplo de treino restou apos tokenizacao/truncamento (supervised_tokens == 0)")
-        loop_result = _run_real_gpu_loop(cfg, model, train_examples, val_examples, resume_ckpt)
+        loop_result = _run_real_gpu_via_unified_loop(
+            cfg, model, real_tok, train_examples, val_examples, resume_ckpt
+        )
 
     summary = {
         "model_id": cfg.model_id,
         "revision": cfg.revision,
         "nemo_automodel_revision": NEMO_AUTOMODEL_REVISION,
         "output_dir": str(out_dir),
-        "exported_recipe_yaml": str(recipe_dest),
+        "exported_recipe_template_yaml": str(recipe_dest),
         "resumed_from": str(resume_ckpt) if resume_ckpt else None,
         "data_stats": data_stats,
         "val_data_stats": val_data_stats,

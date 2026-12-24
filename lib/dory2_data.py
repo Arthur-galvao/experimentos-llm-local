@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
+from lib.dory2_router import effective_layers
+
 SCHEMA_VERSION = "dory2.data.v1"
 DORY2_MODEL_REF = (
     "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
@@ -321,7 +323,7 @@ def validate_rollout(
         return None, "invalid_schema"
 
     loops = row.get("loops")
-    if not _is_strict_int(loops) or loops < 1:
+    if not _is_strict_int(loops) or not 1 <= loops <= 4:
         return None, "invalid_schema"
     if loops < config.min_loops or (config.max_loops is not None and loops > config.max_loops):
         return None, "loops_out_of_range"
@@ -425,7 +427,7 @@ def candidate_rank_key(cand: Candidate, policy: SelectionPolicy) -> tuple[Any, .
         )
     )
     primary = (
-        cand.completion_tokens * cand.loops
+        cand.completion_tokens * effective_layers(cand.loops)
         if policy == "min_compute"
         else cand.completion_tokens
     )

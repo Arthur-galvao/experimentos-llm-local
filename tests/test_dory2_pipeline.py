@@ -1,0 +1,98 @@
+"""Contratos entre inventário, matriz, avaliação, TACO e treino."""
+
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import socket
+
+import pytest
+
+from lib.dory2_data import BuildConfig, build_sft_dataset
+from lib.dory2_eval import EvalConfig, run_eval
+from lib.dory2_rollout import load_local_taco, run_rollouts
+from lib.dory2_train import Dory2TrainConfig, run_training
+from scripts import dory2_matrix as matrix
+from scripts import dory2_prepare as prepare
+from scripts.dory2_rollout import build_parser
+
+
+def test_matrix_fleet_resume_and_taco_flags(tmp_path, monkeypatch):
+    plan = tmp_path / "plan.json"
+    rows = [
+        {"host": "pc", "gpu_index": i % 2, "shard_index": i, "num_shards": 4}
+        for i in range(4)
+    ]
+    plan.write_text(json.dumps({"assignments": rows}), encoding="utf-8")
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+    tasks = tmp_path / "taco.jsonl"
+    tasks.write_bytes(b"sample")
+    commands = []
+    monkeypatch.setattr(matrix, "server", lambda *args: nullcontext())
+    monkeypatch.setattr(matrix.subprocess, "check_output", lambda *a, **kw: "test")
+    monkeypatch.setattr(matrix.subprocess, "run", lambda cmd, check: commands.append(cmd))
+    args = [
+        "--gguf", str(weights), "--plan", str(plan), "--host", "pc", "--gpu", "1",
+        "--benchmark", "taco", "--taco-path", str(tasks), "--output", str(tmp_path / "run"),
+        "--arms", "k2-direct", "--samples-per-task", "3", "--run",
+    ]
+    matrix.main(args)
+    parsed = [build_parser().parse_args(cmd[3:]) for cmd in commands]
+    assert [cfg.shard_index for cfg in parsed] == [1, 3]
+    assert all(cfg.samples_per_task == 3 and not cfg.thinking for cfg in parsed)
+    tasks.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Protocolo"):
+        matrix.main(args)
+    rows[0]["shard_index"] = 1
+    plan.write_text(json.dumps({"assignments": rows}), encoding="utf-8")
+    with pytest.raises(ValueError, match="repetidos"):
+        matrix.shards_for(plan, "pc")
+
+
+def test_matrix_rejects_occupied_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with pytest.raises(OSError):
+            with matrix.server(["unused"], listener.getsockname()[1], 1, 0):
+                pytest.fail("Reutilizou servidor alheio")
+
+
+def test_prepare_rollout_sft_resume_and_eval(tmp_path: Path, monkeypatch):
+    tests = [{"input": str(i), "output": str(i * 2)} for i in range(5)]
+    problems = ["reserved", "A", "B", "B", "C", "D"]
+    rows = [{"task_id": str(i), "problem": p, "tests": tests} for i, p in enumerate(problems)]
+    monkeypatch.setattr(prepare, "taco_rows", lambda paths: iter(rows))
+    monkeypatch.setattr(prepare, "holdouts", lambda lcb: [
+        {"benchmark": "custom_v4", "task_id": "holdout", "prompt": "reserved"}
+    ])
+    folder = tmp_path / "pilot"
+    prepare.main(["--out-dir", str(folder)])
+    tasks = load_local_taco(folder / "taco.jsonl")
+    assert [t["problem"] for t in tasks] == ["A", "B", "C", "D"]
+
+    loops = []
+
+    def generate(prompt, **kwargs):
+        loops.append(kwargs["num_loops"])
+        return dict(content="print(int(input()) * 2)", reasoning="", prompt_tokens=20,
+                    completion_tokens=8, reasoning_tokens=None, elapsed_s=0.1, truncated=False, empty=False)
+
+    output = tmp_path / "rollout.jsonl"
+    run_rollouts(tasks, output_path=output, generate_fn=generate, per_request_loops=True,
+                 loops=1, shard_index=1, num_shards=2, limit=1)
+    row = json.loads(output.read_text(encoding="utf-8"))
+    assert row["task_id"] == "2" and row["passed"]
+    run_eval(EvalConfig("lcb_quick", loops=4, per_request_loops=True), tmp_path / "eval.jsonl",
+             generate_fn=generate, tasks=[dict(task_id="x", prompt="double", io_examples=tests)])
+    assert loops == [1, 4]
+    sft = tmp_path / "sft"
+    build_sft_dataset(rollout_paths=[output], out_dir=sft, config=BuildConfig(val_ratio=0))
+    cfg = Dory2TrainConfig(data_path=str(sft / "train.jsonl"), output_dir=str(tmp_path / "checkpoints"),
+                           dry_run=True, max_steps=50, resume="auto")
+    assert run_training(cfg)["training"]["steps_executed"] == 1
+    assert run_training(cfg)["training"]["steps_executed"] == 0
+    train = sft / "train.jsonl"
+    train.write_text(train.read_text(encoding="utf-8").replace("print", "repr"), encoding="utf-8")
+    with pytest.raises(ValueError, match="incompatíveis"):
+        run_training(cfg)

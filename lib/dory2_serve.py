@@ -421,6 +421,7 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
             cfg.build_dir,
             "--target",
             "llama-server",
+            "llama-quantize",
             "--parallel",
         ]
         if cfg.parallel_jobs is not None:
@@ -454,7 +455,7 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
             CommandSpec(
                 argv=build_argv,
                 cwd=cfg.llama_dir,
-                description="Compilar alvo llama-server com CUDA",
+                description="Compilar llama-server e llama-quantize com CUDA",
             ),
             CommandSpec(
                 argv=[server_bin, "--list-devices"],
