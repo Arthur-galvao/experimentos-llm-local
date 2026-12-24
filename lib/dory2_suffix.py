@@ -1327,6 +1327,30 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                 move_prefix_to_device(model, cfg.device)
             root = Path(cfg.cache_dir)
             root.mkdir(parents=True, exist_ok=True)
+            manifest_path = root / "manifest.json"
+            prev_owned_dir: Path | None = None
+            if manifest_path.is_file():
+                try:
+                    prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if isinstance(prev_manifest, dict) and prev_manifest.get("schema") == CACHE_SCHEMA_VERSION:
+                        prev_entries = prev_manifest.get("entries")
+                        if isinstance(prev_entries, list) and prev_entries:
+                            subdirs: set[str] = set()
+                            valid_owned = True
+                            for item in prev_entries:
+                                rel = item.get("file") if isinstance(item, dict) else None
+                                parts = Path(rel).parts if isinstance(rel, str) else ()
+                                if len(parts) == 2 and parts[0].startswith("entries_") and parts[1].endswith(".pt"):
+                                    subdirs.add(parts[0])
+                                else:
+                                    valid_owned = False
+                                    break
+                            if valid_owned and len(subdirs) == 1:
+                                candidate = root / next(iter(subdirs))
+                                if candidate.is_dir() and candidate.resolve().parent == root.resolve():
+                                    prev_owned_dir = candidate
+                except (OSError, json.JSONDecodeError, ValueError):
+                    prev_owned_dir = None
             run_subdir = f"entries_{time.time_ns()}"
             entries_dir = root / run_subdir
             entries_dir.mkdir(parents=True, exist_ok=True)
@@ -1362,12 +1386,9 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             }
             tmp_manifest = root / f".manifest.{time.time_ns()}.tmp"
             tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-            tmp_manifest.replace(root / "manifest.json")
-            for old in root.iterdir():
-                if old.name == run_subdir:
-                    continue
-                if old.is_dir() and old.name.startswith("entries_"):
-                    shutil.rmtree(old, ignore_errors=True)
+            tmp_manifest.replace(manifest_path)
+            if prev_owned_dir is not None and prev_owned_dir != entries_dir:
+                shutil.rmtree(prev_owned_dir, ignore_errors=True)
         memory["phase_a"] = probe.result()
         return {"examples": len(examples), "cache_dir": str(root)}
 
