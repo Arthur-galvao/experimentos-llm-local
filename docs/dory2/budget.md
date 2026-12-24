@@ -52,11 +52,11 @@ Componentes separados:
    `slots * ctx * sequências * 2 * 8 kv_heads * 128 head_dim * bytes_do_cache`;
 3. estado recorrente GDP FP32 das camadas `linear_attention`:
    `slots * sequências * 96 value_heads * 64 key_dim * 32 value_dim * 4`;
-4. histórico causal da convolução GDP (hipótese BF16);
+4. histórico causal da convolução GDP em FP32 (`GGML_TYPE_F32` em `shan18/llama.cpp@c7a20095`, `src/llama-model.cpp:3528-3529`);
 5. buffer de computação, overhead CUDA/ggml e folga de SO/GPU;
 6. overhead de processo host, folga de RAM e metadados/alinhamento GGUF.
 
-`per_loop` multiplica os slots recorrentes de atenção completa por `K`; `last_loop` compartilha apenas o KV de atenção completa entre loops, mantendo os estados GDP e histórico de convolução por loop (conforme `shan18/llama.cpp@c7a20095`, `src/models/dory2.cpp:75`). No offload parcial `-ngl`, a calculadora posiciona as **últimas `n_gpu_layers` camadas** na GPU (convenção `llama.cpp`). Os tipos `q8_0` e `q4_0` usam o packing ggml por bloco (`34/32` e `18/32` bytes por elemento), sem allocator extra.
+`per_loop` multiplica os slots recorrentes de atenção completa por `K`; `last_loop` compartilha apenas o KV de atenção completa entre loops, mantendo os estados GDP e histórico de convolução por loop (`src/models/dory2.cpp:75`). No offload parcial `-ngl` (`0..53`), a calculadora segue `i_gpu_start = max(53 - n_gpu_layers, 0)` (`src/llama-model.cpp:1926-1952`): `lm_head` (`dev_output`) consome a unidade `+1` (GPU por padrão quando `n_gpu_layers >= 1`) e `tok_embd` (`dev_input`) fica em CPU por padrão. Os tipos `q8_0` e `q4_0` usam o packing ggml por bloco (`34/32` e `18/32` bytes por elemento), sem allocator extra.
 
 O placement de `embedding`, `lm_head` e módulos de loop no `llama.cpp` é uma **hipótese configurável**, não um
 fato medido. A RAM host não duplica automaticamente o arquivo mmapado; page cache e comportamento do driver ficam

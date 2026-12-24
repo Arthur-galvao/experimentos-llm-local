@@ -50,12 +50,12 @@ De `config.json` (`d6a003a079`) e `model.safetensors.index.json` (`8,232,405,632
 Verificado em `fladhak/vllm@ff70447f` (`vllm/model_executor/models/dory2.py:1372-1398`) e `shan18/llama.cpp@c7a20095` (`src/models/dory2.cpp:50-77`):
 
 - **Estados GDP + Conv1d são constantes em relação ao comprimento de contexto `T`**, mas **permanecem por loop** mesmo em `last_loop` (`src/models/dory2.cpp:75`: *"Only attention KV is shared across loops; GDP and convolution states remain per-loop."*):
-  - Por camada GDP virtual por sequência: `ssm_state` FP32 `64 * 3072 * 4 B = 786,432 B` + `conv_state` BF16 `3 * 11264 * 2 B = 67,584 B` = **0,814 MiB/camada/seq**.
+  - Por camada GDP virtual por sequência: `ssm_state` FP32 `64 * 3072 * 4 B = 786.432 B` + `conv_state` (`3 * 11264` elementos): em **vLLM** (`BF16`, `67.584 B`) = **0,814 MiB/camada/seq**; em **`llama.cpp`** (`GGML_TYPE_F32` em `src/llama-model.cpp:3528-3529`, `135.168 B`) = **0,879 MiB/camada/seq**.
   - Camadas GDP virtuais = `6 + 11*K + 6`:
-    - `K=1` (23 camadas): **18,7 MiB/seq**
-    - `K=2` (34 camadas): **27,7 MiB/seq**
-    - `K=4` (56 camadas): **45,6 MiB/seq**
-- **KV cache de `full_attention` é o único termo que cresce linearmente com `T`** (`8 KV heads * 128 head_dim * 2 (K,V) = 4096 B/slot/tok` em FP16/BF16, ou `2048 B/slot/tok` em FP8/Q8_0):
+    - `K=1` (23 camadas): **18,7 MiB/seq** (vLLM) / **20,2 MiB/seq** (`llama.cpp`)
+    - `K=2` (34 camadas): **27,7 MiB/seq** (vLLM) / **29,9 MiB/seq** (`llama.cpp`)
+    - `K=4` (56 camadas): **45,6 MiB/seq** (vLLM) / **49,2 MiB/seq** (`llama.cpp`)
+- **KV cache de `full_attention` é o único termo que cresce linearmente com `T`** (`8 KV heads * 128 head_dim * 2 (K,V) * 2 B = 4096 B/slot/tok` em FP16/BF16, `2048 B/slot/tok` em FP8 e `2176 B/slot/tok` em `Q8_0` ggml `34/32 B/elem`):
 
 | Modo KV | `K` | Slots `full_attn` (`in+rec+out`) | KV `T=4K` (FP16 / FP8) | KV `T=32K` (FP16 / FP8) | KV `T=128K` (FP16 / FP8) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -91,7 +91,7 @@ Embora o model card do `Dory2.0-4B-NVFP4` liste apenas **Blackwell e Hopper** co
 **Modos de eficiência em inferência (ambos `[Disponível agora]` no vLLM Dory2):**
 - **`recurrent_kv_cache_mode="last_loop"`**: obrigatório em 8 GB para `K >= 2`; reduz KV de 15 para 6 slots em `K=4` (economia de 60% de KV) com mínima perda reportada no README oficial.
 - **`K=2` como default operacional** (README oficial: melhor ponto custo/qualidade); reservar `K=4` para problemas difíceis ou roteamento de fase.
-- **Self-speculative `loop_draft`** (`dory2.py:1367-1370`): usa `K_draft < K_target` (ex.: `draft=1`, `target=2` ou `4`) **sem modelo draft extra em VRAM**, acelerando geração em `K=2/4` dentro dos mesmos `3,26 GiB` de pesos NVFP4.
+- **Self-speculative `loop_draft`** (`dory2.py:1361-1370`): usa `K_draft < K_target` (ex.: `draft=1`, `target=2` ou `4`) **sem modelo draft extra em VRAM** (mesmos `3,26 GiB` de pesos NVFP4), acelerando geração em `K=2/4`; **ressalva:** `add_draft_cache_set` (`dory2.py:1361-1362`) aloca um conjunto adicional de cache KV/GDP em VRAM.
 
 ---
 
