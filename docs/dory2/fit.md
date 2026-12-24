@@ -34,12 +34,14 @@ substitui a medição real de `--execute`.
 
 ## Perfis
 
-| Perfil | Alvo | Escada padrão de `-ngl` |
+Use `python -m scripts.dory2_budget` (`docs/dory2/budget.md`) para triagem analítica offline antes de rodar `--execute` na bancada (veja também `docs/dory2/8gb.md` e `docs/dory2/suffix.md`).
+
+| Perfil | Alvo (8 GB VRAM presumida) | Escada padrão de `-ngl` |
 |---|---|---|
 | `8gb_balanced` | GPU 8 GB com pelo menos 24 GB RAM | `28,24,20,16,12,8,0` |
 | `8gb_safe` | maior margem de VRAM | `20,16,12,8,0` |
-| `8gb_rtx4060` | RTX 4060 `sm_89`, 8 GB VRAM, **32 GB RAM** | `28,24,20,16,12,8,0` |
-| `8gb_rtx5060ti` | RTX 5060 Ti `sm_120`, 8 GB VRAM, **24 GB RAM** | `32,28,24,20,16,12,8,0` |
+| `8gb_rtx4060` | RTX 4060 `sm_89`, 8 GB VRAM (presumida), **32 GB RAM** (`rtx4060-32gb`) | `28,24,20,16,12,8,0` |
+| `8gb_rtx5060ti` | RTX 5060 Ti `sm_120`, 8 GB VRAM (presumida), **24 GB RAM** (`rtx5060ti-24gb`) | `32,28,24,20,16,12,8,0` |
 | `cpu_only` | validação de contrato sem usar VRAM | `0` |
 
 A escada pode ser substituída por `--ngl-ladder`, por exemplo:

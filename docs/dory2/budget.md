@@ -1,9 +1,11 @@
 # Dory2.0-4B — Calculadora offline de orçamento de memória (`dory2_budget`)
 
-Ferramenta **analítica e offline** para estimar VRAM/RAM em PCs de lan house com **8 GiB de VRAM**:
+Ferramenta **analítica e offline** para estimar VRAM/RAM nos PCs da lan house com **8 GiB de VRAM presumida**:
 
-- **RTX 4060**: 8 GiB VRAM + 32 GiB RAM (`rtx4060-32gb`)
-- **RTX 5060 Ti**: 8 GiB VRAM + 24 GiB RAM (`rtx5060ti-24gb`)
+- **RTX 5060 Ti**: 8 GiB VRAM (presumida) + **24 GiB RAM** (`rtx5060ti-24gb`)
+- **RTX 4060**: 8 GiB VRAM (presumida) + **32 GiB RAM** (`rtx4060-32gb`)
+
+Integra-se ao fluxo do Lote 3 com a pesquisa (`docs/dory2/8gb.md`), o fit de escada `-ngl` do `llama.cpp` (`docs/dory2/fit.md`) e o treino suffix-only LoRA (`docs/dory2/suffix.md`).
 
 A calculadora **não baixa pesos, não executa modelo, não mede GPU e não controla PCs**. Toda saída é uma
 estimativa analítica/limite inferior com margens explícitas de overhead e folga de sistema operacional.
@@ -54,8 +56,7 @@ Componentes separados:
 5. buffer de computação, overhead CUDA/ggml e folga de SO/GPU;
 6. overhead de processo host, folga de RAM e metadados/alinhamento GGUF.
 
-`per_loop` multiplica os slots recorrentes por `K`; `last_loop` usa apenas um loop recorrente no cache.
-Os tipos `q8_0` e `q4_0` usam o packing ggml por bloco (`34/32` e `18/32` bytes por elemento), sem allocator extra.
+`per_loop` multiplica os slots recorrentes de atenção completa por `K`; `last_loop` compartilha apenas o KV de atenção completa entre loops, mantendo os estados GDP e histórico de convolução por loop (conforme `shan18/llama.cpp@c7a20095`, `src/models/dory2.cpp:75`). No offload parcial `-ngl`, a calculadora posiciona as **últimas `n_gpu_layers` camadas** na GPU (convenção `llama.cpp`). Os tipos `q8_0` e `q4_0` usam o packing ggml por bloco (`34/32` e `18/32` bytes por elemento), sem allocator extra.
 
 O placement de `embedding`, `lm_head` e módulos de loop no `llama.cpp` é uma **hipótese configurável**, não um
 fato medido. A RAM host não duplica automaticamente o arquivo mmapado; page cache e comportamento do driver ficam

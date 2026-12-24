@@ -181,6 +181,8 @@ Quando for necessário adaptar também `layers[14:37]` (bloco recorrente) em **1
   - Implementam a Opção A em duas fases (`phase_a` / `phase_b` / `all`), perfis `rtx5060ti-24gb` e `rtx4060-32gb`, cache `.pt` com SHA-256 em SSD, CE em chunks FP32 e `suffix_logprobs_interface`, preservando intacto o bloqueio de VRAM de `lib/dory2_train.py`.
 - `lib/dory2_budget.py`, `scripts/dory2_budget.py`, `docs/dory2/budget.md` *(já presentes no Lote 3)*:
   - Calculadora analítica offline de orçamento VRAM/RAM para `rtx5060ti-24gb` (8 GB VRAM presumida / 24 GB RAM) e `rtx4060-32gb` (8 GB VRAM presumida / 32 GB RAM), cobrindo inferência GGUF (`per_loop`/`last_loop`, `f16`/`q8_0`/`q4_0`, `--ngl`) e hipóteses de treino SFT LoRA sem baixar pesos nem executar GPU.
+- `lib/dory2_fit.py`, `scripts/dory2_fit.py`, `docs/dory2/fit.md` *(já presentes no Lote 3)*:
+  - Planejador e verificador de escada `-ngl` para **llama.cpp CUDA + GGUF BF16 local** em 8 GB VRAM presumida (`8gb_rtx5060ti` 24 GB RAM, `8gb_rtx4060` 32 GB RAM, `8gb_balanced`, `8gb_safe`, `cpu_only`), padrão print-only com fallback estrito apenas em evidência de OOM CUDA/GGML.
 - `lib/dory2_train.py` & `scripts/dory2_train.py`:
   - Futura extensão para Opção B (`qlora_nf4`) e Opção C (`fsdp_offload`), mantendo a recusa de BF16 residente em 8 GB.
 - `lib/dory2_grpo.py` & `scripts/dory2_grpo.py`:
@@ -213,8 +215,12 @@ Comandos compatíveis com o repositório atual (execução real fica a cargo da 
 ```bash
 # Triagem analítica offline de VRAM/RAM (ver docs/dory2/budget.md)
 python -m scripts.dory2_budget list-presets
+python -m scripts.dory2_budget preset infer-rtx5060ti-24gb-k2-f16
 python -m scripts.dory2_budget preset infer-rtx4060-32gb-k2-f16
-python -m scripts.dory2_budget preset train-rtx5060ti-24gb-block-offload-hypothesis
+
+# Planejamento/verificação de escada -ngl no llama.cpp (ver docs/dory2/fit.md; print-only por padrão)
+python -m scripts.dory2_fit --profile 8gb_rtx5060ti --model-path /lan/models/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
+python -m scripts.dory2_fit --profile 8gb_rtx4060 --model-path /lan/models/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
 
 # Treino Sufixo-Only LoRA em 1 GPU 8 GB (ver docs/dory2/suffix.md)
 # Perfis: rtx5060ti-24gb (padrão conservador, 24 GB RAM) e rtx4060-32gb (32 GB RAM)
@@ -246,4 +252,4 @@ python -m scripts.dory2_matrix \
 
 ---
 
-> **Nota de continuidade:** o detalhamento complementar de treino/pós-treino/RL (`docs/dory2/8gb-training.md`) e a frente de inferência dedicada serão integrados conforme forem publicados pelas frentes paralelas.
+> **Nota de continuidade:** o detalhamento complementar de treino/pós-treino/RL (`docs/dory2/8gb-training.md`) será integrado assim que publicado pela frente paralela.
