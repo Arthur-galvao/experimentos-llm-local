@@ -14,20 +14,22 @@ from lib.dory2_report import ReportValidationError, build_report_from_files
 
 BENCHMARK_ALIASES: dict[str, str] = {
     "custom_v4": "custom_v4", "custom_v4_quick": "custom_v4", "custom_quick": "custom_v4",
-    "humaneval+": "humaneval+", "humaneval_plus": "humaneval+", "humanevalplus": "humaneval+",
-    "he+": "humaneval+", "humaneval": "humaneval+",
-    "mbpp+": "mbpp+", "mbpp_plus": "mbpp+", "mbppplus": "mbpp+", "mbpp": "mbpp+",
+    "custom_v4_full": "custom_v4_full", "custom_full": "custom_v4_full",
+    "humaneval+": "humaneval+", "he+": "humaneval+",
+    "mbpp+": "mbpp+",
     "scicode": "scicode",
 }
 
 BENCHMARK_SPECS: dict[str, dict[str, Any]] = {
-    "custom_v4": {"expected_n": 126, "expected_cap": 81920, "role": "gate"},
+    "custom_v4_full": {"expected_n": 126, "expected_cap": 81920, "role": "gate"},
+    "custom_v4": {"expected_n": 18, "expected_cap": None, "role": "pilot", "pilot_only": True},
     "humaneval+": {"expected_n": 164, "expected_cap": 16000, "role": "gate"},
     "mbpp+": {"expected_n": 378, "expected_cap": 16000, "role": "gate"},
     "scicode": {"expected_n": 288, "expected_cap": None, "role": "gap", "max_drop": 0.02},
 }
 
-DEFAULT_GATE_BENCHMARKS = ("custom_v4", "humaneval+", "mbpp+")
+DEFAULT_GATE_BENCHMARKS = ("custom_v4_full", "humaneval+", "mbpp+")
+EVALPLUS_OFFICIAL_PROTOCOL_PREFIX = "evalplus_base_plus"
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^|>]+\|>|</?think>")
 _HARNESS_DETECTORS = {"special_token_leak", "empty_code_extraction", "truncation"}
 
@@ -52,6 +54,29 @@ class GatePolicy:
 
 def normalize_bench(name: str) -> str:
     return BENCHMARK_ALIASES.get(name.strip().lower(), name.strip().lower())
+
+
+def _protocol_values(protocol: Any) -> list[str]:
+    values: list[str] = []
+    for part in str(protocol or "").split("|"):
+        part = part.strip()
+        if not part:
+            continue
+        values.append((part.split("=", 1)[1] if "=" in part else part).strip().lower())
+    return values
+
+
+def _is_official_evalplus_protocol(protocol: Any) -> bool:
+    values = _protocol_values(protocol)
+    if not values or any(
+        v == "unknown" or "fallback" in v or "base_only" in v or "base-only" in v or "hf_dataset" in v
+        for v in values
+    ):
+        return False
+    return any(
+        v == EVALPLUS_OFFICIAL_PROTOCOL_PREFIX or v.startswith(EVALPLUS_OFFICIAL_PROTOCOL_PREFIX + "_v")
+        for v in values
+    )
 
 
 def _4gram_dup_ratio(text: str) -> float:
@@ -139,13 +164,23 @@ def _load_raw_jsonl_rows(paths: Sequence[str | Path]) -> list[dict[str, Any]]:
 
 def _observed_caps_by_bench(rows: Sequence[dict[str, Any]], *, arm: str) -> dict[str, int]:
     caps: dict[str, int] = {}
+    incomplete: set[str] = set()
     for r in rows:
         if str(r.get("arm")) != arm:
             continue
         bench = normalize_bench(str(r.get("benchmark", "")))
-        cap = r.get("max_tokens") or r.get("max_new_tokens")
-        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+        cap = None
+        for field in ("max_tokens", "max_new_tokens"):
+            val = r.get(field)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                cap = val
+                break
+        if cap is None:
+            incomplete.add(bench)
+        elif bench not in incomplete:
             caps[bench] = min(caps[bench], cap) if bench in caps else cap
+    for bench in incomplete:
+        caps.pop(bench, None)
     return caps
 
 
@@ -186,6 +221,7 @@ def _evaluate_benchmark(
     policy: GatePolicy,
     *,
     observed_cap: int | None,
+    cap_override: int | None,
     bench_rows: Sequence[dict[str, Any]],
     candidate: str,
 ) -> dict[str, Any]:
@@ -203,8 +239,10 @@ def _evaluate_benchmark(
         n_unique_tasks = n_pairs
     expected_n, expected_cap = spec.get("expected_n"), spec.get("expected_cap")
     coverage_ok = expected_n is None or n_unique_tasks >= expected_n
-    cap_ok = expected_cap is None or observed_cap is None or observed_cap >= expected_cap
-    is_pilot = policy.pilot or (not coverage_ok) or (not cap_ok)
+    effective_cap = observed_cap if cap_override is None or observed_cap is None else min(observed_cap, cap_override)
+    cap_ok = expected_cap is None or (effective_cap is not None and effective_cap >= expected_cap)
+    cap_limited = not cap_ok and effective_cap is not None
+    is_pilot = policy.pilot or bool(spec.get("pilot_only")) or (not coverage_ok) or cap_limited
 
     base_pass, cand_pass = bs.get("pass_at_1"), cs.get("pass_at_1")
     delta_stat = paired.get("pass_at_1_delta", {})
@@ -228,17 +266,21 @@ def _evaluate_benchmark(
     cand_empty = float(cs.get("empty_rate") or 0.0)
     trunc_ok = cand_trunc <= policy.max_trunc_rate and cand_trunc <= base_trunc + policy.max_trunc_delta
     empty_ok = cand_empty <= policy.max_empty_rate
+    protocol = sec.get("protocol", "unknown")
+    protocol_ok = bench not in ("humaneval+", "mbpp+") or _is_official_evalplus_protocol(protocol)
 
     checks = {
-        "coverage": coverage_ok, "cap": cap_ok, "accuracy_ge_baseline": acc_ok,
+        "coverage": coverage_ok, "cap": cap_ok, "protocol": protocol_ok,
+        "accuracy_ge_baseline": acc_ok,
         "uncertainty": uncertainty_ok, "token_savings_ge_target": savings_ok,
         "truncation": trunc_ok, "empty": empty_ok,
     }
     autofa = audit_failures_from_rows(bench_rows, arm=candidate) if bench_rows else _audit_failures_from_summary(cs, arm=candidate)
     return {
-        "benchmark": bench, "present": True, "protocol": sec.get("protocol", "unknown"),
+        "benchmark": bench, "present": True, "protocol": protocol,
         "is_pilot": is_pilot, "n_pairs": n_pairs, "n_unique_tasks": n_unique_tasks, "expected_n": expected_n,
-        "observed_cap": observed_cap, "expected_cap": expected_cap,
+        "observed_cap": observed_cap, "cap_override": cap_override, "effective_cap": effective_cap,
+        "expected_cap": expected_cap,
         "baseline_pass_at_1": base_pass, "candidate_pass_at_1": cand_pass,
         "pass_at_1_delta": delta_est, "pass_at_1_delta_ci": delta_ci, "mcnemar_p": mcnemar_p,
         "token_savings": round(savings, 4) if savings is not None else None, "token_savings_ci": savings_ci,
@@ -260,8 +302,7 @@ def evaluate_gate(
     baseline, candidate = str(report["baseline"]), str(report["candidate"])
     by_bench = {normalize_bench(k): v for k, v in report.get("by_benchmark", {}).items()}
     caps = _observed_caps_by_bench(raw_rows, arm=candidate)
-    for k, v in (cap_overrides or {}).items():
-        caps[normalize_bench(k)] = int(v)
+    overrides = {normalize_bench(k): int(v) for k, v in (cap_overrides or {}).items()}
 
     rows_by_bench: dict[str, list[dict[str, Any]]] = {}
     for r in raw_rows:
@@ -281,7 +322,8 @@ def evaluate_gate(
         else:
             bench_results[bench] = _evaluate_benchmark(
                 bench, by_bench[bench], policy,
-                observed_cap=caps.get(bench), bench_rows=rows_by_bench.get(bench, ()), candidate=candidate,
+                observed_cap=caps.get(bench), cap_override=overrides.get(bench),
+                bench_rows=rows_by_bench.get(bench, ()), candidate=candidate,
             )
 
     sc_spec = BENCHMARK_SPECS["scicode"]

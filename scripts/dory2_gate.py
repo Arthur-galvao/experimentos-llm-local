@@ -44,7 +44,7 @@ def format_summary(gate: dict[str, Any]) -> str:
         dp = "n/a" if b["pass_at_1_delta"] is None else f"{b['pass_at_1_delta']:+.4f}"
         st = "PILOT" if b["is_pilot"] else ("PASS" if b["passed"] else "FAIL")
         lines.append(
-            f"  - {bench}: {st} n={b['n_pairs']}/{b['expected_n']} cap={b['observed_cap']}/{b['expected_cap']} "
+            f"  - {bench}: {st} n={b['n_pairs']}/{b['expected_n']} cap={b.get('effective_cap', b['observed_cap'])}/{b['expected_cap']} "
             f"delta={dp} savings={sav} trunc={b['candidate_truncated_rate']:.3f} fails={b['failed_checks']}"
         )
     sc, af = gate["scicode_gap"], gate["overall_autofa"]
@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict-ci", action="store_true")
     p.add_argument("--pilot", action="store_true")
     p.add_argument("--require-scicode", action="store_true")
-    p.add_argument("--cap", action="append", default=[], help="Override BENCH=CAP (repetível).")
+    p.add_argument("--cap", action="append", default=[], help="Cap conservador BENCH=CAP (repetível); nunca eleva o cap observado nem supre cap ausente.")
     p.add_argument("--n-boot", type=int, default=2000)
     p.add_argument("--boot-seed", type=int, default=0)
     p.add_argument("--summary", action="store_true")
