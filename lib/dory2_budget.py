@@ -885,7 +885,7 @@ def preset_names() -> list[str]:
 
 def run_preset(name: str) -> dict[str, Any]:
     if name not in PRESETS:
-        raise ValueError(f"preset desconhecido {name!r}; use --list-presets")
+        raise ValueError(f"preset desconhecido {name!r}; use o subcomando list-presets")
     spec = PRESETS[name]
     machine = spec["machine"]
     values = dict(spec["inputs"])

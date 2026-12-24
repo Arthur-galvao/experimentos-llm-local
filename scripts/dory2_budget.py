@@ -46,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     inference = subparsers.add_parser("inference", help="Estima GGUF llama.cpp com offload parcial.")
+    inference.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emite JSON reproduzível com chaves ordenadas.")
     _machine_args(inference)
     inference.add_argument("--loops", type=int, choices=VALID_LOOPS, default=2, dest="num_loops")
     inference.add_argument("--ctx", type=int, default=4096)
@@ -62,6 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     inference.add_argument("--gguf-container-overhead-mib", type=float, default=64.0)
 
     training = subparsers.add_parser("training", help="Estima hipóteses de SFT LoRA/offload.")
+    training.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emite JSON reproduzível com chaves ordenadas.")
     _machine_args(training)
     training.add_argument("--loops", type=int, choices=VALID_LOOPS, default=2, dest="num_loops")
     training.add_argument("--max-seq-len", type=int, default=1024)
@@ -78,9 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
     training.add_argument("--host-process-overhead-mib", type=float, default=1024.0)
 
     preset = subparsers.add_parser("preset", help="Executa um preset reproduzível por máquina/fase.")
+    preset.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emite JSON reproduzível com chaves ordenadas.")
     preset.add_argument("name", choices=tuple(PRESETS))
 
-    subparsers.add_parser("list-presets", help="Lista presets disponíveis.")
+    list_presets = subparsers.add_parser("list-presets", help="Lista presets disponíveis.")
+    list_presets.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emite JSON reproduzível com chaves ordenadas.")
     return parser
 
 

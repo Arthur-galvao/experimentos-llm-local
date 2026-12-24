@@ -421,11 +421,17 @@ def make_attempt_command(config: FitConfig, ngl: int) -> CommandSpec:
     env = dict(spec.env)
     if config.server:
         # Mesma convenção de scripts/dory2_matrix.py: --server substitui apenas
-        # o executável; ajustamos LD_LIBRARY_PATH ao diretório do binário informado.
+        # o executável; ajustamos LD_LIBRARY_PATH ao diretório real do binário
+        # (resolvendo via PATH quando informado sem separador de diretório).
         argv = [config.server, *argv[1:]]
         if os.name == "posix":
-            server_dir = str(Path(config.server).resolve().parent)
-            env["LD_LIBRARY_PATH"] = server_dir
+            resolved = _resolve_executable(config.server)
+            if resolved:
+                env["LD_LIBRARY_PATH"] = str(Path(resolved).resolve().parent)
+            elif os.sep in config.server or (os.altsep and os.altsep in config.server):
+                env["LD_LIBRARY_PATH"] = str(Path(config.server).resolve().parent)
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
     env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_index)
     return CommandSpec(
         argv=argv,
