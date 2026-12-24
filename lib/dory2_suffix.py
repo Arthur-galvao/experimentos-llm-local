@@ -1482,11 +1482,6 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     phase_a_activation_bytes = batch_tokens * DORY2_ARCH["hidden_size"] * bytes_per_weight * 8
     phase_a_torch_gdp_bytes = torch_gdp_bytes_per_layer if cfg.backend_gdp == "torch" else 0
     phase_a_weights_gib = streaming_prefix_weights_gib if cfg.prefix_streaming else prefix_resident_gib
-    phase_a_peak_gib = (
-        phase_a_weights_gib
-        + (phase_a_activation_bytes + phase_a_torch_gdp_bytes) / (1024**3)
-        + cuda_overhead_gib
-    )
     checkpoint_inputs_bytes = math.ceil(num_suffix_layers / effective_group) * batch_tokens * DORY2_ARCH["hidden_size"] * bytes_per_weight
     # Multiplicador estático conservador: cobre projeções/estados intermediários do mixer
     # e temporários de backward por camada recomputada, sem pretender modelar workspaces de driver.
@@ -1507,14 +1502,31 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
         torch_gdp_state_bytes = 0
     activation_bytes = checkpoint_inputs_bytes + recompute_working_bytes + ce_chunk_bytes + torch_gdp_state_bytes
     activation_gib = activation_bytes / (1024**3)
-    phase_b_peak_gib = suffix_weights_gib + optim_gib + activation_gib + cuda_overhead_gib
     ram_model_gib = DORY2_BF16_WEIGHT_GIB * scale
-    fits_a = phase_a_peak_gib < cfg.vram_gb - 0.45
-    fits_b = phase_b_peak_gib < cfg.vram_gb - 0.45
+    uses_cuda = cfg.device.startswith("cuda")
+    if uses_cuda:
+        phase_a_peak_gib = (
+            phase_a_weights_gib
+            + (phase_a_activation_bytes + phase_a_torch_gdp_bytes) / (1024**3)
+            + cuda_overhead_gib
+        )
+        phase_b_peak_gib = suffix_weights_gib + optim_gib + activation_gib + cuda_overhead_gib
+        fits_a = phase_a_peak_gib < cfg.vram_gb - 0.45
+        fits_b = phase_b_peak_gib < cfg.vram_gb - 0.45
+        cpu_working_gib = 0.0
+    else:
+        # Em --device cpu não há alocação em VRAM; os temporários/estados residem na RAM host.
+        phase_a_peak_gib = 0.0
+        phase_b_peak_gib = 0.0
+        fits_a = True
+        fits_b = True
+        cpu_working_a_gib = (phase_a_activation_bytes + phase_a_torch_gdp_bytes) / (1024**3) if mode != "phase_b" else 0.0
+        cpu_working_b_gib = (optim_gib + activation_gib) if mode != "phase_a" else 0.0
+        cpu_working_gib = max(cpu_working_a_gib, cpu_working_b_gib)
     # O cache completo fica em SSD; somente o microbatch corrente é materializado na RAM.
     # Nos modos que carregam o prefixo (all/phase_a), load_file de um shard safetensors soma ~4,1 GiB temporários.
     shard_load_peak_gib = 4.1 if mode != "phase_b" else 0.0
-    required_ram_gib = ram_model_gib + cache_resident_gib + 4.0 + shard_load_peak_gib
+    required_ram_gib = ram_model_gib + cache_resident_gib + 4.0 + shard_load_peak_gib + cpu_working_gib
     visible_ram_gib = detect_visible_ram_gib()
     wsl2_detected = is_wsl2()
     # Em execução real (--execute), respeitar o teto de RAM efetivamente visível no SO/WSL2
