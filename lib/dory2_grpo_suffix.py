@@ -326,8 +326,6 @@ def encode_rows_for_cache(
             raise GrpoSuffixValidationError(
                 "rollout truncado rejeitado: terminador/EOS adicionado na codificação não prova tokens da política geradora"
             )
-        if row.get("empty") and str(row.get("completion") or "").strip():
-            raise GrpoSuffixValidationError("campo empty=true incompatível com completion não vazia")
         if not row.get("has_trainable_completion") or int(row.get("completion_tokens") or 0) == 0:
             zero_token += 1
             continue

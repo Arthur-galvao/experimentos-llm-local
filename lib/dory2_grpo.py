@@ -346,7 +346,11 @@ def build_grpo_dataset(
         canonical_reasoning, canonical_content = canonical_completion_parts(reasoning_raw, content_raw)
 
         is_empty = bool(row.get("empty"))
-        passed = bool(row.get("passed")) and not is_empty
+        passed_raw = bool(row.get("passed"))
+        has_final_answer = bool(canonical_content.strip())
+        if passed_raw and (is_empty or not has_final_answer):
+            raise ValueError(f"task_id={task_id} seed={seed}: rollout aprovado sem resposta final não vazia.")
+        passed = passed_raw
         if "completion_tokens" not in row or row.get("completion_tokens") is None:
             raise ValueError(f"task_id={task_id} seed={seed}: completion_tokens ausente.")
         raw_comp_tokens = row.get("completion_tokens")
@@ -375,28 +379,16 @@ def build_grpo_dataset(
             parts_error = completion_parts_rejection(canonical_reasoning, canonical_content)
             if parts_error is not None:
                 raise ValueError(f"task_id={task_id} seed={seed}: completion inválida ({parts_error}).")
-            if not passed and not canonical_reasoning.strip() and canonical_content == "":
-                completion = ""
-                parsed_content = ""
-            else:
-                completion = format_dory2_completion(canonical_reasoning, canonical_content)
-                parsed_content = canonical_content
+            completion = format_dory2_completion(canonical_reasoning, canonical_content)
+            parsed_content = canonical_content
 
-        if not passed and not canonical_reasoning.strip() and parsed_content == "":
-            completion = ""
-
-        if passed and (not completion.strip() or not parsed_content.strip()):
-            raise ValueError(f"task_id={task_id} seed={seed}: rollout aprovado com completion ou content vazio.")
-        if completion_tokens == 0 and completion.strip():
+        has_generated_text = bool(canonical_reasoning or canonical_content)
+        if completion_tokens == 0 and has_generated_text:
             raise ValueError(
-                f"task_id={task_id} seed={seed}: completion_tokens=0 incompatível com completion não vazia."
-            )
-        if completion_tokens > 0 and not completion.strip():
-            raise ValueError(
-                f"task_id={task_id} seed={seed}: completion_tokens>0 incompatível com completion vazia."
+                f"task_id={task_id} seed={seed}: completion_tokens=0 incompatível com texto de completion presente."
             )
 
-        has_trainable_completion = bool(completion) and completion_tokens > 0
+        has_trainable_completion = has_final_answer and completion_tokens > 0
 
         old_lp = validate_recorded_logprobs(row.get("old_logprobs"), task_id=task_id, seed=seed)
         cache_key_raw = row.get("cache_key") or row.get("rollout_key")
