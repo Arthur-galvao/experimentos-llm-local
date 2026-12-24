@@ -476,3 +476,18 @@ def test_score_predictions_refuses_zero_test_official_task(tmp_path: Path) -> No
     with pytest.raises(LCBIntegrityError, match="zero valid tests"):
         score_predictions_jsonl(tasks_path, preds_path, out_path)
     assert not out_path.exists()
+
+
+
+def test_export_validation_failure_preserves_previous_tasks_file(tmp_path: Path) -> None:
+    out = tmp_path / "tasks.jsonl"
+    previous = '{"task_id":"previous","prompt":"keep"}\n'
+    out.write_text(previous, encoding="utf-8")
+
+    def invalid_tasks() -> Any:
+        yield {"task_id": "partial", "prompt": "must not be written"}
+        raise LCBIntegrityError("corrupt task")
+
+    with pytest.raises(LCBIntegrityError, match="corrupt task"):
+        export_tasks_jsonl(invalid_tasks(), out)
+    assert out.read_text(encoding="utf-8") == previous

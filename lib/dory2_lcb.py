@@ -407,12 +407,13 @@ def score(
 
 
 def export_tasks_jsonl(tasks: Iterable[dict[str, Any]], output_path: str | Path) -> int:
-    """Write tasks to a JSONL file (`{task_id, prompt, ...}` per line). Returns count written."""
+    """Write tasks to JSONL only after validating the complete task iterator."""
+    task_list = list(tasks)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with out.open("w", encoding="utf-8") as fh:
-        for task in tasks:
+        for task in task_list:
             fh.write(json.dumps(task, ensure_ascii=False) + "\n")
             count += 1
     return count
