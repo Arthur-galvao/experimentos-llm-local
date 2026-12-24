@@ -593,6 +593,29 @@ def test_cli_restricted_metadata_parser_and_validation(tmp_path: Path) -> None:
         cli._extra_meta_from_args(bad_hash)
 
 
+def test_manual_jsonl_with_declared_source_resumes_inside_matrix_directory(tmp_path: Path) -> None:
+    tasks = [
+        {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},
+    ]
+    out_path = tmp_path / "manual-extra.jsonl"
+    (tmp_path / "run.json").write_text(json.dumps({
+        "git_sha": "abc1234",
+        "gguf_sha256": "a" * 64,
+        "context": 4096,
+        "gpu_layers": 24,
+        "cache_type_k": "f16",
+        "cache_type_v": "f16",
+    }), encoding="utf-8")
+    cfg = EvalConfig(benchmark="custom_v4", max_retries=0)
+    gen = lambda prompt, **kw: _fake_resp("```python\ndef f():\n    return 1\n```")
+    manual_meta = {"loops_source": "manual_cli", "kv_mode_source": "manual_cli"}
+
+    first = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=manual_meta)
+    assert first["newly_evaluated"] == 1
+    resumed = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=manual_meta)
+    assert resumed["resumed"] == 1 and resumed["newly_evaluated"] == 0
+
+
 def test_legacy_matrix_jsonl_uses_manifest_and_rejects_manual_mixture(tmp_path: Path) -> None:
     tasks = [
         {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},

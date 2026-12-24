@@ -323,6 +323,8 @@ def _validate_existing_record(
         if name in obj and obj[name] != getattr(config, name):
             raise ResumeIntegrityError(f"{path}:{lineno}: {name} incompatível na retomada")
     extra_meta = extra_meta or {}
+    declared_source = "loops_source" in obj or "kv_mode_source" in obj
+    effective_legacy_matrix_meta = None if declared_source else legacy_matrix_meta
     missing_provenance = sorted(
         key for key in PROVENANCE_EXTRA_META_KEYS
         if key in obj and key not in extra_meta
@@ -332,9 +334,9 @@ def _validate_existing_record(
             f"{path}:{lineno}: metadados de procedência obrigatórios omitidos na retomada: "
             f"{missing_provenance}"
         )
-    if legacy_matrix_meta:
+    if effective_legacy_matrix_meta:
         omitted_legacy = sorted(
-            key for key, value in legacy_matrix_meta.items()
+            key for key, value in effective_legacy_matrix_meta.items()
             if value is not None and key not in extra_meta
         )
         if omitted_legacy:
@@ -344,8 +346,8 @@ def _validate_existing_record(
             )
     for key, expected in extra_meta.items():
         if obj.get(key) != expected:
-            if key not in obj and legacy_matrix_meta is not None:
-                if legacy_matrix_meta.get(key) != expected:
+            if key not in obj and effective_legacy_matrix_meta is not None:
+                if effective_legacy_matrix_meta.get(key) != expected:
                     raise ResumeIntegrityError(f"{path}:{lineno}: {key} incompatível com manifesto legado")
                 continue
             if key in LEGACY_MANUAL_SOURCE_KEYS and expected == "manual_cli" and key not in obj:
