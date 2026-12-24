@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -15,6 +16,8 @@ from lib.dory2_compress import (
     C8_DROP,
     compress_states,
     evaluate_samples,
+    load_jsonl_samples,
+    load_npy_sample,
     parse_ratio_or_fraction,
     permute_sample,
     synthetic_cot_sample,
@@ -93,6 +96,44 @@ def test_grouped_mean_interval_realized_ratio_and_uniform_baseline() -> None:
     assert cells[(C0_FULL, "low", 6)]["recovery"] == pytest.approx(1.0)
     assert cells[(C8_DROP, "low", 6)]["recovery"] == pytest.approx(0.0)
     assert cells[("greedy_cosine_mass", "low", 6)]["positions_monotonic_all"] is True
+
+
+def test_reasoning_jsonl_and_uniform_cancellation_fallback(tmp_path: Path) -> None:
+    inp = tmp_path / "rows.jsonl"
+    inp.write_text(json.dumps({"reasoning": "alpha beta gamma delta"}) + "\n", encoding="utf-8")
+    rows = load_jsonl_samples(inp, dim=4, seed=2)
+    assert len(rows) == 1 and rows[0]["vec"].shape == (4, 4)
+
+    v = np.array([1.0, -2.0, 3.0])
+    packed = compress_states(np.stack([v, -v]), 1, "uniform_preserved")
+    target_rms = float(np.sqrt(np.mean(v * v)))
+    assert np.allclose(packed["vec"][0], v)
+    assert float(np.sqrt(np.mean(packed["vec"][0] ** 2))) == pytest.approx(target_rms)
+    assert np.linalg.norm(packed["vec"][0]) > 0.0
+
+
+def test_npy_input_validation_and_pickle_rejection(tmp_path: Path) -> None:
+    x = np.arange(12, dtype=np.float64).reshape(4, 3) + 0.5
+    valid = tmp_path / "states.npy"
+    np.save(valid, x)
+    loaded = load_npy_sample(valid, seed=9)
+    assert len(loaded) == 1 and np.array_equal(loaded[0]["vec"], x)
+    assert loaded[0]["regime"] == "npy" and loaded[0]["length"] == 4
+
+    object_path = tmp_path / "object.npy"
+    np.save(object_path, np.array([{"x": 1}], dtype=object), allow_pickle=True)
+    with pytest.raises(ValueError, match="invalid .npy"):
+        load_npy_sample(object_path)
+    bad_shape = tmp_path / "bad_shape.npy"
+    np.save(bad_shape, np.ones(3))
+    with pytest.raises(ValueError, match="finite real 2D"):
+        load_npy_sample(bad_shape)
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "scripts.dory2_compress", "--dry-run", "--input", str(valid)],
+        check=True, capture_output=True, text=True,
+    )
+    assert json.loads(proc.stdout)["paired_sample_units"] == 1
 
 
 def test_cli_dry_run_validates_grid_without_running_battery() -> None:
