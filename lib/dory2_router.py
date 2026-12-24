@@ -659,6 +659,7 @@ def simulate_cascade(
             "empty": bool(chosen_rec.get("empty", False)),
             "model": str(chosen_rec.get("model", DORY2_MODEL_ID)),
             "loops": final_loops,
+            "per_request_loops": True,
             "kv_mode": str(chosen_rec.get("kv_mode", "per_loop")),
             "calls_made": calls_made,
             "discarded_calls": discarded_calls,
@@ -671,6 +672,23 @@ def simulate_cascade(
             "escalated": chosen_stage_idx > 0,
             "escalation_trace": escalation_trace,
         }
+        for _meta_key in (
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "protocol",
+            "eval_protocol",
+            "protocol_version",
+            "dataset_version",
+            "harness",
+            "protocol_id",
+            "task_sha256",
+            "thinking",
+            "shard_index",
+            "num_shards",
+        ):
+            if _meta_key in chosen_rec and chosen_rec[_meta_key] is not None:
+                decision_row[_meta_key] = chosen_rec[_meta_key]
         decisions_out.append(decision_row)
         per_seed_buckets.setdefault(seed, []).append(decision_row)
 

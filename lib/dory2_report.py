@@ -333,7 +333,14 @@ def _validate_arm_benchmark_consistency(
 
         for key in keys:
             rec = arm_map[key]
-            cfg = (rec.model, rec.loops, rec.kv_mode, rec.thinking, rec.generation_config)
+            per_req_loops = bool(rec.generation_config[3]) if len(rec.generation_config) > 3 else False
+            cfg = (
+                rec.model,
+                None if per_req_loops else rec.loops,
+                rec.kv_mode,
+                rec.thinking,
+                rec.generation_config,
+            )
             if expected_cfg is None:
                 expected_cfg = cfg
             elif cfg != expected_cfg:

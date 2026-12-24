@@ -494,3 +494,37 @@ class TestCliEndToEnd:
         payload = json.loads(proc.stdout)
         assert payload["stages"] == [1, 2, 4]
         assert payload["cascade"]["early_exit_rate"] == pytest.approx(1.0)
+
+    def test_cascade_decisions_compatible_with_dory2_report(self, tmp_path: Path) -> None:
+        from lib.dory2_report import build_report_from_files
+
+        good = "<think>ok</think>\n```python\ndef f():\n    return 1\n```"
+        bad = "<think>broken</think>\n```python\ndef f(:\n    pass\n```"
+        meta = {
+            "max_tokens": 2048,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "thinking": True,
+            "task_sha256": "abc123",
+        }
+        k1 = [
+            _make_record(task_id="t1", seed=42, loops=1, passed=True, content=good, extra=meta),
+            _make_record(task_id="t2", seed=42, loops=1, passed=False, content=bad, extra=meta),
+        ]
+        k2 = [
+            _make_record(task_id="t1", seed=42, loops=2, passed=True, content=good, extra=meta),
+            _make_record(task_id="t2", seed=42, loops=2, passed=True, content=good, extra=meta),
+        ]
+        rep = router.simulate_cascade([k1, k2], router.POLICY_PRESETS["syntax_guard"])
+        fixed_path = tmp_path / "k2.jsonl"
+        casc_path = tmp_path / "cascade.jsonl"
+        _write_jsonl(fixed_path, k2)
+        _write_jsonl(casc_path, rep["decisions"])
+
+        cand_arm = rep["decisions"][0]["arm"]
+        report = build_report_from_files(
+            [fixed_path, casc_path], baseline=k2[0]["arm"], candidate=cand_arm, n_boot=100
+        )
+        sec = report["by_benchmark"][k2[0]["benchmark"]]
+        assert sec["paired"]["n_pairs"] == 2
+        assert sec["candidate_summary"]["loops_observed"] == [1, 2]
