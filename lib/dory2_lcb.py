@@ -31,6 +31,11 @@ LCB_SYSTEM_MESSAGE: str = _evals.LCB_SYSTEM_MESSAGE
 LCB_SCHEMA_VERSION: int = _evals.LCB_SCHEMA_VERSION
 
 DORY2_OFFICIAL_MODEL: str = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
+
+
+class LCBIntegrityError(ValueError):
+    """LiveCodeBench input is corrupt, incomplete, or unsafe for official evaluation."""
+
 # Official NVIDIA README scores on LiveCodeBench v6 by recurrent loop count K (sha d6a003a079).
 DORY2_OFFICIAL_LCB_V6_SCORES: dict[int, float] = {
     1: 57.8,
@@ -51,44 +56,93 @@ def _restricted_pickle_loads(data: bytes) -> Any:
     return _RestrictedLCBUnpickler(io.BytesIO(data)).load()
 
 
-def _normalize_lcb_cases(parsed: Any) -> list[dict[str, str]]:
-    if isinstance(parsed, (str, bytes)):
-        parsed = json.loads(parsed)
+def _normalize_lcb_cases(
+    parsed: Any,
+    *,
+    strict: bool = False,
+    field_name: str = "test_cases",
+) -> list[dict[str, str]]:
+    if isinstance(parsed, bytes):
+        try:
+            parsed = parsed.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if strict:
+                raise LCBIntegrityError(f"{field_name}: payload bytes are not valid UTF-8") from exc
+            return []
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise LCBIntegrityError(f"{field_name}: embedded JSON is malformed") from exc
+            return []
     if not isinstance(parsed, list):
+        if strict:
+            raise LCBIntegrityError(f"{field_name}: expected list[dict] test payload, got {type(parsed).__name__}")
         return []
-    return [
-        {"input": str(tc.get("input", "")), "output": str(tc.get("output", ""))}
-        for tc in parsed
-        if isinstance(tc, dict)
-    ]
+
+    out: list[dict[str, str]] = []
+    for idx, tc in enumerate(parsed):
+        if not isinstance(tc, dict) or "input" not in tc or "output" not in tc:
+            if strict:
+                raise LCBIntegrityError(f"{field_name}[{idx}]: expected object with input/output")
+            continue
+        inp, expected = tc.get("input"), tc.get("output")
+        if strict and (not isinstance(inp, str) or not isinstance(expected, str)):
+            raise LCBIntegrityError(f"{field_name}[{idx}]: input/output must be strings")
+        out.append({"input": str(inp), "output": str(expected)})
+    return out
 
 
-def _decode_lcb_test_cases_restricted(raw_field: Any) -> list[dict[str, str]]:
-    """Decode official LCB test fields without ever loading pickle globals/classes."""
-    if not raw_field:
+def _decode_error(strict: bool, message: str, exc: Exception | None = None) -> list[dict[str, str]]:
+    if strict:
+        raise LCBIntegrityError(message) from exc
+    return []
+
+
+def _decode_lcb_test_cases_restricted(
+    raw_field: Any,
+    *,
+    strict: bool = False,
+    field_name: str = "test_cases",
+) -> list[dict[str, str]]:
+    """Decode official LCB test fields without ever loading pickle globals/classes.
+
+    With ``strict=True`` (used by the official task pipeline), a non-empty corrupt
+    payload raises `LCBIntegrityError` instead of silently becoming zero tests.
+    The permissive default is kept only for direct forensic inspection of data.
+    """
+    if raw_field is None or raw_field == "":
         return []
     if isinstance(raw_field, list):
-        return _normalize_lcb_cases(raw_field)
+        return _normalize_lcb_cases(raw_field, strict=strict, field_name=field_name)
     if not isinstance(raw_field, str):
-        return []
+        return _decode_error(strict, f"{field_name}: expected string/list payload, got {type(raw_field).__name__}")
 
     text = raw_field.strip()
     if not text:
         return []
     try:
-        return _normalize_lcb_cases(json.loads(text))
-    except Exception:
+        parsed_json = json.loads(text)
+    except json.JSONDecodeError:
         pass
+    else:
+        return _normalize_lcb_cases(parsed_json, strict=strict, field_name=field_name)
 
     try:
         decompressed = zlib.decompress(base64.b64decode(text.encode("utf-8")))
-        try:
-            parsed: Any = json.loads(decompressed.decode("utf-8"))
-        except Exception:
-            parsed = _restricted_pickle_loads(decompressed)
-        return _normalize_lcb_cases(parsed)
+    except Exception as exc:
+        return _decode_error(strict, f"{field_name}: corrupt base64/zlib payload", exc)
+
+    parsed: Any
+    try:
+        parsed = json.loads(decompressed.decode("utf-8"))
     except Exception:
-        return []
+        try:
+            parsed = _restricted_pickle_loads(decompressed)
+        except Exception as exc:
+            return _decode_error(strict, f"{field_name}: corrupt or unsupported pickle/JSON payload", exc)
+    return _normalize_lcb_cases(parsed, strict=strict, field_name=field_name)
 
 
 def _load_lcb_v6_dataset_restricted(version_tag: str = DEFAULT_VERSION_TAG) -> list[dict[str, Any]]:
@@ -97,8 +151,10 @@ def _load_lcb_v6_dataset_restricted(version_tag: str = DEFAULT_VERSION_TAG) -> l
     for row in _evals._iter_lcb_rows(version_tag):
         q_id = str(row.get("question_id") or row.get("id") or len(items))
         all_tests = _decode_lcb_test_cases_restricted(
-            row.get("public_test_cases")
-        ) + _decode_lcb_test_cases_restricted(row.get("private_test_cases"))
+            row.get("public_test_cases"), strict=True, field_name=f"{q_id}.public_test_cases"
+        ) + _decode_lcb_test_cases_restricted(
+            row.get("private_test_cases"), strict=True, field_name=f"{q_id}.private_test_cases"
+        )
         items.append(
             {
                 "question_id": q_id,
@@ -115,17 +171,24 @@ def _load_lcb_v6_dataset_restricted(version_tag: str = DEFAULT_VERSION_TAG) -> l
     return items
 
 
-def _quick_cache_is_current(path: str | Path) -> bool:
+def _quick_cache_is_current(path: str | Path, expected_n: int = DEFAULT_QUICK_SIZE) -> bool:
     try:
         cached = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception:
         return False
-    if not isinstance(cached, list):
+    if not isinstance(cached, list) or len(cached) < expected_n:
         return False
-    return not any(
-        isinstance(it, dict) and "io_examples" in it and it.get("lcb_schema") != LCB_SCHEMA_VERSION
-        for it in cached
-    )
+    for item in cached:
+        if not isinstance(item, dict):
+            return False
+        if "io_examples" in item and item.get("lcb_schema") != LCB_SCHEMA_VERSION:
+            return False
+        try:
+            if not _extract_io_examples(item):
+                return False
+        except LCBIntegrityError:
+            return False
+    return True
 
 
 def benchmark_name(split: str) -> str:
@@ -136,11 +199,18 @@ def benchmark_name(split: str) -> str:
 
 
 def _extract_io_examples(item: dict[str, Any]) -> list[dict[str, str]]:
-    """Return normalized IO test cases from either a preprocessed or raw LCB dict."""
+    """Return normalized IO test cases, failing closed on corrupt official evidence."""
+    qid = str(item.get("task_id") or item.get("question_id") or item.get("id") or "<unknown>")
     if "io_examples" in item and item["io_examples"] is not None:
-        return _decode_lcb_test_cases_restricted(item["io_examples"])
-    pub = _decode_lcb_test_cases_restricted(item.get("public_test_cases"))
-    priv = _decode_lcb_test_cases_restricted(item.get("private_test_cases"))
+        return _decode_lcb_test_cases_restricted(
+            item["io_examples"], strict=True, field_name=f"{qid}.io_examples"
+        )
+    pub = _decode_lcb_test_cases_restricted(
+        item.get("public_test_cases"), strict=True, field_name=f"{qid}.public_test_cases"
+    )
+    priv = _decode_lcb_test_cases_restricted(
+        item.get("private_test_cases"), strict=True, field_name=f"{qid}.private_test_cases"
+    )
     return pub + priv
 
 
@@ -227,7 +297,7 @@ def iter_tasks(
 
     if split == "quick":
         items_for_split = preloaded_items
-        if items_for_split is None and (force_rebuild or not _quick_cache_is_current(quick_path)):
+        if items_for_split is None and (force_rebuild or not _quick_cache_is_current(quick_path, n_quick)):
             items_for_split = _load_lcb_v6_dataset_restricted(version_tag=version_tag)
         raw_items = _evals.build_lcb_quick_split(
             output_path=quick_path,
@@ -238,6 +308,10 @@ def iter_tasks(
             # is supplied. Either way `build_lcb_quick_split` never falls back to its unsafe loader.
             preloaded_items=items_for_split if items_for_split is not None else [],
         )
+        if len(raw_items) < n_quick:
+            raise LCBIntegrityError(
+                f"LCB quick split is incomplete: {len(raw_items)} < canonical n_quick={n_quick}"
+            )
         if len(raw_items) > n_quick:
             raw_items = raw_items[:n_quick]
     else:
@@ -259,7 +333,9 @@ def iter_tasks(
         if diff_filter is not None and task["difficulty"].strip().lower() != diff_filter:
             continue
         if require_tests and task["n_tests"] == 0:
-            continue
+            raise LCBIntegrityError(
+                f"LCB task {task['task_id']!r} has zero valid tests; refusing official evaluation evidence"
+            )
         yield task
         yielded += 1
         if limit is not None and yielded >= limit:
@@ -290,6 +366,10 @@ def score_detailed(
 ) -> SandboxResult:
     """Grade `content` against all tests of `task` in `lib.sandbox` and return `SandboxResult`."""
     io_examples = _extract_io_examples(task)
+    if not io_examples:
+        raise LCBIntegrityError(
+            f"LCB task {task.get('task_id', '<unknown>')!r} has zero valid tests; refusing official scoring"
+        )
     fn_name = _extract_fn_name(task)
     sb_cfg = task.get("sandbox_kwargs") or {}
     eff_timeout = float(timeout_s if timeout_s is not None else sb_cfg.get("timeout_s", DEFAULT_TIMEOUT_S))
@@ -407,6 +487,11 @@ def score_predictions_jsonl(
     `reasoning_tokens`, `elapsed_s`, `truncated`) override CLI/default values when present.
     """
     tasks = load_jsonl(tasks_path)
+    for task in tasks:
+        if not _extract_io_examples(task):
+            raise LCBIntegrityError(
+                f"LCB task {task.get('task_id', '<unknown>')!r} has zero valid tests; refusing to emit official results"
+            )
     preds_by_id: dict[str, dict[str, Any]] = {}
     for row in load_jsonl(predictions_path):
         tid = str(row.get("task_id", ""))

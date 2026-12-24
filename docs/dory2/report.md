@@ -34,6 +34,7 @@ Um registro JSON por linha e por tarefa:
 
 - `reasoning_tokens` aceita `int >= 0` ou `null` (desconhecido).
 - Campos opcionais de protocolo (`protocol`, `eval_protocol`, `protocol_version`, `dataset_version`, `harness`) são usados para impedir mistura de protocolos.
+- Metadados de topo opcionais (`host`, `gguf_sha256`, `ctx_size`, `gpu_layers`, `cache_type_k`, `cache_type_v`, `shard_index`, `num_shards`) e marcadores de evidência (`synthetic`, `pilot_only`, `dry_run`/`dry-run`, `demo`) entram no hash canônico da linha/relatório.
 
 ## Uso via CLI
 
@@ -61,7 +62,10 @@ Opções úteis:
 1. **Pareamento estrito**: chave `(benchmark, task_id, seed)`. Pares faltantes em `--baseline` ou `--candidate` são rejeitados (`MissingPairError`, código de saída `2`).
 2. **Sem duplicatas**: chaves `(arm, benchmark, task_id, seed)` duplicadas no mesmo arquivo ou entre arquivos são rejeitadas (`DuplicateKeyError`).
 3. **Sem mistura de protocolos**: baseline e candidate precisam ter o mesmo protocolo em cada par e dentro de cada benchmark (`ProtocolMismatchError`).
-4. **Zeros e desconhecidos**: divisões por zero (ex.: `0` acertos em `completion_tokens_per_pass` e `seconds_per_pass`, ou `0` tokens/segundos no baseline em razões) e campos ausentes/`null` (`reasoning_tokens: null`) retornam `null` no JSON (nunca `NaN`/`Infinity`).
+4. **Controles de runtime pareados**: quando presentes, `host` (alias anonimizado), `gguf_sha256`, `ctx_size`, `gpu_layers`, `shard_index` e `num_shards` precisam existir nos dois lados do par e ter o mesmo valor; presença assimétrica ou divergência é rejeitada. Assim shards invertidos não contaminam latência. `cache_type_k`/`cache_type_v` precisam ser constantes dentro de cada `(arm, host)`, permitindo diferenças legítimas entre máquinas distintas.
+5. **Resumo de evidência por seed**: `by_benchmark[*].seed_coverage` expõe contagens e hashes dos `task_id` por seed. Seeds complementares que só completam a suíte na união ficam `consistent_task_set_across_seeds=false` e não devem ser tratados como evidência oficial completa.
+6. **Hash de evidência**: `evidence_sha256` cobre todas as linhas de entrada em JSON canônico, incluindo flags `synthetic`, `pilot_only`, `dry_run`/`dry-run`, `demo` e telemetria de runtime; alterar uma linha sem mudar o total de registros muda o hash.
+7. **Zeros e desconhecidos**: divisões por zero (ex.: `0` acertos em `completion_tokens_per_pass` e `seconds_per_pass`, ou `0` tokens/segundos no baseline em razões) e campos ausentes/`null` (`reasoning_tokens: null`) retornam `null` no JSON (nunca `NaN`/`Infinity`).
 
 ## Métricas exportadas no JSON
 

@@ -19,8 +19,9 @@ De acordo com o card oficial de `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16` (`
 | `full` | `lcb_v6_full` | Todos os problemas de `release_v6` (`test.jsonl` a `test6.jsonl`) | Cache do Hugging Face Hub |
 
 Detalhes de correção:
-- **Todos os testes:** concatena testes públicos e privados (decodificando `base64 -> zlib -> pickle -> JSON`), sem truncar o número de casos.
+- **Todos os testes:** concatena testes públicos e privados (decodificando `base64 -> zlib -> pickle -> JSON`), sem truncar o número de casos. Payload corrompido, malformado ou sem testes válidos falha fechado com `LCBIntegrityError` no pipeline oficial; não vira avaliação oficial com lista vazia nem com selo de protocolo completo.
 - **Dois modos de execução:** `stdin/stdout` (`fn_name=None`) e funcional/LeetCode (`fn_name` extraído de `metadata.func_name`).
+- **Pickle restrito:** a decodificação nunca resolve classes/globals de pickle; somente estruturas simples de dados são aceitas. Pickles com `GLOBAL`/`REDUCE` são rejeitados antes de executar código.
 - **Sandbox isolada (`lib.sandbox.check_solution`):** timeout de `6.0 s` por teste, `RLIMIT_AS` de `4096 MB`, ambiente limpo sem variáveis de segredo e proteção anti-forja.
 - **Tratamento de `<think>...</think>`:** somente o texto após o último `</think>` é avaliado; CoT truncada (com `<think>` sem `</think>`) conta como resposta vazia e falha (`EmptyCode`).
 
@@ -64,4 +65,5 @@ Para testes offline sem baixar do Hugging Face Hub, passe `--source-jsonl caminh
 
 - O download inicial de `release_v6` requer `huggingface_hub` instalado e acesso ao dataset `livecodebench/code_generation_lite` (ou um arquivo local via `--source-jsonl`).
 - Este módulo realiza apenas seleção de tarefas e avaliação em CPU na sandbox; inferência e provisão de GPU ficam a cargo do runner central e do servidor vLLM/llama.cpp.
+- O cache quick é revalidado por schema, quantidade canônica e presença de testes decodificáveis; cache inválido/incompleto é descartado e recriado a partir da fonte restrita.
 - `RLIMIT_AS` atua apenas em sistemas POSIX (Linux); em Windows vale o timeout de processo.

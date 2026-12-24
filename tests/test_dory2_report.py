@@ -18,12 +18,15 @@ from lib.dory2_report import (
     ReportValidationError,
     build_report,
     build_report_from_files,
+    compute_evidence_digest,
     compute_pareto,
     dumps_report_json,
     mcnemar_test,
     paired_bootstrap_ci,
     parse_record,
+    seed_coverage_summary,
     summarize_arm,
+    summarize_evidence_flags,
 )
 
 
@@ -550,3 +553,79 @@ def test_shard_coverage_both_arms() -> None:
         parse_record(_row("t1", arm="b", shard_index=2, num_shards=2))
     with pytest.raises(ReportValidationError):
         parse_record(_row("t1", arm="b", shard_index=0))
+
+
+
+@pytest.mark.parametrize(
+    ("field", "base_value", "cand_value"),
+    [
+        ("host", "pc-a", "pc-b"),
+        ("host", "pc-a", None),
+        ("gguf_sha256", "a" * 64, "b" * 64),
+        ("gguf_sha256", "a" * 64, None),
+        ("ctx_size", 8192, 4096),
+        ("ctx_size", 8192, None),
+        ("gpu_layers", 32, 24),
+        ("gpu_layers", 32, None),
+    ],
+)
+def test_pairwise_runtime_controls_match_and_presence(field: str, base_value: Any, cand_value: Any) -> None:
+    rows = [
+        parse_record(_row("t1", arm="b", **{field: base_value})),
+        parse_record(_row("t1", arm="c", **{field: cand_value})),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(rows, baseline="b", candidate="c", n_boot=20)
+
+
+def test_pairwise_shard_index_must_match_between_arms() -> None:
+    rows = [
+        parse_record(_row("t1", arm="b", shard_index=0, num_shards=1)),
+        parse_record(_row("t1", arm="c", shard_index=1, num_shards=2)),
+    ]
+    with pytest.raises(MissingPairError):
+        build_report(rows, baseline="b", candidate="c", n_boot=20)
+
+
+def test_cache_types_constant_within_arm_and_host_but_may_differ_by_host() -> None:
+    inconsistent = [
+        parse_record(_row("t1", arm="b", host="pc-a", cache_type_k="k8", cache_type_v="v8")),
+        parse_record(_row("t2", arm="b", host="pc-a", cache_type_k="k4", cache_type_v="v8")),
+        parse_record(_row("t1", arm="c", host="pc-a", cache_type_k="k8", cache_type_v="v8")),
+        parse_record(_row("t2", arm="c", host="pc-a", cache_type_k="k4", cache_type_v="v8")),
+    ]
+    with pytest.raises(ProtocolMismatchError):
+        build_report(inconsistent, baseline="b", candidate="c", n_boot=20)
+
+    across_hosts = [
+        parse_record(_row("t1", arm="b", host="pc-a", cache_type_k="k8", cache_type_v="v8")),
+        parse_record(_row("t2", arm="b", host="pc-b", cache_type_k="k4", cache_type_v="v4")),
+        parse_record(_row("t1", arm="c", host="pc-a", cache_type_k="k8", cache_type_v="v8")),
+        parse_record(_row("t2", arm="c", host="pc-b", cache_type_k="k4", cache_type_v="v4")),
+    ]
+    rep = build_report(across_hosts, baseline="b", candidate="c", n_boot=20)
+    assert rep["overall"]["paired"]["n_pairs"] == 2
+
+
+def test_evidence_flags_and_digest_include_marker_fields() -> None:
+    clean = parse_record(_row("t1", arm="b", synthetic=False, pilot_only=False, dry_run=False, demo=False))
+    synthetic = parse_record(_row("t1", arm="b", synthetic=True, pilot_only=False, dry_run=False, demo=False))
+    flags = summarize_evidence_flags([clean, synthetic])
+    assert flags["totals"]["synthetic"] == 1
+    assert flags["promotion_eligible"] is False
+    assert compute_evidence_digest([clean]) != compute_evidence_digest([synthetic])
+
+
+def test_seed_coverage_detects_complementary_partial_seeds() -> None:
+    recs = [
+        parse_record(_row("t1", arm="b", seed=1)),
+        parse_record(_row("t1", arm="c", seed=1)),
+        parse_record(_row("t2", arm="b", seed=2)),
+        parse_record(_row("t2", arm="c", seed=2)),
+    ]
+    summary = seed_coverage_summary([rec for rec in recs if rec.arm == "b"])
+    assert summary["seeds"] == [1, 2]
+    assert summary["n_pairs_by_seed"] == {"1": 1, "2": 1}
+    assert summary["consistent_task_set_across_seeds"] is False
+    rep = build_report(recs, baseline="b", candidate="c", n_boot=20)
+    assert rep["by_benchmark"]["humaneval"]["seed_coverage"]["consistent_task_set_across_seeds"] is False

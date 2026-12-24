@@ -21,6 +21,7 @@ from lib.dory2_lcb import (
     DORY2_OFFICIAL_MODEL,
     LCB_PROTOCOL_ID,
     LCB_SYSTEM_MESSAGE,
+    LCBIntegrityError,
     _decode_lcb_test_cases_restricted,
     _restricted_pickle_loads,
     benchmark_name,
@@ -133,11 +134,16 @@ def test_iter_tasks_full_keeps_all_private_tests_and_filters() -> None:
     assert full_tasks[0]["n_tests"] == 21
     assert len(full_tasks[0]["io_examples"]) == 21
 
-    with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
+    rows_with_tests = rows[:3]
+    with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows_with_tests)):
         only_with_tests = list(iter_tasks("full", require_tests=True))
     assert [t["task_id"] for t in only_with_tests] == ["q_old", "q_mid", "q_new"]
 
     with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
+        with pytest.raises(LCBIntegrityError, match="zero valid tests"):
+            list(iter_tasks("full", require_tests=True))
+
+    with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows_with_tests)):
         only_easy = list(iter_tasks("full", difficulty="EASY", require_tests=True))
     assert [t["task_id"] for t in only_easy] == ["q_old"]
 
@@ -244,10 +250,9 @@ def test_score_stdin_functional_and_think_handling() -> None:
     assert score(func_task, good_func) is True
     assert score(func_task, "```python\nclass Solution:\n    def add(self, a, b):\n        return a - b\n```") is False
 
-    # Task without tests never passes
-    res_notests = score_detailed(notests_task, "```python\nprint(1)\n```")
-    assert res_notests.passed is False
-    assert res_notests.error_type == "NoTests"
+    # Task without tests cannot receive the official protocol verdict.
+    with pytest.raises(LCBIntegrityError, match="zero valid tests"):
+        score_detailed(notests_task, "```python\nprint(1)\n```")
 
 
 def test_score_raw_unpreprocessed_task_dict() -> None:
@@ -432,3 +437,36 @@ def test_score_predictions_jsonl_missing_prediction_marks_empty_and_failed(tmp_p
     rows = load_jsonl(out_jsonl)
     assert rows[0]["passed"] is False
     assert rows[0]["empty"] is True
+
+
+
+def test_strict_official_decode_rejects_corrupt_private_payload() -> None:
+    corrupt = base64.b64encode(zlib.compress(b"not-a-valid-pickle-or-json")).decode("ascii")
+    assert _decode_lcb_test_cases_restricted(corrupt) == []
+    with pytest.raises(LCBIntegrityError, match="corrupt or unsupported"):
+        _decode_lcb_test_cases_restricted(corrupt, strict=True, field_name="q.private_test_cases")
+
+    malformed_cases = json.dumps([{"input": "1\n"}])
+    with pytest.raises(LCBIntegrityError, match="input/output"):
+        _decode_lcb_test_cases_restricted(malformed_cases, strict=True)
+
+    rows = _sample_raw_rows()
+    rows[0]["private_test_cases"] = corrupt
+    with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
+        with pytest.raises(LCBIntegrityError, match="q_old.private_test_cases"):
+            list(iter_tasks("full", limit=1))
+
+
+def test_score_predictions_refuses_zero_test_official_task(tmp_path: Path) -> None:
+    task = build_task(_sample_raw_rows()[3], split="full")
+    tasks_path = tmp_path / "tasks.jsonl"
+    preds_path = tmp_path / "preds.jsonl"
+    out_path = tmp_path / "results.jsonl"
+    tasks_path.write_text(json.dumps(task) + "\n", encoding="utf-8")
+    preds_path.write_text(
+        json.dumps({"task_id": task["task_id"], "content": "```python\nprint(1)\n```"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(LCBIntegrityError, match="zero valid tests"):
+        score_predictions_jsonl(tasks_path, preds_path, out_path)
+    assert not out_path.exists()
