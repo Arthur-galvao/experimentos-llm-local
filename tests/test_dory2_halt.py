@@ -291,3 +291,148 @@ class TestRealisticTraceContract:
             assert proc.returncode != 0
             assert "non-empty test split" in proc.stderr
             assert not ckpt.exists()
+
+
+def _gain_correctness_traces(n_tasks: int = 12) -> list[dict]:
+    rows = []
+    for task in range(n_tasks):
+        for tok in range(5):
+            x = -1.0 + 0.45 * tok + 0.08 * (task % 3)
+            rows.append(
+                {
+                    "task_id": f"gain_task_{task}",
+                    "token_idx": tok,
+                    "features": [x, float(task % 2), float(tok) / 4.0],
+                    "label": int(x > 0.1),
+                    "correct_low": int(x > 0.65),
+                    "correct_high": int(x > -0.15),
+                    "passed": bool(int(x > 0.65)),
+                    "ground_truth": "double-oracle",
+                    "target_token": "double",
+                }
+            )
+    return rows
+
+
+class TestGainSupervisionOptIn:
+    def test_gain_target_validation_and_checkpoint_compatibility(self, tmp_path: Path) -> None:
+        rows = [
+            {"task_id": "t0", "features": [0.0], "correct_low": 0, "correct_high": 1},
+            {"task_id": "t1", "features": [0.1], "correct_low": 0, "correct_high": 1},
+            {"task_id": "t2", "features": [0.2], "correct_low": 1, "correct_high": 1},
+            {"task_id": "t3", "features": [0.3], "correct_low": 1, "correct_high": 0},
+            {"task_id": "t4", "features": [0.4], "correct_low": 0, "correct_high": 0},
+            {"task_id": "t5", "features": [0.5], "correct_low": 1, "correct_high": 1},
+        ]
+        # gain targets: 0,0,1,1,1,1; no `label` is required in opt-in gain mode.
+        head = halt.fit_halt_head(rows, epochs=3, supervision="gain")
+        assert head.supervision == "gain"
+        assert head.train_pos_rate == pytest.approx(4 / 6)
+
+        ckpt = tmp_path / "gain_head.json"
+        head.save(ckpt)
+        assert halt.HaltHead.load(ckpt).supervision == "gain"
+        legacy = json.loads(ckpt.read_text(encoding="utf-8"))
+        legacy.pop("supervision")
+        legacy_path = tmp_path / "legacy_head.json"
+        legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+        assert halt.HaltHead.load(legacy_path).supervision == "argmax"
+
+        invalid = [dict(r) for r in rows]
+        invalid[0]["correct_low"] = 0.9
+        with pytest.raises(ValueError, match="correct_low and correct_high"):
+            halt.fit_halt_head(invalid, epochs=1, supervision="gain")
+        missing = [dict(r) for r in rows]
+        del missing[0]["correct_high"]
+        with pytest.raises(ValueError, match="requires correct_low and correct_high"):
+            halt.fit_halt_head(missing, epochs=1, supervision="gain")
+
+        trace_path = tmp_path / "gain_traces.jsonl"
+        _write_jsonl(trace_path, rows)
+        assert len(halt.load_traces_jsonl(trace_path, supervision="gain")) == len(rows)
+        bad_path = tmp_path / "bad_gain_traces.jsonl"
+        bad_rows = [dict(r) for r in rows]
+        bad_rows[0]["correct_high"] = True
+        _write_jsonl(bad_path, bad_rows)
+        with pytest.raises(ValueError, match="correct_high must be 0 or 1"):
+            halt.load_traces_jsonl(bad_path, supervision="gain")
+
+    def test_test_correctness_does_not_leak_into_gain_fit_normalization_or_threshold(self) -> None:
+        rows = _gain_correctness_traces()
+
+        def fit_select(records: list[dict]) -> halt.HaltHead:
+            splits = halt.split_by_task(records, val_frac=0.25, test_frac=0.25, seed=23)
+            head = halt.fit_halt_head(splits["train"], epochs=60, supervision="gain")
+            head.threshold = halt.select_threshold(splits["val"], head, min_agreement=0.90)
+            return head
+
+        head_a = fit_select([dict(r) for r in rows])
+        test_ids = {r["task_id"] for r in halt.split_by_task(rows, val_frac=0.25, test_frac=0.25, seed=23)["test"]}
+        corrupted = []
+        for r in rows:
+            q = dict(r)
+            if q["task_id"] in test_ids:
+                q["correct_low"] = 1 - int(q["correct_low"])
+                q["correct_high"] = 1 - int(q["correct_high"])
+            corrupted.append(q)
+        head_b = fit_select(corrupted)
+        assert head_a.weights == head_b.weights
+        assert head_a.bias == head_b.bias
+        assert head_a.mean == head_b.mean
+        assert head_a.std == head_b.std
+        assert head_a.threshold == head_b.threshold
+
+        label_and_oracle_adversarial = []
+        for r in rows:
+            q = dict(r)
+            q["label"] = 1 - int(q["label"])
+            q["passed"] = bool(q["correct_low"])
+            q["ground_truth"] = str(q["correct_high"])
+            q["target_token"] = str(q["correct_low"])
+            label_and_oracle_adversarial.append(q)
+        head_c = fit_select(label_and_oracle_adversarial)
+        assert head_a.weights == head_c.weights
+        assert head_a.mean == head_c.mean
+        assert head_a.std == head_c.std
+        assert head_a.threshold == head_c.threshold
+
+    def test_real_accuracy_metrics_and_gain_capture_rate(self) -> None:
+        rows = [
+            {"task_id": "t0", "features": [1.0], "label": 1, "correct_low": 1, "correct_high": 1},
+            {"task_id": "t1", "features": [-1.0], "label": 0, "correct_low": 0, "correct_high": 1},
+            {"task_id": "t2", "features": [1.0], "label": 0, "correct_low": 0, "correct_high": 1},
+            {"task_id": "t3", "features": [-1.0], "label": 0, "correct_low": 1, "correct_high": 0},
+        ]
+        head = halt.HaltHead(
+            weights=[1.0], bias=0.0, mean=[0.0], std=[1.0], threshold=0.5, supervision="gain"
+        )
+        ev = halt.evaluate_head(rows, head)
+        assert ev["accuracy_low"] == pytest.approx(0.5)
+        assert ev["accuracy_high"] == pytest.approx(0.75)
+        assert ev["halt_accuracy"] == pytest.approx(0.5)
+        assert ev["accuracy_delta_vs_low"] == pytest.approx(0.0)
+        assert ev["accuracy_delta_vs_high"] == pytest.approx(-0.25)
+        assert ev["gain_capture_rate"] == pytest.approx(0.5)
+
+    def test_cli_demo_gain_dry_run(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, "-m", "scripts.dory2_halt", "--mode", "demo", "--supervision", "gain", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["supervision"] == "gain"
+        assert payload["eval_split"] == "test"
+        assert payload["calibration_split"] == "val"
+        for key in (
+            "accuracy_low",
+            "accuracy_high",
+            "halt_accuracy",
+            "accuracy_delta_vs_low",
+            "accuracy_delta_vs_high",
+            "gain_capture_rate",
+        ):
+            assert key in payload["eval"]
