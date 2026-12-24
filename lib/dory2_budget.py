@@ -91,13 +91,13 @@ CONV_CHANNELS = (
     + (LINEAR_NUM_HOUSEHOLDER + 1) * KEY_WIDTH
 )
 
-# NeMo's GDP implementation documents FP32 recurrent states of shape
-# [sequences, value_heads, key_dim, value_dim].  Convolution history is much smaller and is
-# included as a separate explicit hypothesis because its dtype is backend-dependent.
+# Em shan18/llama.cpp@c7a20095 (src/llama-model.cpp:3528-3529), tanto recurrent_type_k (conv_state)
+# quanto recurrent_type_v (ssm_state) são alocados em GGML_TYPE_F32 (4 bytes/elemento).
 GDP_RECURRENT_STATE_BYTES_PER_SEQUENCE = (
     LINEAR_NUM_VALUE_HEADS * LINEAR_KEY_HEAD_DIM * LINEAR_VALUE_HEAD_DIM * 4
 )
-GDP_CONV_STATE_BYTES_PER_SEQUENCE = CONV_CHANNELS * (LINEAR_CONV_KERNEL_DIM - 1) * 2
+GDP_CONV_STATE_BYTES_PER_SEQUENCE = CONV_CHANNELS * (LINEAR_CONV_KERNEL_DIM - 1) * 4
+MAX_GPU_LAYERS = NUM_HIDDEN_LAYERS + 1  # 52 camadas decoder + 1 unidade para lm_head (dev_output)
 
 MACHINE_PROFILES: dict[str, dict[str, Any]] = {
     "rtx4060-32gb": {
@@ -294,19 +294,35 @@ def gdp_state_slots(num_loops: int, kv_mode: str) -> int:
     return GDP_INPUT + GDP_OUTPUT + GDP_RECURRENT * num_loops
 
 
+def _validate_non_negative(value: float, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value < 0:
+        raise ValueError(f"{name} deve ser finito e >= 0")
+
+
+def _validate_positive(value: float, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value <= 0:
+        raise ValueError(f"{name} deve ser finito e > 0")
+
+
+def llama_gpu_layer_start(n_gpu_layers: int) -> int:
+    """Índice físico inicial na GPU segundo llama.cpp (i_gpu_start = max(52 + 1 - ngl, 0))."""
+    if isinstance(n_gpu_layers, bool) or not isinstance(n_gpu_layers, int) or not 0 <= n_gpu_layers <= MAX_GPU_LAYERS:
+        raise ValueError(f"n_gpu_layers deve estar em 0..{MAX_GPU_LAYERS}")
+    return max(NUM_HIDDEN_LAYERS + 1 - n_gpu_layers, 0)
+
+
 def cache_slot_placement(num_loops: int, kv_mode: str, n_gpu_layers: int) -> dict[str, int]:
     """Hipótese de placement por camada física para slots de KV/estado.
 
     Camadas recorrentes repetidas K vezes são associadas à mesma entrada física da pilha de 52
-    camadas.  Isso evita cobrar todo o cache na GPU quando ``-ngl`` deixa parte da pilha no host;
-    o placement real continua dependente do backend llama.cpp e está listado como gap desconhecido.
+    camadas.  Segue ``i_gpu_start = max(53 - n_gpu_layers, 0)`` de ``shan18/llama.cpp@c7a20095``
+    (``src/llama-model.cpp:1926-1952``), onde ``lm_head`` consome a unidade ``+1``.
     """
     if num_loops not in VALID_LOOPS:
         raise ValueError(f"num_loops deve estar em {VALID_LOOPS}")
     if kv_mode not in VALID_KV_MODES:
         raise ValueError(f"kv_mode deve ser per_loop ou last_loop, recebido {kv_mode!r}")
-    if not 0 <= n_gpu_layers <= NUM_HIDDEN_LAYERS:
-        raise ValueError("n_gpu_layers deve estar em 0..52")
+    first_gpu_layer = llama_gpu_layer_start(n_gpu_layers)
     attn_recurrent_multiplier = num_loops if kv_mode == "per_loop" else 1
     result = {
         "full_attention_gpu": 0,
@@ -314,7 +330,6 @@ def cache_slot_placement(num_loops: int, kv_mode: str, n_gpu_layers: int) -> dic
         "gdp_gpu": 0,
         "gdp_host": 0,
     }
-    first_gpu_layer = NUM_HIDDEN_LAYERS - n_gpu_layers
     for index, layer_type in enumerate(LAYER_TYPES):
         if layer_type == "mlp":
             continue
@@ -381,7 +396,7 @@ class InferenceInputs:
     n_gpu_layers: int = 28
     parallel_sequences: int = 1
     embedding_on_gpu: bool = False
-    lm_head_on_gpu: bool = True
+    lm_head_on_gpu: bool | None = None
     loop_modules_on_gpu: bool = True
     compute_buffer_mib: float = 512.0
     gpu_runtime_overhead_mib: float = 384.0
@@ -395,18 +410,32 @@ class InferenceInputs:
     def validate(self) -> None:
         if self.machine not in MACHINE_PROFILES and self.machine != "custom":
             raise ValueError(f"machine desconhecida: {self.machine!r}")
-        if self.num_loops not in VALID_LOOPS:
+        if isinstance(self.num_loops, bool) or self.num_loops not in VALID_LOOPS:
             raise ValueError(f"num_loops deve estar em {VALID_LOOPS}")
-        if not 1 <= self.ctx <= 262_144:
+        if isinstance(self.ctx, bool) or not 1 <= self.ctx <= 262_144:
             raise ValueError("ctx deve estar em 1..262144")
         if self.kv_mode not in VALID_KV_MODES:
             raise ValueError(f"kv_mode deve ser um de {VALID_KV_MODES}")
         if self.cache_type not in VALID_CACHE_TYPES:
             raise ValueError(f"cache_type deve ser um de {VALID_CACHE_TYPES}")
-        if not 0 <= self.n_gpu_layers <= NUM_HIDDEN_LAYERS:
-            raise ValueError("n_gpu_layers deve estar em 0..52")
-        if self.parallel_sequences < 1:
+        llama_gpu_layer_start(self.n_gpu_layers)
+        if isinstance(self.parallel_sequences, bool) or self.parallel_sequences < 1:
             raise ValueError("parallel_sequences deve ser >= 1")
+        for name, val in (
+            ("compute_buffer_mib", self.compute_buffer_mib),
+            ("gpu_runtime_overhead_mib", self.gpu_runtime_overhead_mib),
+            ("host_process_overhead_mib", self.host_process_overhead_mib),
+            ("gguf_container_overhead_mib", self.gguf_container_overhead_mib),
+        ):
+            _validate_non_negative(val, name)
+        if self.gpu_os_slack_gib is not None:
+            _validate_non_negative(self.gpu_os_slack_gib, "gpu_os_slack_gib")
+        if self.ram_os_slack_gib is not None:
+            _validate_non_negative(self.ram_os_slack_gib, "ram_os_slack_gib")
+        if self.vram_gb is not None:
+            _validate_positive(self.vram_gb, "vram_gb")
+        if self.ram_gb is not None:
+            _validate_positive(self.ram_gb, "ram_gb")
 
 
 @dataclass(frozen=True)
@@ -446,8 +475,18 @@ class TrainingInputs:
             ("optimizer_offload_ratio", self.optimizer_offload_ratio),
             ("fragmentation_ratio", self.fragmentation_ratio),
         ):
-            if not 0.0 <= ratio <= 1.0:
+            if isinstance(ratio, bool) or not math.isfinite(float(ratio)) or not 0.0 <= ratio <= 1.0:
                 raise ValueError(f"{name} deve estar em [0, 1]")
+        _validate_non_negative(self.cuda_runtime_overhead_mib, "cuda_runtime_overhead_mib")
+        _validate_non_negative(self.host_process_overhead_mib, "host_process_overhead_mib")
+        if self.gpu_os_slack_gib is not None:
+            _validate_non_negative(self.gpu_os_slack_gib, "gpu_os_slack_gib")
+        if self.ram_os_slack_gib is not None:
+            _validate_non_negative(self.ram_os_slack_gib, "ram_os_slack_gib")
+        if self.vram_gb is not None:
+            _validate_positive(self.vram_gb, "vram_gb")
+        if self.ram_gb is not None:
+            _validate_positive(self.ram_gb, "ram_gb")
         estimate_lora_trainable_params(self.lora_r, self.lora_target_preset)
 
 
@@ -485,12 +524,13 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
     inputs.validate()
     machine = machine_values(inputs)
     layers = WEIGHT_INVENTORY["layers"]
-    first_gpu_layer = NUM_HIDDEN_LAYERS - inputs.n_gpu_layers
+    first_gpu_layer = llama_gpu_layer_start(inputs.n_gpu_layers)
     host_layer_bytes = sum(row["bf16_bytes"] for row in layers[:first_gpu_layer])
     gpu_layer_bytes = sum(row["bf16_bytes"] for row in layers[first_gpu_layer:])
     embedding_bytes = WEIGHT_INVENTORY["embedding_params"] * 2
     lm_head_bytes = WEIGHT_INVENTORY["lm_head_params"] * 2
     global_bytes = sum(WEIGHT_INVENTORY["global_params"].values()) * 2
+    lm_head_on_gpu = (inputs.n_gpu_layers >= 1) if inputs.lm_head_on_gpu is None else inputs.lm_head_on_gpu
 
     components = [
         component(
@@ -498,7 +538,7 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
             gpu_layer_bytes,
             "gpu",
             "analytical_lower_bound",
-            "últimas n_gpu_layers entradas da pilha de 52 camadas (convenção llama.cpp -ngl), incluindo normas e loop conditioning",
+            "camadas físicas [max(53 - n_gpu_layers, 0) .. 51] (convenção llama.cpp -ngl; lm_head usa a unidade +1)",
         ),
         component(
             "decoder_layers_on_host",
@@ -512,14 +552,14 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
             embedding_bytes,
             "gpu" if inputs.embedding_on_gpu else "host",
             "explicit_placement_hypothesis",
-            "posição real depende do backend/fork llama.cpp",
+            "tok_embd (dev_input) permanece na CPU por padrão em llama.cpp (src/llama-model.cpp:1942)",
         ),
         component(
             "lm_head",
             lm_head_bytes,
-            "gpu" if inputs.lm_head_on_gpu else "host",
+            "gpu" if lm_head_on_gpu else "host",
             "explicit_placement_hypothesis",
-            "default conservador coloca a cabeça de logits na GPU",
+            "dev_output consome a unidade +1 de -ngl em llama.cpp (GPU por padrão quando n_gpu_layers >= 1)",
         ),
         component(
             "loop_conditioning_and_final_norm",
@@ -568,7 +608,7 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
                     placed_gdp_slots * conv_bytes_per_slot,
                     location,
                     "explicit_dtype_and_placement_hypothesis",
-                    "histórico causal de 3 taps assumido em BF16; dtype real depende do backend",
+                    "histórico causal de 3 taps em FP32 no llama.cpp (src/llama-model.cpp:3528-3529)",
                 ),
             ]
         )
@@ -646,6 +686,10 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
         },
         "derived": {
             "effective_layers_per_token": effective_layers(inputs.num_loops),
+            "first_gpu_layer_index": first_gpu_layer,
+            "gpu_decoder_layers": NUM_HIDDEN_LAYERS - first_gpu_layer,
+            "host_decoder_layers": first_gpu_layer,
+            "lm_head_on_gpu": lm_head_on_gpu,
             "full_attention_slots": kv_slots,
             "gdp_state_slots": gdp_slots,
             "cache_bytes_per_element_effective": cache_bytes_per_element,
@@ -653,12 +697,12 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
         },
         "assumptions": [
             "O payload BF16 do GGUF é aproximado pelo total_size exato do safetensors index.",
-            "n_gpu_layers particiona apenas as 52 entradas decoder; embedding/lm_head têm placement "
-            "explícito e hipotético.",
+            "n_gpu_layers (0..53) segue llama.cpp (i_gpu_start = max(53 - ngl, 0)): lm_head (dev_output) "
+            "consome a unidade +1 e tok_embd (dev_input) fica em CPU por padrão.",
             "KV e estados GDP são particionados pela camada física associada; o backend real pode "
             "alocá-los de outra forma.",
-            "last_loop reusa somente o último loop recorrente para KV/GDP; per_loop multiplica os slots "
-            "recorrentes por K.",
+            "last_loop compartilha apenas o KV de full_attention entre loops; estados GDP e convolução "
+            "(FP32 no llama.cpp) permanecem por loop em ambos os modos.",
             "A capacidade de KV é calculada para ctx inteiro e parallel_sequences sequências.",
         ],
         "unknown_gaps": [
@@ -690,11 +734,14 @@ def estimate_training(inputs: TrainingInputs) -> dict[str, Any]:
 
     exec_layers = effective_layers(inputs.num_loops)
     tokens = inputs.micro_batch_size * inputs.max_seq_len
-    if inputs.checkpoint_group_size > 0:
-        n_saved = math.ceil(exec_layers / inputs.checkpoint_group_size) + inputs.checkpoint_free_layers
+    free_layers = min(inputs.checkpoint_free_layers, exec_layers)
+    ckpt_layers = exec_layers - free_layers
+    if inputs.checkpoint_group_size > 0 and ckpt_layers > 0:
+        n_saved = math.ceil(ckpt_layers / inputs.checkpoint_group_size)
         activation_bytes = (
             n_saved * tokens * HIDDEN_SIZE * 2
-            + inputs.checkpoint_group_size * tokens * HIDDEN_SIZE * 16
+            + min(inputs.checkpoint_group_size, ckpt_layers) * tokens * HIDDEN_SIZE * 16
+            + free_layers * tokens * HIDDEN_SIZE * 18
         )
     else:
         activation_bytes = exec_layers * tokens * HIDDEN_SIZE * 18

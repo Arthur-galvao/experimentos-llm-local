@@ -134,5 +134,13 @@ def test_invalid_inputs_are_rejected():
         estimate_inference(InferenceInputs(num_loops=5))
     with pytest.raises(ValueError, match="cache_type"):
         estimate_inference(InferenceInputs(cache_type="q6_K"))
+    with pytest.raises(ValueError, match="n_gpu_layers"):
+        estimate_inference(InferenceInputs(n_gpu_layers=54))
+    with pytest.raises(ValueError, match="vram_gb"):
+        estimate_inference(InferenceInputs(vram_gb=0.0))
+    with pytest.raises(ValueError, match="compute_buffer_mib"):
+        estimate_inference(InferenceInputs(compute_buffer_mib=-1.0))
     with pytest.raises(ValueError, match="base_precision"):
         estimate_training(TrainingInputs(base_precision="int4"))
+    with pytest.raises(ValueError, match="ram_gb"):
+        estimate_training(TrainingInputs(ram_gb=-4.0))
