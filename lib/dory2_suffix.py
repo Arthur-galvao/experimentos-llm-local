@@ -1148,8 +1148,10 @@ def load_torch_cache_entry(cache_root: str | Path, item: Mapping[str, Any]) -> d
 # ---------------------------------------------------------------------------
 
 
-def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0) -> dict[str, Any]:
+def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str = "all") -> dict[str, Any]:
     """Orçamento explícito para os alvos de 8 GB VRAM com 24/32 GB RAM."""
+    if mode not in {"all", "phase_a", "phase_b"}:
+        raise SuffixValidationError(f"mode inválido no preflight: {mode}")
     bytes_per_weight = 2 if cfg.dtype == "bfloat16" else 4
     scale = bytes_per_weight / 2
     prefix_resident_gib = (0.75 + 1.63 + 2.81) * scale
@@ -1178,16 +1180,20 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0) -> dict[s
         }
         for name, profile in HARDWARE_PROFILES.items()
     }
+    check_a = mode in {"all", "phase_a"}
+    check_b = mode in {"all", "phase_b"}
     warnings = []
-    if not fits_a:
+    if check_a and not fits_a:
         warnings.append(f"Fase A estimada em {phase_a_peak_gib:.2f} GiB; ative prefix_streaming ou reduza max_seq_len")
-    if not fits_b:
+    if check_b and not fits_b:
         warnings.append(f"Fase B estimada em {phase_b_peak_gib:.2f} GiB; reduza max_seq_len/rank/checkpoint_group_size")
     if not fits_ram:
         warnings.append(f"RAM/cache estimada alta ({required_ram_gib:.2f} GiB); use cache em SSD e streaming por microbatch")
     fits_full_bf16, full_bf16_msg = check_vram_fits_initialization(cfg.vram_gb, cfg.dtype)
+    fits_mode = (fits_a or not check_a) and (fits_b or not check_b) and fits_ram
     result = {
-        "fits": fits_a and fits_b and fits_ram,
+        "mode": mode,
+        "fits": fits_mode,
         "fits_phase_a": fits_a,
         "fits_phase_b": fits_b,
         "fits_ram_cache": fits_ram,
@@ -1310,7 +1316,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
     if not examples:
         raise SuffixValidationError(f"nenhum exemplo selecionado para split={cfg.split!r}")
     identity = build_cache_identity(cfg, examples)
-    preflight = suffix_preflight(cfg, num_examples=len(examples))
+    preflight = suffix_preflight(cfg, num_examples=len(examples), mode=mode)
     model = load_dory2_cpu_model(cfg)
     memory: dict[str, Any] = {}
 
