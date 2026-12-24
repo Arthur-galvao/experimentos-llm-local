@@ -61,6 +61,17 @@ def _rollout(
     return row
 
 
+def _binary_outcome_rows() -> list[dict[str, Any]]:
+    return [
+        _rollout("taco/all-wrong", seed=1, passed=False, completion_tokens=10),
+        _rollout("taco/all-wrong", seed=2, passed=False, completion_tokens=900),
+        _rollout("taco/mixed", seed=1, passed=True, completion_tokens=200),
+        _rollout("taco/mixed", seed=2, passed=False, completion_tokens=800),
+        _rollout("taco/all-correct", seed=1, passed=True, completion_tokens=200),
+        _rollout("taco/all-correct", seed=2, passed=True, completion_tokens=1200),
+    ]
+
+
 def test_reward_len_alpha_vs_control() -> None:
     short_ok = _rollout(passed=True, completion_tokens=256, loops=2)
     long_ok = _rollout(passed=True, completion_tokens=2048, loops=2)
@@ -136,6 +147,61 @@ def test_all_wrong_group_has_exactly_zero_advantages() -> None:
 
     adv_torch = torch.tensor([ex["advantage"] for ex in examples], dtype=torch.float64)
     assert torch.equal(adv_torch, torch.zeros(2, dtype=torch.float64))
+
+
+def test_binary_disagreement_diagnostics_default_keeps_unanimous_correct() -> None:
+    examples, summary = build_grpo_dataset(
+        _binary_outcome_rows(),
+        reward_cfg=GrpoRewardConfig(len_alpha=0.1, l_ref=1024.0),
+        min_group_size=2,
+    )
+
+    assert summary["n_groups"] == 3
+    assert summary["n_rollouts"] == 6
+    assert summary["require_binary_disagreement"] is False
+    assert summary["binary_disagreement_filtered_groups"] == 0
+    assert summary["pass_outcome_groups_total"] == 3
+    assert summary["pass_outcome_all_wrong_groups"] == 1
+    assert summary["pass_outcome_mixed_binary_groups"] == 1
+    assert summary["pass_outcome_all_correct_groups"] == 1
+    assert summary["pass_outcome_all_wrong_fraction"] == pytest.approx(1 / 3)
+    assert summary["pass_outcome_mixed_binary_fraction"] == pytest.approx(1 / 3)
+    assert summary["pass_outcome_all_correct_fraction"] == pytest.approx(1 / 3)
+    assert summary["pass_outcome_all_correct_with_reward_variation_groups"] == 1
+    assert summary["pass_outcome_all_correct_with_reward_variation_fraction"] == pytest.approx(1.0)
+    assert summary["binary_disagreement_filter_would_drop_groups"] == 2
+    assert summary["binary_disagreement_filter_would_drop_group_fraction"] == pytest.approx(2 / 3)
+    assert summary["binary_disagreement_filter_would_drop_rollouts"] == 4
+    assert summary["binary_disagreement_filter_would_drop_rollout_fraction"] == pytest.approx(2 / 3)
+    assert summary["binary_disagreement_filter_would_drop_all_correct_groups"] == 1
+    assert summary["binary_disagreement_filter_would_drop_all_wrong_groups"] == 1
+
+    correct = {ex["seed"]: ex for ex in examples if ex["task_id"] == "taco/all-correct"}
+    assert set(correct) == {1, 2}
+    assert correct[1]["reward"] > correct[2]["reward"]
+    assert correct[1]["advantage"] > correct[2]["advantage"]
+
+
+def test_require_binary_disagreement_opt_in_filters_unanimous_groups() -> None:
+    examples, summary = build_grpo_dataset(
+        _binary_outcome_rows(),
+        reward_cfg=GrpoRewardConfig(len_alpha=0.1, l_ref=1024.0),
+        min_group_size=2,
+        require_binary_disagreement=True,
+    )
+
+    assert summary["require_binary_disagreement"] is True
+    assert summary["n_groups"] == 1
+    assert summary["n_rollouts"] == 2
+    assert {ex["task_id"] for ex in examples} == {"taco/mixed"}
+    assert summary["pass_outcome_all_correct_groups"] == 1
+    assert summary["pass_outcome_all_correct_with_reward_variation_groups"] == 1
+    assert summary["binary_disagreement_filtered_groups"] == 2
+    assert summary["binary_disagreement_filtered_rollouts"] == 4
+    assert summary["binary_disagreement_filtered_all_correct_groups"] == 1
+    assert summary["binary_disagreement_filtered_all_wrong_groups"] == 1
+    assert summary["binary_disagreement_filter_would_drop_group_fraction"] == pytest.approx(2 / 3)
+    assert summary["binary_disagreement_filter_would_keep_group_fraction"] == pytest.approx(1 / 3)
 
 
 def test_build_grpo_dataset_grouping_and_no_fake_logprobs() -> None:
@@ -227,6 +293,36 @@ def test_dr_grpo_step_updates_weights_with_real_old_logprobs() -> None:
     assert m["kl"] == pytest.approx(0.0, abs=1e-5)
     assert m["grad_norm"] > 0.0
     assert any(not torch.equal(p0, p1) for p0, p1 in zip(before, model.parameters()))
+
+
+def test_cli_build_batch_require_binary_disagreement_dry_run(tmp_path: Path) -> None:
+    rollouts = tmp_path / "binary_rollouts.jsonl"
+    rollouts.write_text("\n".join(json.dumps(r) for r in _binary_outcome_rows()) + "\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.dory2_grpo",
+            "build-batch",
+            "--len-alpha",
+            "0.1",
+            "--require-binary-disagreement",
+            str(rollouts),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert summary["require_binary_disagreement"] is True
+    assert summary["n_groups"] == 1
+    assert summary["n_rollouts"] == 2
+    assert summary["pass_outcome_groups_total"] == 3
+    assert summary["binary_disagreement_filtered_groups"] == 2
+    assert summary["binary_disagreement_filter_would_drop_group_fraction"] == pytest.approx(2 / 3)
 
 
 def test_cli_build_batch_and_smoke_cpu(tmp_path: Path) -> None:

@@ -13,6 +13,21 @@ Desenho experimental e implementação básica (CPU/PyTorch) de **Dr. GRPO offli
 - **Objetivo mascarado**: perda PPO/GRPO com clipping (`clip_eps=0.2`) aplicada estritamente sobre tokens de `completion_mask` (prompt e padding zerados), opcionalmente normalizada por `B * max_completion_len` e com termo KL contra `ref_logprobs`.
 - **Métricas de avaliação**: comparar controle vs tratamento via `python -m scripts.dory2_report` (pareado por `(benchmark, task_id, seed)`): `pass@1` (McNemar + bootstrap IC), `completion_tokens_per_pass`, `seconds_per_pass`, `truncated_rate`, `empty_rate` e fronteira de Pareto.
 
+## Discordância binária vs variação de recompensa
+
+Seguindo o achado do Community Memo 2607.00152, o contraste binário mais direto de GRPO vem de grupos **mistos** (`0% < p < 100%` de acertos): pelo menos uma seed acerta e pelo menos uma erra. Isso é diferente de **variação de recompensa**: um grupo 100% correto não tem discordância binária, mas ainda pode ter vantagens não nulas quando `len_alpha > 0` faz um acerto curto valer mais que um acerto longo. Esse grupo unânime não ensina "acertar vs errar", mas ensina concisão condicionada ao acerto.
+
+`build_grpo_dataset` reporta, sobre os grupos elegíveis (após `arm` e `min_group_size`), contagem e fração de:
+
+- `pass_outcome_all_wrong_*`: `p=0%`, todos errados;
+- `pass_outcome_mixed_binary_*`: `0% < p < 100%`, discordância binária mista;
+- `pass_outcome_all_correct_*`: `p=100%`, todos certos;
+- `pass_outcome_all_correct_with_reward_variation_*`: grupos 100% certos que ainda preservam sinal de comprimento/custo nas recompensas.
+
+O resumo também reporta o **custo hipotético de cobertura** do filtro (`binary_disagreement_filter_would_drop_*` e `would_keep_*`) mesmo quando ele está desligado; quando ativo, `binary_disagreement_filtered_*` separa os descartes 0% e 100% corretos. Comparação mínima coberta nos testes: 0% / 50% / 100% de acerto — por padrão os três grupos entram; com o filtro opt-in, apenas o grupo misto de 50% permanece, descartando 2/3 dos grupos e 2/3 dos rollouts nesse exemplo.
+
+`--require-binary-disagreement` (`require_binary_disagreement=True`) é **opt-in e desligado por padrão**. Ele não deve ser confundido com `--drop-zero-variance`: o primeiro filtra pela unanimidade/mistura de acertos binários; o segundo filtra pela ausência de variação nas vantagens. Em particular, `drop_zero_variance` pode manter um grupo 100% correto com comprimentos diferentes quando `len_alpha > 0`, enquanto `require_binary_disagreement` o rejeita. Ativar o filtro sem cuidado pode reduzir cobertura e rejeitar justamente acertos curtos unânimes que fornecem o sinal de concisão desejado.
+
 ## Regra sobre `old_logprobs` (sem inventar logprobs)
 
 O servidor OpenAI-compatível usado em `scripts.dory2_rollout` normalmente não grava `old_logprobs` por token no JSONL. Este módulo **nunca inventa** `old_logprobs`:

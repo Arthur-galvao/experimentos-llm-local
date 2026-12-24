@@ -114,8 +114,14 @@ def build_grpo_dataset(
     normalize_std: bool = False,
     arm: str | None = None,
     drop_zero_variance: bool = False,
+    require_binary_disagreement: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Agrupa rollouts por `task_id` (múltiplas seeds), calcula recompensas e vantagens Dr. GRPO."""
+    """Agrupa rollouts por `task_id`, calcula recompensas/vantagens e diagnostica unanimidade por grupo.
+
+    ``require_binary_disagreement`` é opt-in: quando ativo, mantém apenas grupos
+    com pelo menos um acerto e uma falha. O padrão preserva grupos 100% corretos,
+    que ainda podem ensinar concisão quando há variação de recompensa por comprimento.
+    """
     if min_group_size < 2:
         raise ValueError("min_group_size deve ser >= 2 para estimar vantagens por grupo.")
 
@@ -170,30 +176,102 @@ def build_grpo_dataset(
     skipped_small = 0
     zero_var_groups = 0
     kept_groups = 0
+    eligible_groups = 0
+    eligible_rollouts = 0
+    all_wrong_groups = 0
+    mixed_binary_groups = 0
+    all_correct_groups = 0
+    all_correct_reward_var_groups = 0
+    binary_filter_would_drop_groups = 0
+    binary_filter_would_drop_rollouts = 0
+    binary_filtered_groups = 0
+    binary_filtered_rollouts = 0
+    binary_filtered_all_wrong_groups = 0
+    binary_filtered_all_correct_groups = 0
 
     for task_id in sorted(grouped):
         grp = sorted(grouped[task_id], key=lambda r: r["seed"])
         if len(grp) < min_group_size:
             skipped_small += 1
             continue
+
+        eligible_groups += 1
+        eligible_rollouts += len(grp)
+        n_passed = sum(1 for r in grp if r["passed"])
+        if n_passed == 0:
+            all_wrong_groups += 1
+            group_is_mixed = False
+        elif n_passed == len(grp):
+            all_correct_groups += 1
+            group_is_mixed = False
+        else:
+            mixed_binary_groups += 1
+            group_is_mixed = True
+
         rewards = [r["reward"] for r in grp]
         advs = compute_group_advantages(rewards, normalize_std=normalize_std)
         is_zero_var = all(abs(a) < 1e-12 for a in advs)
+        has_reward_variation = any(r != rewards[0] for r in rewards[1:])
+        if n_passed == len(grp) and has_reward_variation:
+            all_correct_reward_var_groups += 1
         if is_zero_var:
             zero_var_groups += 1
-            if drop_zero_variance:
+
+        if not group_is_mixed:
+            binary_filter_would_drop_groups += 1
+            binary_filter_would_drop_rollouts += len(grp)
+            if require_binary_disagreement:
+                binary_filtered_groups += 1
+                binary_filtered_rollouts += len(grp)
+                if n_passed == 0:
+                    binary_filtered_all_wrong_groups += 1
+                else:
+                    binary_filtered_all_correct_groups += 1
                 continue
+        if is_zero_var and drop_zero_variance:
+            continue
         kept_groups += 1
         for rec, adv in zip(grp, advs):
             examples.append({**rec, "group_size": len(grp), "advantage": adv})
 
     n = len(examples)
     n_with_old_lp = sum(1 for e in examples if e["old_logprobs"] is not None)
+    drop_group_frac = (binary_filter_would_drop_groups / eligible_groups) if eligible_groups else 0.0
+    drop_rollout_frac = (binary_filter_would_drop_rollouts / eligible_rollouts) if eligible_rollouts else 0.0
     summary = {
         "n_groups": kept_groups,
         "n_rollouts": n,
         "skipped_small_groups": skipped_small,
         "zero_variance_groups": zero_var_groups,
+        "pass_outcome_groups_total": eligible_groups,
+        "pass_outcome_rollouts_total": eligible_rollouts,
+        "pass_outcome_all_wrong_groups": all_wrong_groups,
+        "pass_outcome_all_wrong_fraction": (all_wrong_groups / eligible_groups) if eligible_groups else 0.0,
+        "pass_outcome_mixed_binary_groups": mixed_binary_groups,
+        "pass_outcome_mixed_binary_fraction": (mixed_binary_groups / eligible_groups) if eligible_groups else 0.0,
+        "pass_outcome_all_correct_groups": all_correct_groups,
+        "pass_outcome_all_correct_fraction": (all_correct_groups / eligible_groups) if eligible_groups else 0.0,
+        "pass_outcome_all_correct_with_reward_variation_groups": all_correct_reward_var_groups,
+        "pass_outcome_all_correct_with_reward_variation_fraction": (
+            all_correct_reward_var_groups / all_correct_groups if all_correct_groups else 0.0
+        ),
+        "require_binary_disagreement": require_binary_disagreement,
+        "binary_disagreement_filter_would_drop_groups": binary_filter_would_drop_groups,
+        "binary_disagreement_filter_would_drop_group_fraction": drop_group_frac,
+        "binary_disagreement_filter_would_drop_rollouts": binary_filter_would_drop_rollouts,
+        "binary_disagreement_filter_would_drop_rollout_fraction": drop_rollout_frac,
+        "binary_disagreement_filter_would_drop_all_wrong_groups": all_wrong_groups,
+        "binary_disagreement_filter_would_drop_all_correct_groups": all_correct_groups,
+        "binary_disagreement_filter_would_keep_group_fraction": (
+            mixed_binary_groups / eligible_groups if eligible_groups else 0.0
+        ),
+        "binary_disagreement_filter_would_keep_rollout_fraction": (
+            (eligible_rollouts - binary_filter_would_drop_rollouts) / eligible_rollouts if eligible_rollouts else 0.0
+        ),
+        "binary_disagreement_filtered_groups": binary_filtered_groups,
+        "binary_disagreement_filtered_rollouts": binary_filtered_rollouts,
+        "binary_disagreement_filtered_all_wrong_groups": binary_filtered_all_wrong_groups,
+        "binary_disagreement_filtered_all_correct_groups": binary_filtered_all_correct_groups,
         "pass_rate": (sum(1 for e in examples if e["passed"]) / n) if n else 0.0,
         "mean_reward": (sum(e["reward"] for e in examples) / n) if n else 0.0,
         "mean_completion_tokens": (sum(e["completion_tokens"] for e in examples) / n) if n else 0.0,
