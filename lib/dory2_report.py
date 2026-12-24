@@ -92,6 +92,7 @@ class EvalRecord:
     shard_index: int | None = None
     num_shards: int | None = None
     generation_config: tuple = ()
+    dynamic_loops: bool = False
 
     @property
     def pair_key(self) -> tuple[str, str, int]:
@@ -267,6 +268,7 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
         num_shards=num_shards,
         generation_config=(row.get("max_tokens"), row.get("temperature"), row.get("top_p"),
                            row.get("per_request_loops", False)),
+        dynamic_loops=bool(row.get("dynamic_loops", False)),
     )
 
 
@@ -333,13 +335,13 @@ def _validate_arm_benchmark_consistency(
 
         for key in keys:
             rec = arm_map[key]
-            per_req_loops = bool(rec.generation_config[3]) if len(rec.generation_config) > 3 else False
             cfg = (
                 rec.model,
-                None if per_req_loops else rec.loops,
+                None if rec.dynamic_loops else rec.loops,
                 rec.kv_mode,
                 rec.thinking,
                 rec.generation_config,
+                rec.dynamic_loops,
             )
             if expected_cfg is None:
                 expected_cfg = cfg

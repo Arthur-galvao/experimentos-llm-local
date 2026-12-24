@@ -659,7 +659,7 @@ def simulate_cascade(
             "empty": bool(chosen_rec.get("empty", False)),
             "model": str(chosen_rec.get("model", DORY2_MODEL_ID)),
             "loops": final_loops,
-            "per_request_loops": True,
+            "dynamic_loops": True,
             "kv_mode": str(chosen_rec.get("kv_mode", "per_loop")),
             "calls_made": calls_made,
             "discarded_calls": discarded_calls,
