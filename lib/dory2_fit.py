@@ -311,9 +311,13 @@ def estimate_memory(
     gpu_weight_mib = 0.0 if ngl == 0 else FIXED_GPU_RESIDENT_MIB + ngl * LAYER_OFFLOAD_MIB
     cuda_context_mib = 0.0 if ngl == 0 else CUDA_CONTEXT_MIB
     compute_reserve_mib = 0.0 if ngl == 0 else COMPUTE_RESERVE_MIB
-    estimated_vram_mib = gpu_weight_mib + cuda_context_mib + compute_reserve_mib + kv_mib + gdp_mib
+    estimated_vram_mib = (
+        0.0
+        if ngl == 0
+        else gpu_weight_mib + cuda_context_mib + compute_reserve_mib + kv_mib + gdp_mib
+    )
     cpu_layers = max(0, PHYSICAL_LAYERS - ngl)
-    cpu_weight_mib = cpu_layers * LAYER_OFFLOAD_MIB
+    cpu_weight_mib = (FIXED_GPU_RESIDENT_MIB if ngl == 0 else 0.0) + cpu_layers * LAYER_OFFLOAD_MIB
     estimated_ram_mib = HOST_PROCESS_BASE_MIB + cpu_weight_mib + kv_mib + gdp_mib
     return {
         "ngl": ngl,
