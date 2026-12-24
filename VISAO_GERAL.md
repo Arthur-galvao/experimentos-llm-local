@@ -1,5 +1,7 @@
 # Projeto: Modelo Coder com Raciocínio Comprimido
 
+> A linha ativa usa o [Dory 2.0 e o protocolo da lan house](docs/dory2/README.md). O desenho e os resultados abaixo registram a geração 1.0.
+
 > Documento de visão geral. Onde fica cada coisa (código, Drive, Colab, lab): [README.md](README.md). A especificação original de implementação está arquivada em `docs/arquivo/ESPEC_ANTIGRAVITY.md` (obsoleta).
 
 ## 1. Objetivo

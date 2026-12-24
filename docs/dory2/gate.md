@@ -1,0 +1,49 @@
+# Gate Final de Promoção — Dory2.0 (`dory2_gate`)
+
+Módulo de decisão final (`lib/dory2_gate.py` e `python -m scripts.dory2_gate`) sobre relatórios pareados de `scripts.dory2_report` e/ou arquivos JSONL pareados de avaliação.
+
+## Desenho Experimental
+
+- **Hipótese:** um braço candidato (ex.: `last_loop`, roteamento de loops ou compressão/fine-tune) reduz em **>= 50%** os tokens totais de geração (`completion_tokens`) sem degradação de `pass@1` em relação ao baseline sob o mesmo protocolo pareado.
+- **Controle (baseline):** braço Dory2.0 de referência avaliado no mesmo conjunto de `(benchmark, task_id, seed)` e mesmo protocolo (`eval_protocol`).
+- **Métricas e critérios por benchmark obrigatório:**
+  - **Qualidade:** `pass@1(candidato) >= pass@1(baseline) - acc_tol` (padrão `acc_tol = 0.0`).
+  - **Economia de geração:** `1 - sum(completion_tokens_cand) / sum(completion_tokens_base) >= 0.50` (`--min-token-savings`).
+  - **Incerteza:** intervalo de confiança pareado (bootstrap de `dory2_report`) sem queda além de `--max-ci-drop` (padrão `0.05`) e sem regressão significativa no teste exato de McNemar (`delta < 0` e `p < 0.05`). Com `--strict-ci`, exige o IC inteiro acima dos limiares.
+  - **Truncamento e vazios:** `truncated_rate <= 0.05` (e `<= baseline + 0.02`) e `empty_rate <= 0.05`.
+  - **Cobertura, cap e protocolo por suíte:**
+    - `custom_v4_full`: `n = 126`, `cap = 81920` tokens. Esta é a suíte de gate.
+    - `custom_v4` quick: `n = 18`; é sempre piloto (`PILOT_ONLY`) e nunca promove, mesmo com cap alto.
+    - `humaneval+`: `n = 164`, `cap = 16000` tokens, com protocolo oficial EvalPlus (`evalplus_base_plus_v1`).
+    - `mbpp+`: `n = 378`, `cap = 16000` tokens, com protocolo oficial EvalPlus (`evalplus_base_plus_v1`).
+  - O cap precisa estar observado nos JSONLs brutos do candidato (`max_tokens` ou `max_new_tokens`). Cap ausente, incompleto ou inferior ao esperado (ex.: `4096 < 81920`) falha o cheque `cap` e bloqueia promoção. `--cap BENCH=CAP` é apenas conservador: pode reduzir o cap efetivo, mas nunca eleva um cap observado menor nem supre um cap ausente.
+  - Para `humaneval+` e `mbpp+`, o gate usa `by_benchmark[b]["protocol"]` do relatório e rejeita protocolos `fallback`, `base-only`, `hf_dataset` ou `unknown`; somente o protocolo diferencial oficial EvalPlus é aceito. Nomes sem `+` (`humaneval`, `mbpp`, `humaneval_plus`, `mbpp_plus` etc.) não são aliases válidos das suítes plus.
+- **Piloto separado (`PILOT_ONLY`):** qualquer rodada marcada com `--pilot`, a suíte quick `custom_v4` (`n = 18`), ou uma rodada de gate com cobertura/cap limitado é classificada como `PILOT_ONLY` (código de saída `3`) e **nunca** é promovida como resultado de gate final. Cap completamente ausente é evidência insuficiente e resulta em `REJECT`, não em promoção.
+- **Auditoria de falhas (AutoFA):** classifica falhas em `harness_bug` (`special_token_leak`, `empty_code_extraction`, `truncation`) vs `model_fault` (`premature_nothink`, `ultra_short_cot`, `repetition_4gram_loop`, `syntax_error`, `logic_or_runtime_fail`) quando os JSONLs brutos são fornecidos; com apenas `--report`, resume truncamentos e vazios do relatório.
+- **Lacuna SciCode:** registra explicitamente `scicode_gap` (65 problemas / 288 subproblemas, tolerância catalogada `-2 pp`). Quando ausente, aparece como `MISSING_GAP` (e bloqueia promoção com `--require-scicode`).
+
+## Uso via CLI
+
+```bash
+# Direto sobre JSONLs pareados (executa pareamento + AutoFA + gate)
+python -m scripts.dory2_gate \
+  --baseline k2_base \
+  --candidate k2_cand \
+  --summary \
+  -o results/gate_final.json \
+  results/custom_v4_full.jsonl results/he_plus.jsonl results/mbpp_plus.jsonl
+
+# Sobre relatório já gerado por scripts.dory2_report (anexando JSONLs brutos para cap observado e AutoFA)
+python -m scripts.dory2_gate \
+  --report results/report_k2.json \
+  --summary \
+  results/custom_v4_full.jsonl results/he_plus.jsonl results/mbpp_plus.jsonl
+```
+
+Códigos de saída: `0` = `PROMOTE`, `1` = `REJECT`, `3` = `PILOT_ONLY`, `2` = erro de validação/entrada.
+
+## Limites
+
+- Se o gate receber apenas `--report` (sem JSONLs brutos), o cap fica ausente e a promoção é bloqueada; o AutoFA também fica limitado às contagens agregadas de truncamento e respostas vazias.
+- O runner `dory2_eval` atual cobre `custom_v4`/`custom_v4_full`, `humaneval+` e `mbpp+`; `scicode` permanece como lacuna catalogada até existir runner Dory2 dedicado.
+- Testes executados em CPU sobre dados sintéticos; não substitui a execução real em GPU do gate completo.
