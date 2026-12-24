@@ -276,7 +276,7 @@ def iter_tasks(
     preloaded_items: list[dict[str, Any]] | None = None,
     limit: int | None = None,
     difficulty: str | None = None,
-    require_tests: bool = False,
+    require_tests: bool = True,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     max_memory_mb: int = DEFAULT_MAX_MEMORY_MB,
 ) -> Iterator[dict[str, Any]]:
@@ -287,7 +287,8 @@ def iter_tasks(
     - `full`: complete `release_v6` dataset loaded with restricted pickle deserialization.
 
     Each yielded dict follows the common Tasks JSONL interface `{task_id, prompt, ...}`
-    and carries all metadata needed by `score(task, content)`.
+    and carries all metadata needed by `score(task, content)`. Tasks with zero valid tests
+    fail closed by default; pass `require_tests=False` only for forensic inspection, never official evidence.
     """
     benchmark_name(split)  # validates split early
     if limit is not None and limit < 0:

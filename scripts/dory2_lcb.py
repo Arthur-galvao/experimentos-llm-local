@@ -53,7 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--force-rebuild", action="store_true")
     p_exp.add_argument("--limit", type=int, default=None)
     p_exp.add_argument("--difficulty", default=None, help="Optional filter: easy|medium|hard.")
-    p_exp.add_argument("--require-tests", action="store_true", help="Skip tasks without test cases.")
+    p_exp.add_argument("--require-tests", action=argparse.BooleanOptionalAction, default=True, help="Require valid tests (default; use --no-require-tests only for forensic inspection).")
     p_exp.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     p_exp.add_argument("--max-memory-mb", type=int, default=DEFAULT_MAX_MEMORY_MB)
     p_exp.add_argument(

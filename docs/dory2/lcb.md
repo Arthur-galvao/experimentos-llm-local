@@ -19,7 +19,7 @@ De acordo com o card oficial de `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16` (`
 | `full` | `lcb_v6_full` | Todos os problemas de `release_v6` (`test.jsonl` a `test6.jsonl`) | Cache do Hugging Face Hub |
 
 Detalhes de correção:
-- **Todos os testes:** concatena testes públicos e privados (decodificando `base64 -> zlib -> pickle -> JSON`), sem truncar o número de casos. Payload corrompido, malformado ou sem testes válidos falha fechado com `LCBIntegrityError` no pipeline oficial; não vira avaliação oficial com lista vazia nem com selo de protocolo completo.
+- **Todos os testes:** concatena testes públicos e privados (decodificando `base64 -> zlib -> pickle -> JSON`), sem truncar o número de casos. Payload corrompido, malformado ou sem testes válidos falha fechado com `LCBIntegrityError` no pipeline oficial; não vira avaliação oficial com lista vazia nem com selo de protocolo completo. A exportação CLI exige testes por padrão (`--no-require-tests` é apenas inspeção forense) e valida todas as tarefas antes de substituir um arquivo existente.
 - **Dois modos de execução:** `stdin/stdout` (`fn_name=None`) e funcional/LeetCode (`fn_name` extraído de `metadata.func_name`).
 - **Pickle restrito:** a decodificação nunca resolve classes/globals de pickle; somente estruturas simples de dados são aceitas. Pickles com `GLOBAL`/`REDUCE` são rejeitados antes de executar código.
 - **Sandbox isolada (`lib.sandbox.check_solution`):** timeout de `6.0 s` por teste, `RLIMIT_AS` de `4096 MB`, ambiente limpo sem variáveis de segredo e proteção anti-forja.

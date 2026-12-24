@@ -132,7 +132,7 @@ def test_iter_tasks_quick_selection_cache_and_stale_regeneration(tmp_path: Path)
 def test_iter_tasks_full_keeps_all_private_tests_and_filters() -> None:
     rows = _sample_raw_rows()
     with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
-        full_tasks = list(iter_tasks("full"))
+        full_tasks = list(iter_tasks("full", require_tests=False))
 
     assert [t["task_id"] for t in full_tasks] == ["q_old", "q_mid", "q_new", "q_notests"]
     assert all(t["benchmark"] == "lcb_v6_full" for t in full_tasks)
@@ -491,3 +491,32 @@ def test_export_validation_failure_preserves_previous_tasks_file(tmp_path: Path)
     with pytest.raises(LCBIntegrityError, match="corrupt task"):
         export_tasks_jsonl(invalid_tasks(), out)
     assert out.read_text(encoding="utf-8") == previous
+
+
+
+def test_cli_export_zero_test_task_fails_closed_before_writing(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    src_jsonl = tmp_path / "raw_lcb.jsonl"
+    export_tasks_jsonl(_sample_raw_rows(), src_jsonl)
+    tasks_jsonl = tmp_path / "tasks.jsonl"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.dory2_lcb",
+            "export",
+            "--split",
+            "full",
+            "--source-jsonl",
+            str(src_jsonl),
+            "--out",
+            str(tasks_jsonl),
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2
+    assert "zero valid tests" in proc.stderr
+    assert not tasks_jsonl.exists()
