@@ -161,6 +161,7 @@ python -m scripts.dory2_suffix \
   --mode phase_b --execute \
   --data /lan/data/train.jsonl \
   --model-path /lan/models/Dory2-BF16 \
+  --cache-dir outputs/dory2_suffix/prefix_cache \
   --output-dir outputs/dory2_suffix/run01 \
   --resume-adapter outputs/dory2_suffix/run01/checkpoint_latest.pt
 ```
