@@ -37,6 +37,9 @@ from typing import Any, Callable, Iterable, Sequence
 SCHEMA_VERSION = "dory2.report.v1"
 
 PROTOCOL_FIELDS = (
+    "max_tokens",
+    "temperature",
+    "top_p",
     "protocol",
     "eval_protocol",
     "protocol_version",

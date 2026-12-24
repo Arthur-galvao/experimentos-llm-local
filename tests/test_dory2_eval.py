@@ -201,7 +201,8 @@ def test_evalplus_differential_grader_base_and_plus(
     fake_data.get_human_eval_plus = fake_get_human_eval_plus  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "evalplus", fake_evalplus)
     monkeypatch.setitem(sys.modules, "evalplus.data", fake_data)
-    dory2_eval._EVALPLUS_GT_CACHE.clear()
+    from lib import evals
+    evals._EVALPLUS_GT_CACHE.clear()
 
     def fake_generate(prompt: str, **kwargs: Any) -> dict[str, Any]:
         if "def add(" in prompt:

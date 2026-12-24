@@ -1,6 +1,14 @@
 # experimentos-llm-local — modelo coder com raciocínio comprimido
 
-Projeto de pesquisa: a partir do NVIDIA Nemotron-Labs Dory 1.0 4B (transformer em loop), construir um modelo coder que resolva tarefas de programação gastando o mínimo de tokens de raciocínio, medindo acerto × tokens contra o baseline reproduzido. Visão completa em [VISAO_GERAL.md](VISAO_GERAL.md).
+O projeto usa o **NVIDIA Nemotron-Labs Dory 2.0 4B** para medir quanto raciocínio um modelo de programação consegue poupar mantendo o acerto. A referência inicial é o próprio Dory 2.0 com dois loops. Medimos também tempo e tokens por problema resolvido, incluindo o custo das tentativas que falham.
+
+**[Comece pelo guia Dory 2.0](docs/dory2/README.md)** para preparar as RTX 4060/5060 Ti, distribuir avaliações e coletar exemplos para fine-tuning. As máquinas rodam trabalhos independentes. Cada uma usa sua própria VRAM.
+
+O Dory 2.0 combina Gated DeltaProduct e atenção, com condicionamento por orçamento de loops. A implementação nGPT, os adaptadores, os caches, o patch vLLM #60149 e as medições de Dory 1.0 abaixo pertencem à primeira geração. Os novos experimentos têm de reproduzir os baselines antes de comparar ganhos. [Arquitetura da NVIDIA](https://research.nvidia.com/labs/nemotron/dory2.0/)
+
+## Dory 1.0 — reprodução histórica
+
+Os comandos, notebooks e resultados a seguir documentam o trabalho anterior. [Visão original](VISAO_GERAL.md)
 
 ## Onde fica cada coisa
 
@@ -13,7 +21,7 @@ Projeto de pesquisa: a partir do NVIDIA Nemotron-Labs Dory 1.0 4B (transformer e
 
 Cada resultado registra o `git_sha` do commit que o gerou, que é o elo entre o Drive e este repo.
 
-## Status das fases
+## Status das fases do Dory 1.0
 
 | Fase | Estado | Onde ver mais |
 |---|---|---|
@@ -76,7 +84,7 @@ python -m pytest tests/test_registry_runs.py        # só biblioteca padrão
 
 Estado em 2026-11-23 (Windows): **166 passed, 0 failed, 3 skips** (os 3 skips são testes exclusivos de POSIX).
 
-## Roadmap e Próximos Passos
+## Roadmap histórico do Dory 1.0
 
 Detalhes e gates por fase em [VISAO_GERAL.md](VISAO_GERAL.md) (§8, "Status e próximos passos"). Resumo em 2026-12-20 ([RESULTADOS_F1.md](RESULTADOS_F1.md) §4.1, [RESULTADOS_F3.md](RESULTADOS_F3.md), `docs/status/STATUS_2026-12-20.md`):
 

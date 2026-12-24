@@ -1,5 +1,7 @@
 # Runbook do Lab — Validação do Dory 4B (INT8 GPTQ) em RTX 2060 SUPER
 
+> Para as RTX 4060 e 5060 Ti, siga o [guia Dory 2.0](../docs/dory2/README.md). Este kit reproduz o Dory 1.0 na RTX 2060 SUPER.
+
 Kit de scripts defensivos e resumíveis para instalar e medir o **Dory 4B (INT8 GPTQ)** no vLLM (PR #60149) em **uma única sessão de 5 horas (13:00–18:00)** nos PCs do laboratório, **sem `sudo`**, **sem `git` obrigatório** e sem tocar em arquivos fora de `$DORY_LAB_HOME` (padrão: `~/dory-lab`, além do marcador `~/.dory_lab_marker`).
 
 ---

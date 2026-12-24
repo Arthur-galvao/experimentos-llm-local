@@ -7,6 +7,7 @@ e separação estrita entre erros do modelo e falhas de infraestrutura.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -15,15 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from lib.sandbox import (
-    MBPP_OUTPUT_NOT_NONE_TASKS,
-    SandboxResult,
-    check_evalplus_solution,
-    check_solution,
-    compute_evalplus_groundtruth,
-)
+from lib.sandbox import SandboxResult, check_solution
 
-SUPPORTED_BENCHMARKS = ("humaneval+", "mbpp+", "custom_v4", "custom_v4_full")
+SUPPORTED_BENCHMARKS = ("humaneval+", "mbpp+", "custom_v4", "custom_v4_full", "lcb_quick", "lcb_full")
 VALID_KV_MODES = ("per_loop", "last_loop")
 MIN_LOOPS = 1
 MAX_LOOPS = 4
@@ -33,10 +28,6 @@ DEFAULT_MODEL = "dory"
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_TEMPERATURE = 1.0
 DEFAULT_TOP_P = 0.95
-
-EVALPLUS_PROTOCOL_ID = "evalplus_base_plus_v1"
-EVALPLUS_BASE_ONLY_PROTOCOL_ID = "evalplus_fallback_base_only_v1"
-EVALPLUS_HF_PROTOCOL_ID = "evalplus_fallback_hf_dataset_v1"
 
 REQUIRED_RESULT_FIELDS = (
     "task_id",
@@ -58,6 +49,8 @@ REQUIRED_RESULT_FIELDS = (
 GenerateFn = Callable[..., dict[str, Any]]
 
 _BENCHMARK_ALIASES: dict[str, str] = {
+    "lcb_quick": "lcb_quick",
+    "lcb_full": "lcb_full",
     "humaneval+": "humaneval+",
     "humaneval_plus": "humaneval+",
     "humanevalplus": "humaneval+",
@@ -70,8 +63,6 @@ _BENCHMARK_ALIASES: dict[str, str] = {
     "custom_v4_full": "custom_v4_full",
     "custom_full": "custom_v4_full",
 }
-
-_EVALPLUS_GT_CACHE: dict[str, dict[str, list[Any]]] = {}
 
 
 class InfraError(RuntimeError):
@@ -143,130 +134,21 @@ class EvalConfig:
             raise ValueError("model não pode ser vazio")
 
 
-def build_coding_prompt(problem_statement: str, *, starter_code: str = "") -> str:
-    """Formata enunciado de programação em Python 3 pedindo bloco ```python```."""
-    if starter_code.strip():
-        return (
-            "Solve the following programming problem in Python 3. "
-            "Complete the required function/class signature below and return the full implementation "
-            "inside a ```python ... ``` code block.\n\n"
-            f"{problem_statement.strip()}\n\n"
-            f"Starter code:\n```python\n{starter_code.strip()}\n```"
-        )
-    return (
-        "Complete the following Python 3 function and return the full implementation "
-        "inside a ```python ... ``` code block.\n\n"
-        f"```python\n{problem_statement.strip()}\n```"
-    )
-
-
-def _make_evalplus_grader(bench: str, task_id: str, item: dict[str, Any]) -> Callable[[str], tuple[SandboxResult, str]]:
-    """Cria avaliador diferencial oficial do EvalPlus (base_input + plus_input)."""
-    dataset = "humaneval" if bench == "humaneval+" else "mbpp"
-    entry_point = str(item.get("entry_point", ""))
-    cache_key = f"{dataset}:{task_id}"
-
-    def grader(candidate: str) -> tuple[SandboxResult, str]:
-        gt = _EVALPLUS_GT_CACHE.get(cache_key)
-        if gt is None:
-            try:
-                gt = compute_evalplus_groundtruth(
-                    str(item.get("prompt", "")) + str(item.get("canonical_solution", "")),
-                    entry_point=entry_point,
-                    base_input=item["base_input"],
-                    plus_input=item["plus_input"],
-                    output_not_none=(dataset == "mbpp" and entry_point in MBPP_OUTPUT_NOT_NONE_TASKS),
-                )
-            except Exception as exc:
-                raise InfraError(f"Falha ao calcular groundtruth EvalPlus para {task_id}: {exc}") from exc
-            _EVALPLUS_GT_CACHE[cache_key] = gt
-
-        try:
-            sb = check_evalplus_solution(
-                candidate,
-                dataset=dataset,
-                entry_point=entry_point,
-                base_input=item["base_input"],
-                plus_input=item["plus_input"],
-                groundtruth=gt,
-                atol=float(item.get("atol", 0) or 0),
-            )
-        except Exception as exc:
-            raise InfraError(f"Falha de infra no sandbox EvalPlus para {task_id}: {exc}") from exc
-        return sb, EVALPLUS_PROTOCOL_ID
-
-    return grader
-
-
 def _load_evalplus_tasks(bench: str) -> list[dict[str, Any]]:
-    """Carrega tarefas HumanEval+ ou MBPP+ via pacote `evalplus` (ou fallback HF `datasets`)."""
-    tasks: list[dict[str, Any]] = []
+    from lib.evals import EVALPLUS_PROTOCOL_ID, _load_evalplus_problems
+
     try:
-        if bench == "humaneval+":
-            from evalplus.data import get_human_eval_plus  # type: ignore[import-not-found]
-
-            raw = get_human_eval_plus()
-        else:
-            from evalplus.data import get_mbpp_plus  # type: ignore[import-not-found]
-
-            raw = get_mbpp_plus()
-    except ImportError:
-        raw = None
+        import evalplus.data  # Exige o protocolo diferencial com os testes plus.
+        tasks = _load_evalplus_problems(bench)
     except Exception as exc:
-        raise InfraError(f"Falha ao carregar {bench} via pacote evalplus: {exc}") from exc
+        raise InfraError(f"Falha ao carregar {bench} com evalplus: {exc}") from exc
 
-    if raw is not None:
-        for task_id, item in raw.items():
-            tid = str(task_id)
-            prompt_str = str(item.get("prompt", ""))
-            entry_point = str(item.get("entry_point", ""))
-            if "base_input" in item and "plus_input" in item and "canonical_solution" in item:
-                tasks.append(
-                    {
-                        "task_id": tid,
-                        "prompt": build_coding_prompt(prompt_str),
-                        "entry_point": entry_point,
-                        "grader": _make_evalplus_grader(bench, tid, item),
-                        "eval_protocol": EVALPLUS_PROTOCOL_ID,
-                    }
-                )
-            else:
-                test_code = str(item.get("test", "") or item.get("assertion", ""))
-                tasks.append(
-                    {
-                        "task_id": tid,
-                        "prompt": build_coding_prompt(prompt_str),
-                        "entry_point": entry_point,
-                        "test_code": test_code,
-                        "eval_protocol": EVALPLUS_BASE_ONLY_PROTOCOL_ID,
-                    }
-                )
-        return tasks
-
-    try:
-        from datasets import load_dataset  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise InfraError(
-            f"Benchmark {bench!r} requer o pacote `evalplus` (preferido: `pip install evalplus`) "
-            "ou `datasets` como fallback."
-        ) from exc
-
-    hf_name = "evalplus/humanevalplus" if bench == "humaneval+" else "evalplus/mbppplus"
-    try:
-        ds = load_dataset(hf_name, split="test")
-    except Exception as exc:
-        raise InfraError(f"Falha ao carregar dataset HF {hf_name!r}: {exc}") from exc
-
-    for row in ds:
-        tasks.append(
-            {
-                "task_id": str(row.get("task_id")),
-                "prompt": build_coding_prompt(str(row.get("prompt", ""))),
-                "entry_point": str(row.get("entry_point", "")),
-                "test_code": str(row.get("test", "")),
-                "eval_protocol": EVALPLUS_HF_PROTOCOL_ID,
-            }
-        )
+    for task in tasks:
+        if "grader" not in task:
+            raise InfraError(f"{task['task_id']}: faltam testes diferenciais do EvalPlus")
+        evaluate = task["grader"]
+        task["grader"] = lambda content, grade=evaluate: grade(content, None)[0]
+        task["eval_protocol"] = EVALPLUS_PROTOCOL_ID
     return tasks
 
 
@@ -311,6 +193,12 @@ def load_tasks(benchmark: str, *, tasks_file: str | Path | None = None) -> list[
         for item in suite:
             item.setdefault("eval_protocol", CUSTOM_PROTOCOL_ID)
         return suite
+    if bench in ("lcb_quick", "lcb_full"):
+        from lib.dory2_lcb import iter_tasks
+        tasks = list(iter_tasks(bench.split("_")[1], require_tests=True))
+        for task in tasks:
+            task["eval_protocol"] = task["protocol_id"]
+        return tasks
     return _load_evalplus_tasks(bench)
 
 
@@ -370,6 +258,9 @@ def _validate_existing_record(obj: Any, *, lineno: int, path: Path, config: Eval
             f"Incompatibilidade na retomada em {path} (linha {lineno}): "
             f"max_tokens={obj['max_tokens']!r} != esperado {config.max_tokens!r}."
         )
+    for name in ("temperature", "top_p", "shard_index", "num_shards"):
+        if name in obj and obj[name] != getattr(config, name):
+            raise ResumeIntegrityError(f"{path}:{lineno}: {name} incompatível na retomada")
     return obj
 
 
@@ -523,6 +414,7 @@ def _call_generate_with_retries(
     *,
     task_id: str,
     prompt: str,
+    system_prompt: str | None,
     config: EvalConfig,
 ) -> dict[str, Any]:
     last_exc: Exception | None = None
@@ -538,6 +430,7 @@ def _call_generate_with_retries(
                 thinking=config.thinking,
                 temperature=config.temperature,
                 top_p=config.top_p,
+                **({"system_prompt": system_prompt} if system_prompt else {}),
             )
             return _validate_generation_response(raw, task_id)
         except Exception as exc:
@@ -625,6 +518,11 @@ def run_eval(
     )
 
     existing = load_existing_results(out_path, config)
+    selected_ids = {str(task["task_id"]) for task in selected}
+    if len(selected_ids) != len(selected):
+        raise InfraError("task_id repetido no conjunto de avaliação")
+    if existing.keys() - selected_ids:
+        raise ResumeIntegrityError("A saída contém tarefas fora do shard selecionado")
     gen_fn: GenerateFn | None = None
 
     resumed_count = 0
@@ -633,7 +531,11 @@ def run_eval(
 
     for task in selected:
         task_id = str(task["task_id"])
+        task_spec = {key: value for key, value in task.items() if key != "grader"}
+        fingerprint = hashlib.sha256(json.dumps(task_spec, sort_keys=True, default=str).encode()).hexdigest()
         if task_id in existing:
+            if existing[task_id].get("task_sha256", fingerprint) != fingerprint:
+                raise ResumeIntegrityError(f"Tarefa alterada na retomada: {task_id}")
             shard_records.append(existing[task_id])
             resumed_count += 1
             continue
@@ -645,6 +547,7 @@ def run_eval(
             gen_fn,
             task_id=task_id,
             prompt=str(task["prompt"]),
+            system_prompt=task.get("system_prompt"),
             config=config,
         )
 
@@ -653,6 +556,7 @@ def run_eval(
 
         record: dict[str, Any] = {
             "task_id": task_id,
+            "task_sha256": fingerprint,
             "benchmark": config.benchmark,
             "arm": config.arm,
             "seed": config.seed,
