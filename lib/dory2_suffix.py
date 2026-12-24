@@ -1825,6 +1825,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             if step < 0 or start_epoch < 0 or start_group_index < 0 or step > total_steps:
                 raise SuffixValidationError("cursor de retomada inválido ou além do total planejado")
             resume_cfg = {
+                "cache_identity_sha256": identity_digest(identity),
                 "seed": cfg.seed,
                 "micro_batch_size": cfg.micro_batch_size,
                 "grad_accum_steps": cfg.grad_accum_steps,
@@ -1841,7 +1842,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             }
             if cfg.resume_adapter:
                 for key, value in resume_cfg.items():
-                    if key in resume_training and resume_training[key] != value:
+                    if resume_training.get(key) != value:
                         raise SuffixValidationError(f"retomada não-exata: training[{key}] diverge da configuração atual")
             losses: list[float] = []
             current_cursor = {
