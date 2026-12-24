@@ -236,7 +236,14 @@ def shard_tasks(
     return selected
 
 
-def _validate_existing_record(obj: Any, *, lineno: int, path: Path, config: EvalConfig) -> dict[str, Any]:
+def _validate_existing_record(
+    obj: Any,
+    *,
+    lineno: int,
+    path: Path,
+    config: EvalConfig,
+    extra_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ResumeIntegrityError(f"Linha {lineno} de {path} não é um objeto JSON.")
     missing = [k for k in REQUIRED_RESULT_FIELDS if k not in obj]
@@ -276,10 +283,18 @@ def _validate_existing_record(obj: Any, *, lineno: int, path: Path, config: Eval
     for name in ("temperature", "top_p", "shard_index", "num_shards"):
         if name in obj and obj[name] != getattr(config, name):
             raise ResumeIntegrityError(f"{path}:{lineno}: {name} incompatível na retomada")
+    for key, expected in (extra_meta or {}).items():
+        if obj.get(key) != expected:
+            raise ResumeIntegrityError(f"{path}:{lineno}: {key} incompatível na retomada")
     return obj
 
 
-def load_existing_results(output_path: str | Path, config: EvalConfig) -> dict[str, dict[str, Any]]:
+def load_existing_results(
+    output_path: str | Path,
+    config: EvalConfig,
+    *,
+    extra_meta: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Carrega resultados já concluídos com verificação de integridade.
 
     Se apenas a última linha estiver truncada (queda no meio da escrita), o arquivo
@@ -326,7 +341,7 @@ def load_existing_results(output_path: str | Path, config: EvalConfig) -> dict[s
                 f"JSON corrompido no meio do arquivo {path} (linha {lineno}): {exc}"
             ) from exc
 
-        record = _validate_existing_record(obj, lineno=lineno, path=path, config=config)
+        record = _validate_existing_record(obj, lineno=lineno, path=path, config=config, extra_meta=extra_meta)
         if record["task_id"] in records:
             raise ResumeIntegrityError(f"{path}:{lineno}: task_id duplicado")
         records[record["task_id"]] = record
@@ -414,7 +429,7 @@ def _validate_generation_response(resp: Any, task_id: str) -> dict[str, Any]:
     if not isinstance(resp["empty"], bool):
         raise InfraError(f"Campo 'empty' inválido para {task_id}: esperado bool")
 
-    return {
+    validated = {
         "content": resp["content"],
         "reasoning": resp["reasoning"],
         "prompt_tokens": int(resp["prompt_tokens"]),
@@ -424,6 +439,11 @@ def _validate_generation_response(resp: Any, task_id: str) -> dict[str, Any]:
         "truncated": bool(resp["truncated"]),
         "empty": bool(resp["empty"]),
     }
+    if "meta" in resp:
+        if not isinstance(resp["meta"], dict):
+            raise InfraError(f"Campo 'meta' inválido para {task_id}: esperado dict")
+        validated["meta"] = resp["meta"]
+    return validated
 
 
 def _call_generate_with_retries(
@@ -524,6 +544,7 @@ def run_eval(
     tasks: list[dict[str, Any]] | None = None,
     tasks_file: str | Path | None = None,
     generate_fn: GenerateFn | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Executa avaliação completa ou retomada para o shard configurado."""
     out_path = Path(output_path)
@@ -538,7 +559,7 @@ def run_eval(
             limit=config.limit,
         )
 
-    existing = load_existing_results(out_path, config)
+    existing = load_existing_results(out_path, config, extra_meta=extra_meta)
     selected_ids = {str(task["task_id"]) for task in selected}
     if len(selected_ids) != len(selected):
         raise InfraError("task_id repetido no conjunto de avaliação")
@@ -614,6 +635,10 @@ def run_eval(
             "content": content,
             "reasoning": gen["reasoning"],
         }
+        if extra_meta:
+            record.update(extra_meta)
+        if isinstance(gen.get("meta"), dict):
+            record["meta"] = gen["meta"]
         if "tier" in task:
             record["tier"] = str(task["tier"])
         if "family" in task:

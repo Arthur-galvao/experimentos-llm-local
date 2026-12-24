@@ -16,7 +16,7 @@ import sys
 import time
 from lib.dory2_eval import SUPPORTED_BENCHMARKS
 from lib.dory2_client import Dory2ClientError, list_models
-from lib.dory2_serve import ServeConfig, build_serve_command
+from lib.dory2_serve import VALID_CACHE_TYPES, ServeConfig, build_serve_command
 
 # Mesmo K em ambas as modalidades de cache quando se mede o efeito do cache.
 ARMS = {
@@ -28,6 +28,15 @@ ARMS = {
     "k4-last": (4, "last_loop", True),
     "k2-direct": (2, "per_loop", False),
 }
+
+
+def kv_arm_id(arm: str, cache_type_k: str = "f16", cache_type_v: str = "f16") -> str:
+    """Sufixa o braço apenas quando o KV sai do default f16/f16."""
+    if cache_type_k == "f16" and cache_type_v == "f16":
+        return arm
+    if cache_type_k == cache_type_v:
+        return f"{arm}-kv-{cache_type_k}"
+    return f"{arm}-kv-{cache_type_k}-{cache_type_v}"
 
 
 def shards_for(plan: Path | None, host: str | None, gpu: int = 0) -> list[tuple[int, int]]:
@@ -119,6 +128,8 @@ def pin_run(args, shards):
         "context": args.context,
         "samples_per_task": args.samples_per_task,
         "gpu_layers": args.gpu_layers,
+        "cache_type_k": args.cache_type_k,
+        "cache_type_v": args.cache_type_v,
     }
     try:
         with path.open("x", encoding="utf-8") as stream:
@@ -136,14 +147,16 @@ def jobs(args, shards):
         spec = build_serve_command(ServeConfig(
             backend="llama", loops=loops, kv_mode=kv_mode, port=args.port,
             n_gpu_layers=args.gpu_layers, ctx_size=args.context, model_path=str(args.gguf),
+            cache_type_k=args.cache_type_k, cache_type_v=args.cache_type_v,
             reasoning="on" if thinking else "off",
         ))
         launch = [args.server, *spec.argv[1:]] if args.server else list(spec.argv)
         commands = []
+        run_arm = kv_arm_id(arm, args.cache_type_k, args.cache_type_v)
         for i, n in shards:
-            output = args.output / f"{arm}-{i:04d}-of-{n:04d}.jsonl"
+            output = args.output / f"{run_arm}-{i:04d}-of-{n:04d}.jsonl"
             cmd = [
-                sys.executable, "-m", runner, "--arm", arm, *config,
+                sys.executable, "-m", runner, "--arm", run_arm, *config,
                 "--benchmark", args.benchmark, "--model", "dory",
                 "--base-url", f"http://127.0.0.1:{args.port}/v1",
                 "--max-tokens", str(args.max_tokens), "--seed", str(args.seed),
@@ -170,6 +183,8 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--gpu-layers", type=int, default=24)
     parser.add_argument("--context", type=int, default=4096)
+    parser.add_argument("--cache-type-k", choices=VALID_CACHE_TYPES, default="f16")
+    parser.add_argument("--cache-type-v", choices=VALID_CACHE_TYPES, default="f16")
     parser.add_argument("--benchmark", default="custom_v4", choices=(*SUPPORTED_BENCHMARKS, "taco"))
     parser.add_argument("--taco-path", type=Path)
     parser.add_argument("--samples-per-task", type=int, default=1, help="Amostras TACO com seeds consecutivas")
