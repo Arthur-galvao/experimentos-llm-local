@@ -804,7 +804,14 @@ def load_dory2_cpu_model(cfg: Dory2SuffixConfig) -> Any:
 
     config = Dory2Config.from_pretrained(str(root))
     dtype = torch.bfloat16 if cfg.dtype == "bfloat16" else torch.float32
-    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
+    gdp_backend = "fla" if str(cfg.device).startswith("cuda") else "torch"
+    backend = BackendConfig(
+        attn="sdpa",
+        linear="torch",
+        rms_norm="torch",
+        rope_fusion=False,
+        gated_delta_product=gdp_backend,
+    )
     # Instanciar já no dtype final evita um pico temporário FP32+BF16 na RAM de 24 GB.
     previous_default_dtype = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
