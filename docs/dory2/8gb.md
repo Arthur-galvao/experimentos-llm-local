@@ -40,7 +40,7 @@ De `config.json` (`d6a003a079`) e `model.safetensors.index.json` (`8,232,405,632
 | --- | --- | ---: | ---: | --- |
 | `embed_tokens` | — | 402,7M | **0,75** | Não amarrado; pode ficar em CPU no treino de sufixo |
 | **Entrada (`0..13`)** | 14 (2 / 6 / 6) | 874,7M | **1,63** | Congelável fora do grafo em treino de sufixo |
-| **Recorrente (`14..37`)** | 24 (3 / 11 / 10) | 1.511,3M | **2,81** | Executado `K` vezes; fonte principal de ativações em `K>1` |
+| **Recorrente (`14..37`)** | 24 (3 / 11 / 10) | 1.511,3M | **2,81** | Executado `K` vezes; fonte principal de ativações em `K>1` (~**2,85 GiB** somando `loop_conditioning` das camadas `14..37`, ver [`8gb-training.md`](8gb-training.md)) |
 | **Saída (`38..51`)** | 14 (1 / 6 / 7) | 925,0M | **1,72** | **Bloco de sufixo** sem skip-connection vinda de `0..37` |
 | `lm_head` | — | 402,7M | **0,75** | Cabe junto com `38..51` em **2,47 GiB BF16** |
 | **Total BF16** | **52 (6 / 23 / 23)** | **4.116,2M** | **7,67** | Excede 8 GB após contexto CUDA (~0,5–0,8 GiB) |
@@ -263,4 +263,4 @@ Para fechar o ciclo `produz → feedback → melhora` sem viés silencioso (deta
 
 ---
 
-> **Complemento de treino, pós-treino e RL:** veja a análise aprofundada de modelo completo (`layers[0:52]`), FSDP2 `CPUOffloadPolicy`, QLoRA NF4, NeMo RL e tráfego LAN 1 Gbps em [`docs/dory2/8gb-training.md`](8gb-training.md).
+> **Complemento de treino, pós-treino e RL:** veja o roteiro da frota em [`docs/dory2/README.md`](README.md) e a análise aprofundada de modelo completo (`layers[0:52]`), FSDP2 `CPUOffloadPolicy`, QLoRA NF4, NeMo RL e tráfego LAN 1 Gbps em [`docs/dory2/8gb-training.md`](8gb-training.md).

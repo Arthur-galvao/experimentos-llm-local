@@ -6,8 +6,9 @@ Revisão estática profunda, sem execução de testes, sem download de pesos e s
 
 | Item | Valor verificado |
 |---|---|
-| Hardware A | RTX 4060, 8 GB VRAM, **32 GB RAM**, `sm_89` |
-| Hardware B | RTX 5060 Ti, 8 GB VRAM, **24 GB RAM**, `sm_120` |
+| Hardware A (`PC-03`, `PC-04`) | RTX 4060, 8 GB VRAM presumida, **32 GB RAM**, `sm_89` — **workers iniciais ativos; preferidos para cargas pesadas de RAM** |
+| Hardware B (`PC-01`) | RTX 5060 Ti, 8 GB VRAM presumida, **24 GB RAM**, `sm_120` — **worker inicial ativo** |
+| Demais aliases da frota | `PC-02` (RTX 5060 Ti, 24 GB RAM) em espera (`offline`, 0 shards); `PC-06` apenas controlador local (fora de workloads); **`PC-05` excluído** do inventário e de qualquer experimento (ver [`README.md`](README.md)) |
 | Checkpoint BF16 | [`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/tree/d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be) @ `d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be` |
 | Checkpoint NVFP4 serving | [`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4/tree/f022d0a377748caa0442ee6b008d2b7f1113a7d2) @ `f022d0a377748caa0442ee6b008d2b7f1113a7d2` |
 | GGUF BF16 | [`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/tree/a08b6fd522cfca5b2a5d63cb075073da944125c9) @ `a08b6fd522cfca5b2a5d63cb075073da944125c9`; arquivo único 8.243.634.912 B = **7,68 GiB** |
@@ -26,7 +27,7 @@ Distribuição de pesos derivada das dimensões públicas e validada pela identi
 |---|---:|---:|
 | embeddings + `lm_head` | 805.306.368 | 1.610.612.736 B = **1,50 GiB** |
 | estado global fora das 52 camadas (`loop_conditioner`, `loop_seam`, `state_update`, normas) | 12.804.608 | **0,024 GiB** |
-| bloco recorrente físico `layers.14-37` (11 GDP + 3 atenção + 10 MLP + conditioning) | 1.528.476.736 | 3.056.953.472 B = **2,85 GiB** |
+| bloco recorrente físico `layers.14-37` (11 GDP + 3 atenção + 10 MLP + `loop_conditioning`) | 1.528.476.736 | 3.056.953.472 B = **2,85 GiB** *(~2,81 GiB de mixers/normas + ~0,04 GiB de `loop_conditioning`)* |
 | root FSDP mínimo sem camadas root-owned | 818.110.976 | **1,52 GiB** |
 | root FSDP com `fsdp_root_layers=14-37` | 2.346.587.712 | 4.693.175.424 B = **4,37 GiB** |
 
@@ -34,48 +35,43 @@ Esse detalhe importa: deixar o bloco recorrente no root reduz reagregações e t
 
 ## 2. O que já existe no repo local (base `origin/main` `06ed6c7`)
 
-> **Nota de atualização (`main` pós-PR #3):** além dos módulos base listados abaixo (`dory2_train`, `dory2_rollout`, `dory2_grpo`, auditados originalmente sobre `c81a0fcf`), a `main` atual já inclui `scripts.dory2_budget` ([`budget.md`](budget.md)), `scripts.dory2_fit` ([`fit.md`](fit.md)) e o pipeline **suffix-only LoRA** em 2 fases (`scripts.dory2_suffix`, [`suffix.md`](suffix.md)) para SFT em 1 GPU de 8 GB (`layers[38:52]`, com CE em chunks FP32 e cache SSD v2). As lacunas abaixo referem-se ao caminho de **modelo completo (`layers[0:52]`)** em `lib/dory2_train.py` e ao fechamento de RL/GRPO completo (Gate G3).
+> **Caminho P0 operacional em 1 GPU 8 GB (`main` `06ed6c7`):** a base atual já integra a calculadora analítica (`scripts.dory2_budget`, [`budget.md`](budget.md)), o planejador/verificador de escada `-ngl` (`scripts.dory2_fit`, [`fit.md`](fit.md)) e o pipeline **SFT suffix-only LoRA em 2 fases** (`scripts.dory2_suffix`, `lib/dory2_suffix.py`, [`suffix.md`](suffix.md)). O caminho suffix-only congela o prefixo (`0:38`) com cache SSD v2 (`dory2.suffix-cache.v2`), treina LoRA em `layers[38:52]` (**pesos LoRA em FP32, compute BF16**, CE em chunks FP32) e oferece perfis `rtx5060ti-24gb` (24 GB RAM) e `rtx4060-32gb` (32 GB RAM); os Gates **G2** (medição local SFT) e **G3** (Dr. GRPO offline sobre sufixo) seguem pendentes.
+>
+> As lacunas abaixo referem-se à base `06ed6c7` no caminho de **modelo completo (`layers[0:52]`)** em `lib/dory2_train.py` e no loop GRPO full-model em `lib/dory2_grpo.py`.
 
-### 2.1 SFT LoRA local
+### 2.1 SFT LoRA full-model local (`dory2_train`)
 
 Arquivos: [`lib/dory2_train.py`](../../lib/dory2_train.py), [`scripts/dory2_train.py`](../../scripts/dory2_train.py), [`train.md`](train.md).
 
-O pipeline local já possui:
+Na base `06ed6c7`, o pipeline full-model local já possui:
 
-- pins do modelo, HF revision e Automodel em `lib/dory2_train.py:42-55`;
-- presets LoRA em `lib/dory2_train.py:93-122`;
-- validação explícita de que `--quantization` só aceita `none` em `lib/dory2_train.py:126`;
-- estimador analítico de VRAM em `lib/dory2_train.py:333-388`;
-- template YAML de referência em `lib/dory2_train.py:791-879`;
-- loader real via `NeMoAutoModelForCausalLM.from_pretrained` em `lib/dory2_train.py:1063-1150`;
-- loop SFT com `labels`, `num_loops`, microbatch e acúmulo em `lib/dory2_train.py:1154+`;
-- CLI com `--num-loops`, `--use-loop-schedule`, `--max-seq-len`, `--lora-r`, `--micro-batch-size`, `--grad-accum`, `--checkpoint-group-size`, `--checkpoint-free-layers`, `--backend-linear`, `--backend-gdp`, `--vram-gb`, `--export-nemo-yaml` e `--dry-run` em `scripts/dory2_train.py:37-119`.
+- pins do modelo, HF revision e Automodel (`MODEL_ID`, `HF_REVISION`, `AUTOMODEL_PIN`);
+- presets LoRA e validação explícita de que `--quantization` só aceita `none`;
+- estimador analítico de VRAM (`estimate_lora_trainable_params` / estimador de memória) e template YAML de referência;
+- loader real via `NeMoAutoModelForCausalLM.from_pretrained` e loop SFT com `labels`, `num_loops`, microbatch e acúmulo;
+- CLI com `--num-loops`, `--use-loop-schedule`, `--max-seq-len`, `--lora-r`, `--micro-batch-size`, `--grad-accum`, `--checkpoint-group-size`, `--checkpoint-free-layers`, `--backend-linear`, `--backend-gdp`, `--vram-gb`, `--export-nemo-yaml` e `--dry-run`.
 
-Lacunas estáticas importantes:
+Lacunas estáticas importantes na base `06ed6c7`:
 
-1. **Não existe `--cpu-offload` no CLI nem no template**, apesar de documentos operacionais mencionarem essa ideia. A integração FSDP2/offload ainda é um patch pendente.
-2. O loop local passa `labels` ao modelo e consome `output.loss`; portanto **não usa** `ChunkedCrossEntropy` nem `FusedLinearCrossEntropy`.
-3. O template exportado usa `MaskedCrossEntropy`, que materializa logits completos.
-4. O matcher upstream atual torna `target_modules` e `exclude_modules` mutuamente exclusivos. O preset local envia ambos (`target_modules` explícitos + `exclude_modules=("lm_head","embed_tokens")`), o que tende a falhar com o `ModuleMatcher` do Automodel atual. Como os alvos explícitos já não incluem head/embedding, a correção é deixar `exclude_modules` vazio.
+1. **Não existe flag de offload de CPU no CLI nem no template** (`scripts/dory2_train.py` não aceita `--cpu-offload`). A integração FSDP2/offload ainda é um patch pendente.
+2. O loop full-model passa `labels` ao modelo e consome `output.loss`; portanto **não usa** `ChunkedCrossEntropy` nem `FusedLinearCrossEntropy` (diferente de `lib/dory2_suffix.py`, que já implementa `torch_chunked_cross_entropy` para o sufixo).
+3. O template YAML exportado usa `MaskedCrossEntropy`, que materializa logits completos.
+4. O matcher upstream atual torna `target_modules` e `exclude_modules` mutuamente exclusivos. Na base `06ed6c7`, o preset local envia ambos (`target_modules` explícitos + `exclude_modules=("lm_head","embed_tokens")`), o que tende a falhar com o `ModuleMatcher` do Automodel atual. Como os alvos explícitos já não incluem head/embedding, a correção é deixar `exclude_modules` vazio.
 5. `up_proj`/`down_proj` simples também casam com `loop_conditioning.up_proj/down_proj` pelo matching de sufixo. Para restringir ao mixer, usar alvos como `mixer.up_proj` e `mixer.down_proj`.
-6. `estimate_lora_trainable_params` usa 22 GDP/24 MLP, mas o `layer_types` do checkpoint tem 23 GDP/23 MLP. O erro é pequeno (+2.048 parâmetros por rank no conjunto core), mas deve ser corrigido antes de usar o estimador como contrato de memória.
+6. Na base `06ed6c7`, `estimate_lora_trainable_params` usa 22 GDP/24 MLP, mas o `layer_types` do checkpoint tem 23 GDP/23 MLP (como já adotado em `lib/dory2_budget.py`). O erro é pequeno (+2.048 parâmetros por rank no conjunto core), mas deve ser corrigido antes de usar o estimador de `dory2_train` como contrato de memória.
 
 ### 2.2 Rollout, RFT e GRPO local
 
 Arquivos: [`lib/dory2_rollout.py`](../../lib/dory2_rollout.py), [`lib/dory2_grpo.py`](../../lib/dory2_grpo.py), [`scripts/dory2_rollout.py`](../../scripts/dory2_rollout.py), [`scripts/dory2_grpo.py`](../../scripts/dory2_grpo.py), [`rollout.md`](rollout.md), [`grpo.md`](grpo.md).
 
-Já implementado:
+Já implementado na base `06ed6c7`:
 
-- `VALID_LOOPS=(1,2,3,4)`, `VALID_KV_MODES=("per_loop","last_loop")` e endpoint OpenAI-compatível em `lib/dory2_rollout.py:36-39`;
-- verificação sandbox em `lib/dory2_rollout.py:442+`;
-- exportação SFT somente de rollouts aprovados, não truncados e canonicalizados em `lib/dory2_rollout.py:506+`;
-- sharding determinístico `i % num_shards == shard_index`, resume com validação de integridade e metadados de amostragem em `run_rollouts` (`lib/dory2_rollout.py:623+`);
-- reward GRPO com penalidade de comprimento/custo em `lib/dory2_grpo.py:46+`;
-- vantagens de grupo sem divisão por desvio por padrão em `lib/dory2_grpo.py:75+`;
-- construção de batch com `old_logprobs` opcionais, mas nunca inventados, em `lib/dory2_grpo.py:115+`;
-- `compute_old_logprobs`, `dr_grpo_loss` com ratio/clipping/KL opcional e `dr_grpo_step` em `lib/dory2_grpo.py:268-390`.
+- `VALID_LOOPS=(1,2,3,4)`, `VALID_KV_MODES=("per_loop","last_loop")` e endpoint OpenAI-compatível em `lib/dory2_rollout.py`;
+- verificação sandbox (`verify_rollout`), exportação SFT/RFT somente de rollouts aprovados/não truncados/canonicalizados, sharding determinístico `i % num_shards == shard_index` e resume com validação de integridade em `run_rollouts`;
+- reward GRPO com penalidade de comprimento/custo, vantagens de grupo sem divisão por desvio por padrão, construção de batch com `old_logprobs` opcionais (nunca inventados), `compute_old_logprobs`, `dr_grpo_loss` (ratio/clipping/KL opcional) e `dr_grpo_step` em `lib/dory2_grpo.py`;
+- interface dedicada de logprobs no sufixo (`suffix_logprobs_interface` em `lib/dory2_suffix.py`), projetada para computar logprobs em chunks sobre `layers[38:52]` a partir do cache de prefixo congelado (base pendente para o Gate G3).
 
-Limitação crítica de escala: `sequence_logprobs` e `dr_grpo_step` materializam `logits [B,T,V]` e `log_softmax` completos. Para `V=131.072` e BF16, cada um dos dois tensores custa 0,25 MiB/token; `B=1,T=1024` já implica ~**0,50 GiB** antes de gradientes/workspace, e `T=2048` ~**1,0 GiB**, escalando linearmente com o tamanho do grupo `B`. `compute_old_logprobs` e uma referência KL adicionam passadas de forward mesmo que seus tensores sejam liberados. Isso é inviável como caminho de treino real sem uma variante chunked/fused de logprob por token. Além disso, ainda não há loop completo GRPO integrado ao tokenizer/modelo 4B.
+Limitação crítica de escala no caminho **full-model** (`lib/dory2_grpo.py`, separado de `suffix_logprobs_interface`): `sequence_logprobs` e `dr_grpo_step` materializam `logits [B,T,V]` e `log_softmax` completos. Para `V=131.072` e BF16, cada um dos dois tensores custa 0,25 MiB/token; `B=1,T=1024` já implica ~**0,50 GiB** antes de gradientes/workspace, e `T=2048` ~**1,0 GiB**, escalando linearmente com o tamanho do grupo `B`. `compute_old_logprobs` e uma referência KL adicionam passadas de forward mesmo que seus tensores sejam liberados. Sem uma variante chunked/fused de logprob por token (ou integração completa com `suffix_logprobs_interface` para o caminho suffix-only), ainda não há loop completo GRPO (Gate G3) integrado ao modelo 4B.
 
 ## 3. Fatos confirmados no Automodel upstream
 
@@ -227,9 +223,10 @@ A parte executada é `14+24K+14` camadas; por isso o crescimento é quase linear
 
 | Via | Classe | VRAM estimada | RAM host | PCIe/rede | Veredito |
 |---|---|---:|---:|---|---|
-| SFT LoRA BF16 single-GPU sem offload | **[Depende de patch]** | >8,9 GiB antes de margem | baixa | baixo | Não cabe: 7,67 GiB só de pesos + CUDA/ativ/LoRA. |
-| SFT LoRA BF16 + FSDP2 CPU offload, 1 PC | **[Depende de patch]** | ~5,5–7,0 GiB com bloco recorrente root-owned; menos sem root, mas com mais PCIe | ~9–12 GiB, BF16 pinado | 15–23 GiB H2D/microbatch | Não basta configurar YAML: upstream ignora FSDP/offload em world_size=1. Exige patch single-rank ou offload manual; depois integrar meta-init/CLI/template e chunked CE. |
-| SFT QLoRA NF4 + LoRA, 1 PC | **[Depende de patch]** | ~4,9–6,1 GiB com CE chunked | ~3–6 GiB | baixo após load | **Melhor rota técnica** se patch BnB for feito; evita tráfego PCIe por passo. |
+| **SFT Suffix-Only LoRA (`scripts.dory2_suffix`, `layers[38:52]`)** | **[Disponível agora — P0]** | ~3,8–4,8 GiB Fase B (`T=1024–2048`, LoRA FP32, compute BF16, CE chunked) | perfis `rtx5060ti-24gb` / `rtx4060-32gb` (atenção ao teto padrão de 50% no WSL2) | zero PCIe de pesos por passo (cache SSD v2) | **Caminho P0 operacional em 1 GPU 8 GB**; não adapta `layers[14:37]`; Gates G2 (medição SFT) e G3 (GRPO sufixo) pendentes. |
+| SFT LoRA BF16 full-model single-GPU sem offload | **[Depende de patch]** | >8,9 GiB antes de margem | baixa | baixo | Não cabe: 7,67 GiB só de pesos + CUDA/ativ/LoRA. |
+| SFT LoRA BF16 + FSDP2 CPU offload, 1 PC (`layers[0:52]`) | **[Depende de patch]** | ~5,5–7,0 GiB com bloco recorrente root-owned; menos sem root, mas com mais PCIe | ~9–12 GiB, BF16 pinado (~14–18 GiB operacional; preferir `PC-03`/`PC-04` 32 GB) | 15–23 GiB H2D/microbatch | Não basta configurar YAML: upstream ignora FSDP/offload em world_size=1. Exige patch single-rank ou offload manual; depois integrar meta-init/CLI/template e chunked CE. |
+| SFT QLoRA NF4 + LoRA, 1 PC (`layers[0:52]`) | **[Depende de patch — P1]** | ~4,9–6,1 GiB com CE chunked | ~3–6 GiB | baixo após load | **P1 condicional** somente quando for necessário adaptar o bloco recorrente `layers[14:37]`; exige patch BnB streaming custom para Dory2. |
 | SFT LoRA BF16 FSDP2 em 2–4 PCs LAN 1 Gbps | **[Depende de patch]** | piso ainda ~4,37 GiB de root gathered/rank se recorrente for root + ativações/transientes; não zera com N | ~7,67/N GiB pinado por host + overhead | 60–150 s/microbatch só all-gathers, estimativa | Funciona em princípio porque world_size>1 ativa FSDP, mas LAN 1 Gbps é gargalo severo; preferir Ethernet rápida ou RL desacoplado. |
 | Chunked CE / CCE | **[Depende de patch]** | economiza 0,75–1,5+ GiB em logits densos | — | pode aumentar recompute | Upstream compatível em princípio; falta integrar no loop/template local. |
 | Liger fused linear CE Dory2 | **[Pesquisa]** | potencialmente ótimo | — | — | Sem hook específico Dory2; usar CCE/chunked primeiro. |
@@ -265,10 +262,10 @@ Caminhos:
 
 | serving | classe | memória/tráfego | avaliação |
 |---|---|---|---|
-| llama.cpp GGUF BF16 offload parcial | **[Disponível agora]** no repo, após build externo do fork | GGUF 8.243.634.912 B =7,68 GiB total; `--ngl 28` coloca pouco mais da metade das camadas na GPU e o restante em RAM/CPU | rota prática em ambos PCs; usar `last_loop` em K>=3; CPU compute limita throughput |
+| llama.cpp GGUF BF16 offload parcial | **[Disponível agora]** no repo, após build externo do fork | GGUF 8.243.634.912 B = 7,68 GiB total; escada `-ngl` `0..53` (`+1` para `lm_head`) planejável via [`scripts.dory2_budget`](budget.md) (`--ngl`) e [`scripts.dory2_fit`](fit.md) (`--ngl-ladder`); no repo: `scripts.dory2_serve` usa `--n-gpu-layers`/`--ngl` e `scripts.dory2_matrix` usa `--gpu-layers` (padrão `24`) | rota prática em `PC-01`/`PC-03`/`PC-04`; usar `last_loop` em `K>=2`; CPU compute limita throughput |
 | vLLM BF16 | não viável | 7,67 GiB pesos + KV/runtime | OOM estrutural em 8 GB |
-| vLLM NVFP4 na 5060 Ti | **[Pesquisa]** | checkpoint 3,26 GiB + KV/runtime | promissor em Blackwell, mas fork/PR aberto e execução exige qualificação por matriz; não validado aqui |
-| vLLM NVFP4 na 4060 | **[Pesquisa]** | mesmo peso | sm89 sem NVFP4 Blackwell nativo; não assumir suporte |
+| vLLM NVFP4 na 5060 Ti (`PC-01`, `sm_120`) | **[Pesquisa — condicional a G0]** | checkpoint `searched-3p5gb` 3,26 GiB + KV/runtime | suporte do fork `fladhak/vllm@ff70447f` não implica validação automática de todas as matrizes mistas NVFP4/MXFP8/BF16 do Dory2; exige Gate G0 |
+| vLLM NVFP4 na 4060 (`PC-03`/`PC-04`, `sm_89`) | **[Pesquisa — condicional a G0]** | mesmo peso (3,26 GiB) | `sm_89` não tem NVFP4 Blackwell nativo; rota via **Marlin SM75+** é condicional ao Gate G0 e depende de compatibilidade real do fork com as matrizes Dory2 |
 
 ## 7. NeMo RL e RL colocalizado vs desacoplado
 
@@ -338,18 +335,17 @@ O ponto central: **não sincronizar pesos cheios a cada update**. Manter a base 
 
 ## 9. Plano recomendado por horizonte
 
-### Curto prazo — máximo aproveitamento sem mudar algoritmo
+### Curto prazo (P0) — máximo aproveitamento com a base `06ed6c7`
 
-1. **[Disponível agora]** Coleta/verificação/scoring distribuídos com `dory2_rollout` e exportação RFT/SFT; usar llama.cpp offload parcial.
-2. **[Depende de patch]** Corrigir alvos LoRA para `mixer.*` e remover `exclude_modules` quando targets explícitos são usados.
-3. **[Depende de patch]** Integrar `ChunkedCrossEntropy`/`FusedLinearCrossEntropy` ao SFT local/template.
-4. **[Depende de patch]** Implementar QLoRA NF4 streaming custom para Dory2. É o patch de maior alavanca.
+1. **[Disponível agora]** Triagem de orçamento (`scripts.dory2_budget`), calibração de escada `-ngl` (`scripts.dory2_fit`), coleta/verificação/scoring distribuídos (`scripts.dory2_rollout` em `PC-01`/`PC-03`/`PC-04`) e exportação RFT/SFT.
+2. **[Disponível agora — P0, G2 pendente]** Validar SFT **suffix-only LoRA** (`scripts.dory2_suffix`, `layers[38:52]`, LoRA FP32 + compute BF16, perfis `rtx5060ti-24gb` e `rtx4060-32gb`, CE chunked e cache SSD v2) antes de abrir qualquer patch full-model.
+3. **[Depende de patch — full-model `dory2_train`]** Corrigir alvos LoRA para `mixer.*`, remover `exclude_modules` quando targets explícitos são usados, alinhar contagem `23 GDP / 23 MLP` e integrar `ChunkedCrossEntropy`/`FusedLinearCrossEntropy` ao SFT full-model/template.
 
-### Médio prazo — treino real em 1 PC
+### Médio prazo (P1 condicional) — adaptação do bloco recorrente `layers[14:37]` em 1 PC
 
-Configuração estática inicial proposta, não executada:
+Somente se G2/G3 saturarem por necessidade de adaptar `layers[14:37]`, implementar o patch **QLoRA NF4 streaming custom para Dory2** (configuração estática inicial proposta, não executada):
 
-- política de memória: QLoRA NF4 + LoRA r8 ou r16;
+- política de memória: QLoRA NF4 + LoRA r8 ou r16 (`layers[0:52]`);
 - `backend.linear=torch`, `backend.gdp=fla`, `backend.attn=sdpa`;
 - `local_batch_size=1`, `grad_accum=8`;
 - `seq_len=1024`, `K=2`, `checkpoint_group_size=2`;
@@ -357,13 +353,13 @@ Configuração estática inicial proposta, não executada:
 - optimizer AdamW FP32 inicial; avaliar 8-bit só depois de estabilidade numérica;
 - salvar adapter versionado com hash, config e dataset manifest.
 
-Fallback se QLoRA bloquear: BF16 + FSDP2 CPU offload `pin_memory=True`, dtype BF16, mesma sequência curta — mas isso exige primeiro patch para ativar `fully_shard`/offload em world_size=1 (ou offload manual). Mesmo depois do patch, aceitar 15–23 GiB/microbatch de PCIe e throughput baixo.
+Fallback sem quantização (preferir `PC-03`/`PC-04` com 32 GB RAM): BF16 + FSDP2 CPU offload `pin_memory=True`, dtype BF16, mesma sequência curta — mas isso exige primeiro patch para ativar `fully_shard`/offload em world_size=1 (ou offload manual). Mesmo depois do patch, aceitar 15–23 GiB/microbatch de PCIe e throughput baixo.
 
-### RL/pós-treino
+### RL/pós-treino (Gate G3 pendente)
 
-- começar por **RFT/rejection sampling offline**: rollout→sandbox→SFT somente aprovados;
+- começar por **RFT/rejection sampling offline**: rollout→sandbox→SFT (`dory2_suffix`) somente aprovados;
 - depois **Dr. GRPO offline** com `KL=0`, grupos `G>=2`, `old_logprobs` gravados ou computados sob `pi_old`;
-- patch indispensável antes de escala real: logprob por token chunked/fused para `sequence_logprobs`, evitando `[B,T,V]`;
+- no caminho suffix-only, fechar a integração de `suffix_logprobs_interface` com `lib/dory2_grpo.py` (sempre restringindo o cache `dory2.suffix-cache.v2` a políticas com o mesmo prefixo congelado `0:38`); no caminho full-model, aplicar patch de logprob por token chunked/fused para `sequence_logprobs`, evitando `[B,T,V]`;
 - só considerar KL>0 depois, porque exige reference logprobs e passadas adicionais;
 - nunca misturar amostras de versões diferentes sem `policy_version`/lag explícito.
 
@@ -389,10 +385,11 @@ Fallback se QLoRA bloquear: BF16 + FSDP2 CPU offload `pin_memory=True`, dtype BF
 
 ## 12. Conclusão operacional
 
-A hierarquia recomendada é:
+A hierarquia recomendada na base `06ed6c7` é:
 
-1. **QLoRA NF4 + LoRA + CE chunked em 1 PC** — melhor equilíbrio de VRAM, PCIe e simplicidade; depende de patch bem delimitado.
-2. **BF16 + FSDP2 CPU offload** — upstream plausível, mas em 1 PC depende de patch adicional porque o parallelizer pula `fully_shard` em world_size=1; lento e sensível a pin memory.
-3. **RFT/GRPO desacoplado por adapters** — arquitetura correta para 2–4 PCs em LAN; depende de patch de versionamento/reload e logprobs chunked.
-4. **FSDP2 multi-PC em LAN 1 Gbps** — somente se throughput muito baixo for aceito ou a rede for atualizada.
-5. **NeMo RL colocalizado, full FT, MeZO e NVFP4 training** — pesquisa, não caminho operacional atual.
+1. **P0 — Suffix-Only LoRA em 2 fases (`scripts.dory2_suffix`, `layers[38:52]`)** — caminho operacional atual em 1 PC de 8 GB (`rtx5060ti-24gb` / `rtx4060-32gb`, pesos LoRA FP32, compute BF16, CE chunked e cache SSD v2); Gates **G2** (medição SFT) e **G3** (Dr. GRPO sobre sufixo) seguem pendentes.
+2. **P1 (condicional) — QLoRA NF4 + LoRA + CE chunked em 1 PC (`layers[0:52]`)** — somente quando for necessário adaptar o bloco recorrente `layers[14:37]`; depende de patch BnB streaming custom para Dory2.
+3. **BF16 + FSDP2 CPU offload** — fallback sem quantização (preferir `PC-03`/`PC-04` 32 GB RAM), mas em 1 PC depende de patch adicional porque o parallelizer upstream pula `fully_shard` em `world_size=1`; lento e sensível a `pin_memory`.
+4. **RFT/GRPO desacoplado por artifacts/adapters** — arquitetura correta para `PC-01`/`PC-03`/`PC-04` em LAN (`PC-02` em espera, `PC-06` controlador, `PC-05` fora); depende de patch de versionamento/reload e logprobs chunked (ou fechamento de G3 via `suffix_logprobs_interface`).
+5. **FSDP2 multi-PC em LAN 1 Gbps** — somente se throughput muito baixo for aceito ou a rede for atualizada.
+6. **NeMo RL colocalizado, full FT, MeZO e NVFP4 training** — pesquisa, não caminho operacional atual.
