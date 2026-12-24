@@ -81,7 +81,15 @@ def test_tree_total_cost_no_guard_zero_leakage_and_unknown_rt(tmp_path: Path) ->
     tasks = [{
         "task_id": "t/1", "prompt": "Write add(a, b).", "test_code": secret_test,
         "canonical_solution": secret_canonical,
-        "grader": lambda content: SandboxResult(passed=("return a + b" in content), elapsed_s=0.01),
+        "grader": lambda content: SandboxResult(
+            passed=("return a + b" in content),
+            timed_out=False,
+            memory_exceeded=False,
+            exit_code=0 if "return a + b" in content else 1,
+            stdout="",
+            stderr="",
+            elapsed_s=0.01,
+        ),
     }]
     tree_out, tree_log = tmp_path / "tree.jsonl", tmp_path / "tree_log.jsonl"
     cfg = EvalConfig(benchmark="custom_v4", seed=42, loops=2, kv_mode="per_loop", max_tokens=256, thinking=False)
@@ -132,7 +140,15 @@ def test_preserves_min_solve_budget_in_b_and_select() -> None:
 def test_compare_strict_checks_and_cli_defaults(tmp_path: Path) -> None:
     tasks = [{
         "task_id": "t/1", "prompt": "Write add(a, b).",
-        "grader": lambda content: SandboxResult(passed=("return a + b" in content), elapsed_s=0.01),
+        "grader": lambda content: SandboxResult(
+            passed=("return a + b" in content),
+            timed_out=False,
+            memory_exceeded=False,
+            exit_code=0 if "return a + b" in content else 1,
+            stdout="",
+            stderr="",
+            elapsed_s=0.01,
+        ),
     }]
 
     def lin_client(prompt: str, **kwargs: Any) -> dict[str, Any]:
