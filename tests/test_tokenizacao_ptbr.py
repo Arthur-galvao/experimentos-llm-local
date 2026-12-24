@@ -212,6 +212,14 @@ def test_model_extension_compatibility_with_distinct_config_shapes() -> None:
     assert incompatible["compatible"] is False
     assert incompatible["errors"]
 
+    collision = assess_model_extension_compatibility(
+        extended,
+        {"vocab_size": 260, "eos_token_id": [257, 259], "pad_token_id": 257},
+    )
+    assert collision["compatible"] is False
+    assert collision["extension_control_token_collisions"] == {"eos_token_id": [257], "pad_token_id": [257]}
+    assert any("BOS/EOS/PAD" in error for error in collision["errors"])
+
 
 def test_metrics_fertility_bytes_coverage_and_roundtrip() -> None:
     base = ByteTokenizerAdapter()

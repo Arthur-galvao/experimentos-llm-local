@@ -163,7 +163,7 @@ Interpretação dos campos principais do JSON:
 - `holdout.champion_gate_pass`: gate confirmatório;
 - `recommendation.action`: `candidate_for_post_training_validation` ou `keep_base_conservative`; `extension_adoption_authorized` permanece `false` e adoção depende de validação real em pós-treino;
 - `recommendation.blocked_reasons`: motivos estruturais/metodológicos do bloqueio, incluindo controle sintético, probes regredidos ou incompatibilidade de embeddings;
-- `embedding_extension_plan`: decomposição base, requisitos de linhas novas e compatibilidade estrutural opcional com `config.json` (`vocab_size`, `tie_word_embeddings`, padding), sem carregar ou modificar pesos.
+- `embedding_extension_plan`: decomposição base, requisitos de linhas novas e compatibilidade estrutural opcional com `config.json` (`vocab_size`, `tie_word_embeddings`, padding e colisão dos IDs adicionados com BOS/EOS/PAD, inclusive listas), sem carregar ou modificar pesos.
 
 ## 6. Adaptação de vocabulário no pós-treino preservando inglês
 

@@ -1135,6 +1135,28 @@ def assess_model_extension_compatibility(
             "as linhas já existem estruturalmente (possível padding), mas ainda exigem inicialização/validação explícita"
         )
 
+    control_token_ids: dict[str, list[int]] = {}
+    extension_ids = set(extended.extension_id_map.values())
+    control_collisions: dict[str, list[int]] = {}
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        raw_ids = model_config.get(key)
+        if raw_ids is None:
+            continue
+        values = raw_ids if isinstance(raw_ids, (list, tuple)) else [raw_ids]
+        parsed: set[int] = set()
+        for value in values:
+            try:
+                parsed.add(int(value))
+            except (TypeError, ValueError):
+                warnings.append(f"{key} contém valor não inteiro ignorado: {value!r}")
+        if parsed:
+            control_token_ids[key] = sorted(parsed)
+            collision = sorted(parsed.intersection(extension_ids))
+            if collision:
+                control_collisions[key] = collision
+    if control_collisions:
+        errors.append(f"IDs adicionados colidem com BOS/EOS/PAD do config: {control_collisions}")
+
     if tied is True:
         matrix_requirement = "tied: expandir/inicializar uma matriz compartilhada de entrada e saída"
     elif tied is False:
@@ -1152,6 +1174,8 @@ def assess_model_extension_compatibility(
         "required_rows": required_rows,
         "extension_count": extension_count,
         "rows_to_add_beyond_current_config": rows_to_add,
+        "control_token_ids": control_token_ids,
+        "extension_control_token_collisions": control_collisions,
         "matrix_requirement": matrix_requirement,
         "errors": errors,
         "warnings": warnings,
