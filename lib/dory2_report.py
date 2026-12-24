@@ -42,6 +42,7 @@ PROTOCOL_FIELDS = (
     "protocol_version",
     "dataset_version",
     "harness",
+    "protocol_id",
 )
 
 
@@ -83,6 +84,10 @@ class EvalRecord:
     kv_mode: str
     protocol: str
     source: str = ""
+    thinking: bool | str | None = None
+    task_sha256: str | None = None
+    shard_index: int | None = None
+    num_shards: int | None = None
 
     @property
     def pair_key(self) -> tuple[str, str, int]:
@@ -197,6 +202,42 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
     else:
         loops = raw_loops
 
+    raw_thinking = row.get("thinking")
+    if raw_thinking is None:
+        thinking: bool | str | None = None
+    elif isinstance(raw_thinking, bool):
+        thinking = raw_thinking
+    elif isinstance(raw_thinking, str) and raw_thinking.strip():
+        thinking = raw_thinking.strip()
+    else:
+        raise ReportValidationError(f"{ctx}: field 'thinking' must be a boolean, non-empty string, or null")
+
+    raw_sha = row.get("task_sha256")
+    if raw_sha is None:
+        task_sha256: str | None = None
+    elif isinstance(raw_sha, str) and raw_sha.strip():
+        task_sha256 = raw_sha.strip()
+    else:
+        raise ReportValidationError(f"{ctx}: field 'task_sha256' must be a non-empty string or null")
+
+    shard_index = _optional_nonneg_int(row, "shard_index", ctx)
+    raw_num_shards = row.get("num_shards")
+    if raw_num_shards is None:
+        num_shards: int | None = None
+    elif isinstance(raw_num_shards, bool) or not isinstance(raw_num_shards, int) or raw_num_shards < 1:
+        raise ReportValidationError(f"{ctx}: field 'num_shards' must be an integer >= 1 or null")
+    else:
+        num_shards = raw_num_shards
+
+    if (shard_index is None) != (num_shards is None):
+        raise ReportValidationError(
+            f"{ctx}: 'shard_index' and 'num_shards' must either both be provided or both be null/absent"
+        )
+    if shard_index is not None and num_shards is not None and shard_index >= num_shards:
+        raise ReportValidationError(
+            f"{ctx}: 'shard_index' ({shard_index}) must be < 'num_shards' ({num_shards})"
+        )
+
     protocol = _extract_protocol(row)
 
     return EvalRecord(
@@ -216,6 +257,10 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
         kv_mode=kv_mode,
         protocol=protocol,
         source=source,
+        thinking=thinking,
+        task_sha256=task_sha256,
+        shard_index=shard_index,
+        num_shards=num_shards,
     )
 
 
@@ -269,6 +314,55 @@ def index_by_arm(records: Iterable[EvalRecord]) -> dict[str, dict[tuple[str, str
     return by_arm
 
 
+def _validate_arm_benchmark_consistency(
+    arm_name: str,
+    arm_map: dict[tuple[str, str, int], EvalRecord],
+    keys_by_benchmark: dict[str, list[tuple[str, str, int]]],
+) -> None:
+    """Validate (model, loops, kv_mode, thinking) consistency and shard coverage per benchmark."""
+    for bench, keys in sorted(keys_by_benchmark.items()):
+        expected_cfg: tuple[str, int | None, str, bool | str | None] | None = None
+        sharded_records: list[EvalRecord] = []
+        unsharded_count = 0
+
+        for key in keys:
+            rec = arm_map[key]
+            cfg = (rec.model, rec.loops, rec.kv_mode, rec.thinking)
+            if expected_cfg is None:
+                expected_cfg = cfg
+            elif cfg != expected_cfg:
+                raise ProtocolMismatchError(
+                    f"Inconsistent arm config (model, loops, kv_mode, thinking) in arm '{arm_name}' "
+                    f"for benchmark '{bench}': {expected_cfg} vs {cfg} (key {key})"
+                )
+            if rec.shard_index is not None and rec.num_shards is not None:
+                sharded_records.append(rec)
+            else:
+                unsharded_count += 1
+
+        if sharded_records:
+            if unsharded_count > 0:
+                raise ProtocolMismatchError(
+                    f"Mixed sharded and unsharded records in arm '{arm_name}' for benchmark '{bench}'"
+                )
+            num_shards_set = {rec.num_shards for rec in sharded_records}
+            if len(num_shards_set) != 1:
+                raise ProtocolMismatchError(
+                    f"Inconsistent num_shards in arm '{arm_name}' for benchmark '{bench}': "
+                    f"{sorted(num_shards_set)}"
+                )
+            num_shards = next(iter(num_shards_set))
+            assert num_shards is not None
+            observed = {rec.shard_index for rec in sharded_records if rec.shard_index is not None}
+            expected_shards = set(range(num_shards))
+            missing_shards = sorted(expected_shards - observed)
+            if missing_shards:
+                raise MissingPairError(
+                    f"Incomplete shard coverage in arm '{arm_name}' for benchmark '{bench}': "
+                    f"missing shard_index {missing_shards} of 0..{num_shards - 1}"
+                )
+
+
 def validate_strict_pairing(
     by_arm: dict[str, dict[tuple[str, str, int], EvalRecord]],
     baseline: str,
@@ -311,8 +405,9 @@ def validate_strict_pairing(
 
     sorted_keys = sorted(keys_b)
 
-    # Check protocol consistency per pair and per benchmark.
+    # Check protocol and task_sha256 consistency per pair and per benchmark.
     protocol_by_benchmark: dict[str, str] = {}
+    keys_by_benchmark: dict[str, list[tuple[str, str, int]]] = {}
     for key in sorted_keys:
         rb = base_map[key]
         rc = cand_map[key]
@@ -321,7 +416,14 @@ def validate_strict_pairing(
                 f"Protocol mismatch for key {key}: baseline '{baseline}' has "
                 f"'{rb.protocol}' vs candidate '{candidate}' has '{rc.protocol}'"
             )
+        if rb.task_sha256 is not None or rc.task_sha256 is not None:
+            if rb.task_sha256 != rc.task_sha256:
+                raise ProtocolMismatchError(
+                    f"task_sha256 mismatch for key {key}: baseline '{baseline}' has "
+                    f"'{rb.task_sha256}' vs candidate '{candidate}' has '{rc.task_sha256}'"
+                )
         bench = key[0]
+        keys_by_benchmark.setdefault(bench, []).append(key)
         prev_proto = protocol_by_benchmark.get(bench)
         if prev_proto is None:
             protocol_by_benchmark[bench] = rb.protocol
@@ -329,6 +431,9 @@ def validate_strict_pairing(
             raise ProtocolMismatchError(
                 f"Mixed protocols within benchmark '{bench}': '{prev_proto}' vs '{rb.protocol}' (key {key})"
             )
+
+    _validate_arm_benchmark_consistency(baseline, base_map, keys_by_benchmark)
+    _validate_arm_benchmark_consistency(candidate, cand_map, keys_by_benchmark)
 
     if strict_single_protocol:
         distinct = sorted(set(protocol_by_benchmark.values()))
@@ -894,6 +999,11 @@ def build_report(
     eligible_extra_arms: dict[str, dict[tuple[str, str, int], EvalRecord]] = {}
     excluded_extra_arms: dict[str, str] = {}
 
+    keys_by_benchmark: dict[str, list[tuple[str, str, int]]] = {}
+    for key in sorted_keys:
+        keys_by_benchmark.setdefault(key[0], []).append(key)
+
+    base_map = by_arm[baseline]
     for arm_name, arm_map in sorted(by_arm.items()):
         if arm_name in (baseline, candidate):
             continue
@@ -901,16 +1011,29 @@ def build_report(
             excluded_extra_arms[arm_name] = "key_set_mismatch_with_baseline_candidate"
             continue
         proto_ok = True
+        sha_ok = True
         for key in sorted_keys:
             if arm_map[key].protocol != protocol_by_benchmark[key[0]]:
                 proto_ok = False
                 break
+            rb_sha = base_map[key].task_sha256
+            ra_sha = arm_map[key].task_sha256
+            if (rb_sha is not None or ra_sha is not None) and rb_sha != ra_sha:
+                sha_ok = False
+                break
         if not proto_ok:
             excluded_extra_arms[arm_name] = "protocol_mismatch"
             continue
+        if not sha_ok:
+            excluded_extra_arms[arm_name] = "task_sha256_mismatch"
+            continue
+        try:
+            _validate_arm_benchmark_consistency(arm_name, arm_map, keys_by_benchmark)
+        except ReportValidationError:
+            excluded_extra_arms[arm_name] = "arm_config_or_shard_inconsistency"
+            continue
         eligible_extra_arms[arm_name] = arm_map
 
-    base_map = by_arm[baseline]
     cand_map = by_arm[candidate]
 
     # Per-benchmark sections
