@@ -4,11 +4,12 @@ Desenho experimental e implementação básica (CPU/PyTorch) de **Dr. GRPO offli
 
 ## Desenho Experimental
 
-- **Hipótese**: otimizar a política com vantagem centrada por grupo sem normalização por desvio-padrão (Dr. GRPO) e penalidade linear de comprimento/custo (`len_alpha=0.1`) reduz tokens gerados por acerto em código/raciocínio sem degradar `pass@1`, evitando o viés de dificuldade e o viés de comprimento do GRPO padrão.
+- **Hipótese**: otimizar a política com vantagem centrada por grupo sem normalização por desvio-padrão (Dr. GRPO) e penalidade de comprimento/custo limitada (`len_alpha=0.1`) reduz tokens gerados por acerto em código/raciocínio sem degradar `pass@1`, evitando o viés de dificuldade e o viés de comprimento do GRPO padrão.
 - **Controle vs Tratamento**:
-  - **Controle (`len_alpha=0.0`)**: recompensa pura de acerto (`1.0` se passou no sandbox e não vazio, `0.0` caso contrário).
-  - **Tratamento (`len_alpha=0.1`)**: `acerto - len_alpha * max(0, completion_tokens - free_tokens) / l_ref * (1 + loop_cost_scale * (loops - 1)) - truncated_penalty`.
-- **Vantagem por grupo (Dr. GRPO)**: para cada `task_id` com `G >= 2` seeds distintas, `A_i = r_i - mean(r_1..r_G)` (sem dividir por `std`; `--normalize-std` existe apenas como ablação).
+  - **Controle (`len_alpha=0.0`)**: recompensa pura de acerto (`1.0` se passou no sandbox e não vazio, `0.0` caso contrário), sem qualquer penalidade de comprimento, loops ou truncamento.
+  - **Tratamento (`len_alpha>0`)**: a penalidade é aplicada **somente a acertos**. Falhas (inclusive vazias, longas ou truncadas) têm recompensa fixa `0.0`. Para um acerto, a penalidade bruta é `len_alpha * max(0, completion_tokens - free_tokens) / l_ref * (1 + loop_cost_scale * (loops - 1)) + truncated_penalty` (o termo de truncamento só entra se `truncated=True`), e a recompensa final é `max(R_min, 1.0 - penalidade_bruta)`, com `R_min=0.001`.
+- **Garantia `acerto > falha`**: como a recompensa de acerto tem piso positivo `R_min`, qualquer acerto — mesmo com 11k ou 100k tokens, `loops=4`, truncamento e `len_alpha` alto — permanece estritamente acima da recompensa de falha (`0.0`). Assim, uma solução correta longa nunca vale menos que uma falha curta; a penalidade apenas ordena acertos entre si até o piso.
+- **Vantagem por grupo (Dr. GRPO)**: para cada `task_id` com `G >= 2` seeds distintas, `A_i = r_i - mean(r_1..r_G)` (sem dividir por `std`; `--normalize-std` existe apenas como ablação). Se todos os rollouts do grupo errarem, todas as recompensas são `0.0` e todas as vantagens são exatamente `0.0`; o grupo é contabilizado como `zero_variance_groups` e pode ser descartado com `--drop-zero-variance`.
 - **Objetivo mascarado**: perda PPO/GRPO com clipping (`clip_eps=0.2`) aplicada estritamente sobre tokens de `completion_mask` (prompt e padding zerados), opcionalmente normalizada por `B * max_completion_len` e com termo KL contra `ref_logprobs`.
 - **Métricas de avaliação**: comparar controle vs tratamento via `python -m scripts.dory2_report` (pareado por `(benchmark, task_id, seed)`): `pass@1` (McNemar + bootstrap IC), `completion_tokens_per_pass`, `seconds_per_pass`, `truncated_rate`, `empty_rate` e fronteira de Pareto.
 

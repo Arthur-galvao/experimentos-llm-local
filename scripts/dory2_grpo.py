@@ -27,6 +27,7 @@ from lib.dory2_grpo import (
     GrpoRewardConfig,
     build_grpo_dataset,
     compute_group_advantages,
+    compute_grpo_reward,
     compute_old_logprobs,
     dr_grpo_step,
     load_rollout_jsonl,
@@ -87,7 +88,13 @@ def _cmd_smoke_cpu(args: argparse.Namespace) -> int:
         dtype=torch.float32,
     )
     old_lp = compute_old_logprobs(model, input_ids, target_ids, mask)
-    rewards = [1.0 - args.len_alpha * 0.25, 1.0 - args.len_alpha * 1.0, 0.0, 0.0 - args.len_alpha * 0.5]
+    reward_cfg = GrpoRewardConfig(len_alpha=args.len_alpha, l_ref=1024.0)
+    rewards = [
+        compute_grpo_reward({"passed": True, "completion_tokens": 256, "loops": 1}, reward_cfg),
+        compute_grpo_reward({"passed": True, "completion_tokens": 1024, "loops": 1}, reward_cfg),
+        compute_grpo_reward({"passed": False, "completion_tokens": 128, "loops": 1}, reward_cfg),
+        compute_grpo_reward({"passed": False, "completion_tokens": 512, "loops": 1}, reward_cfg),
+    ]
     adv = torch.tensor(compute_group_advantages(rewards), dtype=torch.float32)
 
     history = []

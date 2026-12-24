@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 
 from lib.dory2_grpo import (
+    MIN_PASS_REWARD,
     GrpoRewardConfig,
     build_grpo_dataset,
     compute_group_advantages,
@@ -78,7 +79,29 @@ def test_reward_len_alpha_vs_control() -> None:
     # loops=2 -> cost_factor=1.5; short excess=0.25 -> 1 - 0.1*0.25*1.5 = 0.9625
     assert r_short == pytest.approx(0.9625)
     assert r_long == pytest.approx(1.0 - 0.1 * 2.0 * 1.5)
-    assert r_short > r_long > 0.0 > r_fail
+    assert r_fail == 0.0
+    assert r_short > r_long > r_fail
+
+
+def test_reward_extreme_pass_always_beats_short_failure() -> None:
+    cfg = GrpoRewardConfig(len_alpha=5.0, l_ref=1024.0, loop_cost_scale=1.0, truncated_penalty=100.0)
+    fail_short = _rollout(passed=False, completion_tokens=10, loops=1)
+
+    for tokens in (11_000, 100_000):
+        extreme_pass = _rollout(passed=True, completion_tokens=tokens, loops=4, truncated=True)
+        r_pass = compute_grpo_reward(extreme_pass, cfg)
+        r_fail = compute_grpo_reward(fail_short, cfg)
+        assert r_pass == pytest.approx(MIN_PASS_REWARD)
+        assert r_pass > r_fail == 0.0
+
+
+def test_reward_len_alpha_zero_control_even_at_extremes() -> None:
+    cfg = GrpoRewardConfig(len_alpha=0.0, l_ref=1024.0, loop_cost_scale=10.0, truncated_penalty=10.0)
+    extreme_pass = _rollout(passed=True, completion_tokens=100_000, loops=4, truncated=True)
+    extreme_fail = _rollout(passed=False, completion_tokens=100_000, loops=4, truncated=True)
+
+    assert compute_grpo_reward(extreme_pass, cfg) == 1.0
+    assert compute_grpo_reward(extreme_fail, cfg) == 0.0
 
 
 def test_dr_grpo_group_advantages_no_std_bias() -> None:
@@ -94,6 +117,25 @@ def test_dr_grpo_group_advantages_no_std_bias() -> None:
 
     # Zero-variance group
     assert compute_group_advantages([0.5, 0.5], normalize_std=True) == [0.0, 0.0]
+
+
+def test_all_wrong_group_has_exactly_zero_advantages() -> None:
+    rows = [
+        _rollout("taco/all-wrong", seed=1, passed=False, completion_tokens=10),
+        _rollout("taco/all-wrong", seed=2, passed=False, completion_tokens=100_000, loops=4, truncated=True),
+    ]
+    examples, summary = build_grpo_dataset(
+        rows,
+        reward_cfg=GrpoRewardConfig(len_alpha=5.0, loop_cost_scale=1.0, truncated_penalty=100.0),
+        min_group_size=2,
+    )
+
+    assert [ex["reward"] for ex in examples] == [0.0, 0.0]
+    assert [ex["advantage"] for ex in examples] == [0.0, 0.0]
+    assert summary["zero_variance_groups"] == 1
+
+    adv_torch = torch.tensor([ex["advantage"] for ex in examples], dtype=torch.float64)
+    assert torch.equal(adv_torch, torch.zeros(2, dtype=torch.float64))
 
 
 def test_build_grpo_dataset_grouping_and_no_fake_logprobs() -> None:
