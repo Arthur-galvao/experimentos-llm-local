@@ -18,10 +18,10 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from lib.tokenizacao_ptbr_instructions import evaluate_instruction_response_file
 from lib.tokenizacao_ptbr import (
     DEFAULT_BUDGETS,
     HFTokenizerAdapter,
-    evaluate_instruction_response_file,
     load_jsonl,
     load_utf8_documents,
     run_bilingual_extension_experiment,
@@ -43,11 +43,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--tokenizer-json", default=None, help="tokenizer.json local opcional; nunca faz download.")
     parser.add_argument("--model-config-json", default=None, help="config.json local opcional para verificar vocab_size/tie_word_embeddings sem carregar pesos.")
-    parser.add_argument(
-        "--no-stdlib-tokenizer-fallback",
-        action="store_true",
-        help="Falha se o pacote opcional 'tokenizers' estiver ausente em vez de usar fallback BPE simples.",
-    )
     parser.add_argument("--budgets", default=",".join(str(x) for x in DEFAULT_BUDGETS), help="Budgets de extensão separados por vírgula.")
     parser.add_argument("--reference-vocab-size", type=int, default=1024, help="Tamanho do byte-BPE de referência quando não há tokenizer externo.")
     parser.add_argument("--special-token", action="append", default=[], help="Token especial literal do tokenizer de referência; repita se necessário.")
@@ -59,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-selection-chars", type=int, default=25_000, help="Teto determinístico de caracteres de validation usado na seleção greedy; 0 desativa.")
     parser.add_argument("--en-regression-tolerance", type=int, default=0, help="Tolerância em tokens para regressão EN; default conservador 0.")
     parser.add_argument("--min-candidate-gain", type=int, default=1, help="Ganho marginal mínimo em tokens PT-BR na validation para aceitar um token.")
-    parser.add_argument("--min-ptbr-improvement", type=float, default=0.01, help="Ganho relativo mínimo PT-BR para recomendar extensão; default 0.01 (1%%).")
+    parser.add_argument("--min-ptbr-improvement", type=float, default=0.01, help="Ganho relativo mínimo PT-BR para liberar candidato; default 0.01 (1%%).")
     parser.add_argument("--output", default=None, help="JSON de saída do experimento de tokenização (stdout se omitido).")
 
     parser.add_argument("--instruction-tasks", default=None, help="JSONL de tarefas pareadas de compreensão de instruções.")
@@ -113,10 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             en_docs = load_utf8_documents(args.en_corpus, split_mode=args.split_mode)
             base = None
             if args.tokenizer_json:
-                base = HFTokenizerAdapter.from_file(
-                    args.tokenizer_json,
-                    allow_stdlib_fallback=not args.no_stdlib_tokenizer_fallback,
-                )
+                base = HFTokenizerAdapter.from_file(args.tokenizer_json)
             model_config = None
             if args.model_config_json:
                 model_config = json.loads(Path(args.model_config_json).read_text(encoding="utf-8"))

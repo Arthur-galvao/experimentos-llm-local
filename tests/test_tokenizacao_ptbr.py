@@ -5,35 +5,56 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+
+import pytest
 from pathlib import Path
 
+from lib.tokenizacao_ptbr_instructions import (
+    evaluate_instruction_response_file,
+    score_instruction_check,
+    validate_instruction_tasks,
+)
 from lib.tokenizacao_ptbr import (
-    _BYTE_ENCODER,
     _OccurrenceTokenCounter,
+    _capped_bilingual_documents,
+    _language_metric_pair,
+    _move_cross_language_shared_to_discovery,
     ByteBPETokenizerAdapter,
     ByteTokenizerAdapter,
     CandidateToken,
     ExtendedTokenizerAdapter,
     HFTokenizerAdapter,
-    TokenizerJsonBPEAdapter,
     assess_model_extension_compatibility,
     compare_metric_tokens,
     deterministic_split,
     embedding_extension_plan,
     evaluate_corpus,
-    evaluate_instruction_response_file,
     generate_ptbr_candidates,
     load_jsonl,
     run_bilingual_extension_experiment,
-    score_instruction_check,
     select_extension_sequence,
     train_byte_bpe_tokenizer,
     validate_extension_integrity,
+    load_utf8_documents,
 )
 from scripts import tokenizacao_ptbr as cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests" / "fixtures"
+
+
+def _byte_encoder() -> dict[int, str]:
+    bs = list(range(ord("!"), ord("~") + 1))
+    bs += list(range(ord("¡"), ord("¬") + 1))
+    bs += list(range(ord("®"), ord("ÿ") + 1))
+    cs = list(bs)
+    extra = 0
+    for byte in range(256):
+        if byte not in bs:
+            bs.append(byte)
+            cs.append(256 + extra)
+            extra += 1
+    return dict(zip(bs, (chr(n) for n in cs)))
 
 
 def test_byte_adapter_roundtrip_accents_unicode_code_and_specials() -> None:
@@ -73,6 +94,54 @@ def test_extended_adapter_append_only_ids_specials_and_roundtrip() -> None:
     assert integrity["existing_ids_preserved_structurally"] is True
     assert integrity["special_tokens_preserved"] is True
     assert integrity["extension_ids"] == [257, 258]
+
+
+def test_extended_adapter_rejects_special_boundary_overlap_and_preserves_adjacent_special() -> None:
+    base = ByteTokenizerAdapter({"<|im_end|>": 256})
+    with pytest.raises(ValueError, match="sobreposição de borda"):
+        ExtendedTokenizerAdapter(base, ["foo<|"])
+    extended = ExtendedTokenizerAdapter(base, ["foo"])
+    assert extended.encode("foo<|im_end|>") == [257, 256]
+
+
+def test_extended_adapter_does_not_force_single_word_special_inside_text() -> None:
+    class SingleWordSpecialTokenizer(ByteTokenizerAdapter):
+        @property
+        def special_tokens(self):
+            return {"<|im_end|>": 300}
+
+        def encode(self, text: str) -> list[int]:
+            return [300] if text == "<|im_end|>" else super().encode(text)
+
+        def decode(self, ids) -> str:
+            return "<|im_end|>" if list(ids) == [300] else super().decode(ids)
+
+    base = SingleWordSpecialTokenizer()
+    extended = ExtendedTokenizerAdapter(base, ["foo"])
+    assert extended.encode("<|im_end|>") == [300]
+    assert 300 not in extended.encode("x<|im_end|>")
+    assert validate_extension_integrity(base, extended)["special_tokens_preserved"] is True
+
+
+def test_extended_adapter_rejects_token_already_atomic_in_base() -> None:
+    class AtomicTokenizer(ByteTokenizerAdapter):
+        def encode(self, text: str) -> list[int]:
+            return [0] if text == "ação" else super().encode(text)
+
+        def decode(self, ids) -> str:
+            return "ação" if list(ids) == [0] else super().decode(ids)
+
+    with pytest.raises(ValueError, match="já existe"):
+        ExtendedTokenizerAdapter(AtomicTokenizer(), ["ação"])
+
+    class VocabOnlyTokenizer(ByteTokenizerAdapter):
+        def has_exact_token(self, token: str) -> bool:
+            return token == "ção"
+
+    with pytest.raises(ValueError, match="já existe"):
+        ExtendedTokenizerAdapter(VocabOnlyTokenizer(), ["ção"])
+    candidates = generate_ptbr_candidates(["ção ção ção"], VocabOnlyTokenizer(), min_frequency=3)
+    assert "ção" not in {candidate.text for candidate in candidates}
 
 
 def test_occurrence_counter_matches_extended_adapter_exactly_on_mixed_text() -> None:
@@ -143,6 +212,42 @@ def test_metrics_fertility_bytes_coverage_and_roundtrip() -> None:
     comparison = compare_metric_tokens(metrics, evaluate_corpus(extended, ["olá", "def f(x):\n    return x  # coração 😀"]))
     assert comparison["tokens_saved"] > 0
     assert set(comparison) >= {"baseline_tokens", "variant_tokens", "tokens_saved", "token_delta"}
+
+
+def test_roundtrip_regressions_are_per_document_not_masked_by_repairs() -> None:
+    class SwitchTokenizer:
+        def __init__(self, decoded):
+            self.decoded = decoded
+
+        @property
+        def vocab_size(self):
+            return 3
+
+        @property
+        def next_token_id(self):
+            return 3
+
+        @property
+        def special_tokens(self):
+            return {}
+
+        @property
+        def unk_token_id(self):
+            return None
+
+        def encode(self, text: str) -> list[int]:
+            return [{"a": 1, "b": 2}[text]]
+
+        def decode(self, ids) -> str:
+            return self.decoded[list(ids)[0]]
+
+    base = SwitchTokenizer({1: "a", 2: "bad"})
+    variant = SwitchTokenizer({1: "bad", 2: "b"})
+    report = _language_metric_pair(base, variant, ["a", "b"])
+    assert report["comparison"]["roundtrip_exact_ratio_delta"] == 0
+    assert report["comparison"]["roundtrip_regressions"] == 1
+    assert report["comparison"]["roundtrip_regression_document_indexes"] == [0]
+    assert report["comparison"]["roundtrip_repaired_documents"] == 1
 
 
 def test_deterministic_split_dedupes_and_separates_discovery_validation_holdout() -> None:
@@ -224,6 +329,45 @@ def test_en_tolerance_is_cumulative_not_per_candidate() -> None:
     assert rejected["accepted"] is False
 
 
+def test_candidate_frequency_does_not_count_full_word_twice() -> None:
+    candidates = generate_ptbr_candidates(["abc abc"], ByteTokenizerAdapter(), min_frequency=3)
+    assert "abc" not in {candidate.text for candidate in candidates}
+
+
+def test_bilingual_reference_cap_keeps_en_and_cross_language_overlap_leaves_holdout() -> None:
+    capped = _capped_bilingual_documents(["p" * 100], ["english text"], 10)
+    assert capped[0] == "p" * 5
+    assert capped[1].startswith("engli")
+
+    shared = "shared exact line"
+    pt = [shared] + [f"pt único {idx}" for idx in range(9)]
+    en = [shared] + [f"en unique {idx}" for idx in range(9)]
+    report = run_bilingual_extension_experiment(
+        pt,
+        en,
+        base_tokenizer=ByteTokenizerAdapter(),
+        budgets=(1,),
+        candidate_min_frequency=100,
+        max_selection_chars=None,
+    )
+    assert report["cross_language_exact_overlap"]["shared_documents"] == 1
+    for split in (report["splits"]["ptbr"], report["splits"]["en"]):
+        assert split["validation"]["documents"] > 0
+        assert split["holdout"]["documents"] > 0
+    harmonized, moved = _move_cross_language_shared_to_discovery(
+        {"discovery": ["d"], "validation": [shared], "holdout": ["h"]}, {shared}
+    )
+    assert moved == 1
+    assert shared in harmonized["discovery"]
+    assert shared not in harmonized["validation"] + harmonized["holdout"]
+
+
+def test_load_utf8_documents_preserves_crlf_in_document_mode(tmp_path: Path) -> None:
+    path = tmp_path / "crlf.txt"
+    path.write_bytes("linha a\r\nlinha b\r\n".encode("utf-8"))
+    assert load_utf8_documents([path], split_mode="documents") == ["linha a\r\nlinha b\r\n"]
+
+
 def test_frequency_and_marginal_selection_measure_real_savings_with_en_constraint() -> None:
     base = ByteTokenizerAdapter()
     candidates = [
@@ -260,7 +404,7 @@ def test_frequency_and_marginal_selection_measure_real_savings_with_en_constrain
     assert all(step["marginal_en_token_delta"] == 0 for step in frequency["steps"])
 
 
-def test_bilingual_experiment_reports_holdout_pt_en_and_conservative_append_only_recommendation() -> None:
+def test_bilingual_experiment_reports_holdout_pt_en_and_post_training_candidate() -> None:
     pt = [
         f"item {idx}: coração coração coração ação ação ação organização organização organização"
         for idx in range(30)
@@ -292,8 +436,11 @@ def test_bilingual_experiment_reports_holdout_pt_en_and_conservative_append_only
     assert report["selection"]["strategies"]["frequency"]["selected_count"] > 0
     assert report["selection"]["strategies"]["marginal"]["selected_count"] > 0
     assert report["holdout"]["entries"]
-    assert report["recommendation"]["action"] == "extend_append_only"
+    assert report["recommendation"]["action"] == "candidate_for_post_training_validation"
     assert report["recommendation"]["extension_tokens"]
+    assert report["recommendation"]["extension_adoption_authorized"] is False
+    assert report["recommendation"]["post_training_validation_required"] is True
+    assert report["recommendation"]["blocked_reasons"] == []
     ids = list(report["recommendation"]["extension_ids"].values())
     assert min(ids) >= base.next_token_id
     champion = next(row for row in report["holdout"]["entries"] if row["strategy"] == report["recommendation"]["strategy"])
@@ -304,6 +451,21 @@ def test_bilingual_experiment_reports_holdout_pt_en_and_conservative_append_only
     assert report["embedding_extension_plan"]["model_compatibility"]["status"] == "rows_already_allocated"
     assert report["embedding_extension_plan"]["model_compatibility"]["compatible"] is True
     assert all(row["baseline"]["roundtrip_exact"] is True for row in report["roundtrip_probes"])
+    assert all(row["regression_vs_baseline"] is False for row in report["roundtrip_probes"])
+
+    incompatible_report = run_bilingual_extension_experiment(
+        pt,
+        en,
+        base_tokenizer=base,
+        budgets=(2,),
+        candidate_min_frequency=4,
+        max_candidates=32,
+        marginal_pool_size=12,
+        max_selection_chars=None,
+        model_config={"vocab_size": 200, "tie_word_embeddings": True},
+    )
+    assert incompatible_report["recommendation"]["action"] == "keep_base_conservative"
+    assert any("embeddings/saída incompatíveis" in reason for reason in incompatible_report["recommendation"]["blocked_reasons"])
 
 
 def test_bilingual_experiment_conservatively_keeps_base_without_candidates() -> None:
@@ -328,8 +490,9 @@ def test_bilingual_experiment_conservatively_keeps_base_without_candidates() -> 
     assert report["holdout"]["baseline_metrics"]["en"]["documents"] > 0
 
 
-def test_hf_tokenizer_json_fallback_local_roundtrip(tmp_path: Path) -> None:
-    vocab = {_BYTE_ENCODER[idx]: idx for idx in range(256)}
+def test_hf_tokenizer_json_local_roundtrip(tmp_path: Path) -> None:
+    pytest.importorskip("tokenizers")
+    vocab = {_byte_encoder()[idx]: idx for idx in range(256)}
     vocab["<unk>"] = 299
     special_id = 300
     vocab["<|im_end|>"] = special_id
@@ -361,15 +524,10 @@ def test_hf_tokenizer_json_fallback_local_roundtrip(tmp_path: Path) -> None:
             }
         ],
     }
-    fallback = TokenizerJsonBPEAdapter(tokenizer_json)
-    text = "coração ação 😀 <|im_end|>"
-    assert fallback.decode(fallback.encode(text)) == text
-    assert fallback.encode("<|im_end|>") == [special_id]
-    assert fallback.decode([299]) == "<unk>"
-
     path = tmp_path / "tokenizer.json"
     path.write_text(json.dumps(tokenizer_json), encoding="utf-8")
     adapter = HFTokenizerAdapter.from_file(path)
+    text = "coração ação 😀 <|im_end|>"
     assert adapter.decode(adapter.encode(text)) == text
     assert adapter.encode("<|im_end|>") == [special_id]
     assert adapter.decode([299]) == "<unk>"
@@ -396,6 +554,26 @@ def test_instruction_response_file_scores_accuracy_regressions_and_improvements(
     assert pt_format["control"]["checks"][0]["detail"]["keys"] == ["extra", "resumo", "status"]
     assert len(pt_format["control"]["response_sha256"]) == 64
     assert pt_format["control"]["response_characters"] > 0
+
+
+def test_instruction_scorer_rejects_invalid_inputs_and_separates_synthetic_rows() -> None:
+    tasks = load_jsonl(FIXTURES / "tokenizacao_ptbr_instruction_tasks.jsonl")
+    responses = load_jsonl(FIXTURES / "tokenizacao_ptbr_instruction_responses_synthetic.jsonl")
+    report = evaluate_instruction_response_file(tasks, responses)
+    synthetic_stats = report["languages_by_response_class"]["pt-BR"]["synthetic"]["control"]
+    assert synthetic_stats["total"] == 3
+    assert report["languages_by_response_class"]["pt-BR"]["real"]["control"]["total"] == 0
+    assert report["per_task"][0]["response_class"] == "synthetic"
+
+    with pytest.raises(ValueError, match="response deve ser string"):
+        evaluate_instruction_response_file(tasks, [dict(responses[0], response=42), *responses[1:]])
+    with pytest.raises(ValueError, match="tarefa alheia"):
+        evaluate_instruction_response_file(
+            tasks,
+            [*responses, {"task_id": "alien", "arm": "control", "response": "x"}],
+        )
+    with pytest.raises(ValueError, match="exatamente uma tarefa pt-BR e uma en"):
+        validate_instruction_tasks(tasks[:1])
 
 
 def test_instruction_check_types_are_verifiable() -> None:
@@ -489,3 +667,6 @@ def test_cli_bilingual_experiment_smoke(tmp_path: Path) -> None:
     assert payload["splits"]["ptbr"]["holdout"]["documents"] > 0
     assert payload["holdout"]["entries"]
     assert payload["model_or_training_executed"] is False
+    assert payload["baseline_control"]["synthetic_reference"] is True
+    assert payload["recommendation"]["action"] == "keep_base_conservative"
+    assert payload["recommendation"]["extension_tokens"] == []

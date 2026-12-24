@@ -2,9 +2,9 @@
 
 O módulo não baixa modelos nem datasets.  Ele oferece:
 - um protocolo pequeno de encode/decode;
-- adaptadores determinísticos em stdlib (bytes, byte-BPE e tokenizer.json BPE local);
+- adaptadores determinísticos em stdlib (bytes e byte-BPE sintético de controle);
 - extensão append-only de tokens com medição PT-BR/EN em splits separados;
-- um avaliador verificável de respostas para piloto de compreensão de instruções.
+- integração com scoring verificável de respostas, mantido em módulo separado.
 
 Não é um framework completo nem executa treino/modelo.  As métricas de tokens são
 medidas de compressão/integridade, não evidência de melhor compreensão semântica.
@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 SCHEMA_VERSION = "tokenizacao_ptbr.v1"
-INSTRUCTION_SCHEMA_VERSION = "tokenizacao_ptbr_instructions.v1"
 
 DEFAULT_BUDGETS = (32, 64, 128)
 DEFAULT_DISCOVERY_RATIO = 0.70
@@ -75,6 +74,17 @@ def _group_literals_by_first_char(literals: Mapping[str, int]) -> dict[str, list
     for literal, token_id in sorted(literals.items(), key=lambda kv: (-len(kv[0]), kv[0])):
         grouped.setdefault(literal[0], []).append((literal, token_id))
     return grouped
+
+
+
+
+def _has_boundary_overlap(left: str, right: str) -> bool:
+    """Detecta sobreposição sufixo/prefixo que criaria ambiguidade em textos adjacentes."""
+    limit = min(len(left), len(right))
+    return any(
+        left.endswith(right[:size]) or right.endswith(left[:size])
+        for size in range(1, limit + 1)
+    )
 
 
 def _encode_with_literal_tokens(
@@ -195,6 +205,9 @@ class ByteBPETokenizerAdapter:
     @property
     def vocab_size(self) -> int:
         return len(self._id_to_bytes)
+
+    def has_exact_token(self, token: str) -> bool:
+        return token.encode("utf-8") in self._id_to_bytes.values()
 
     @property
     def next_token_id(self) -> int:
@@ -336,155 +349,11 @@ def train_byte_bpe_tokenizer(
     return ByteBPETokenizerAdapter(id_to_bytes, merge_id_pairs, specials)
 
 
-def _bytes_to_unicode() -> dict[int, str]:
-    """Mapa byte->char no formato GPT-2/RoBERTa, implementado em stdlib."""
-    bs = list(range(ord("!"), ord("~") + 1))
-    bs += list(range(ord("¡"), ord("¬") + 1))
-    bs += list(range(ord("®"), ord("ÿ") + 1))
-    cs = list(bs)
-    extra = 0
-    for byte in range(256):
-        if byte not in bs:
-            bs.append(byte)
-            cs.append(256 + extra)
-            extra += 1
-    return dict(zip(bs, (chr(n) for n in cs)))
-
-
-_BYTE_ENCODER = _bytes_to_unicode()
-_BYTE_DECODER = {v: k for k, v in _BYTE_ENCODER.items()}
-
-
-def _parse_hf_merge(raw: Any) -> tuple[str, str]:
-    if isinstance(raw, str):
-        left, sep, right = raw.partition(" ")
-        if not sep:
-            raise ValueError(f"Merge HF inválido: {raw!r}")
-        return left, right
-    if isinstance(raw, (list, tuple)) and len(raw) == 2:
-        return str(raw[0]), str(raw[1])
-    if isinstance(raw, dict):
-        return str(raw["first"]), str(raw["second"])
-    raise ValueError(f"Merge HF em formato não suportado: {raw!r}")
-
-
-class TokenizerJsonBPEAdapter:
-    """Fallback stdlib para `tokenizer.json` BPE byte-level simples.
-
-    É uma aproximação de conveniência para fixtures/offline.  Para métricas de produção,
-    prefira `HFTokenizerAdapter` com o pacote `tokenizers`, que executa a pipeline completa.
-    """
-
-    def __init__(self, tokenizer_obj: Mapping[str, Any], *, source: str = "tokenizer.json"):
-        model = tokenizer_obj.get("model")
-        if not isinstance(model, Mapping) or model.get("type") != "BPE":
-            raise ValueError("Fallback stdlib suporta apenas tokenizer.json com model.type='BPE'.")
-        vocab_raw = model.get("vocab")
-        if not isinstance(vocab_raw, Mapping):
-            raise ValueError("tokenizer.json BPE sem model.vocab.")
-        self._vocab = {str(k): int(v) for k, v in vocab_raw.items()}
-        self._id_to_token = {v: k for k, v in self._vocab.items()}
-        self._merge_ranks: dict[tuple[str, str], int] = {}
-        for rank, raw_merge in enumerate(model.get("merges", [])):
-            self._merge_ranks[_parse_hf_merge(raw_merge)] = rank
-        self.source = source
-
-        added: dict[str, int] = {}
-        for raw in tokenizer_obj.get("added_tokens", []) or []:
-            if isinstance(raw, Mapping) and raw.get("content") is not None and raw.get("id") is not None:
-                added[str(raw["content"])] = int(raw["id"])
-        self._special_tokens = _validate_special_tokens(added)
-        unk = model.get("unk_token")
-        self._unk_token_id = self._vocab.get(str(unk)) if unk is not None else None
-
-    @property
-    def vocab_size(self) -> int:
-        return len(self._vocab)
-
-    @property
-    def next_token_id(self) -> int:
-        ids = set(self._vocab.values()).union(self._special_tokens.values())
-        return max(ids) + 1 if ids else 0
-
-    @property
-    def special_tokens(self) -> Mapping[str, int]:
-        return dict(self._special_tokens)
-
-    @property
-    def unk_token_id(self) -> int | None:
-        return self._unk_token_id
-
-    def _encode_chunk(self, chunk: str) -> list[int]:
-        symbols = [_BYTE_ENCODER[b] for b in chunk.encode("utf-8")]
-        while len(symbols) > 1:
-            best: tuple[int, tuple[str, str]] | None = None
-            for idx in range(len(symbols) - 1):
-                pair = (symbols[idx], symbols[idx + 1])
-                rank = self._merge_ranks.get(pair)
-                if rank is not None and (best is None or rank < best[0]):
-                    best = (rank, pair)
-            if best is None:
-                break
-            pair = best[1]
-            merged_symbol = pair[0] + pair[1]
-            merged: list[str] = []
-            idx = 0
-            while idx < len(symbols):
-                if idx + 1 < len(symbols) and (symbols[idx], symbols[idx + 1]) == pair:
-                    merged.append(merged_symbol)
-                    idx += 2
-                else:
-                    merged.append(symbols[idx])
-                    idx += 1
-            symbols = merged
-        ids: list[int] = []
-        for symbol in symbols:
-            token_id = self._vocab.get(symbol, self._unk_token_id)
-            if token_id is None:
-                raise ValueError(f"Símbolo BPE ausente no vocabulário e sem unk: {symbol!r}")
-            ids.append(token_id)
-        return ids
-
-    def encode(self, text: str) -> list[int]:
-        return _encode_with_literal_tokens(text, self._special_tokens, self._encode_chunk)
-
-    def decode(self, ids: Sequence[int]) -> str:
-        inverse_added = {v: k for k, v in self._special_tokens.items()}
-        encoded_parts: list[str] = []
-        parts: list[str] = []
-
-        def flush() -> None:
-            if encoded_parts:
-                joined = "".join(encoded_parts)
-                raw = bytes(_BYTE_DECODER[ch] for ch in joined)
-                parts.append(raw.decode("utf-8", errors="strict"))
-                encoded_parts.clear()
-
-        for raw_id in ids:
-            token_id = int(raw_id)
-            if token_id in inverse_added:
-                flush()
-                parts.append(inverse_added[token_id])
-                continue
-            token = self._id_to_token.get(token_id)
-            if token is None:
-                raise ValueError(f"ID fora do vocabulário tokenizer.json: {token_id}")
-            if all(ch in _BYTE_DECODER for ch in token):
-                encoded_parts.append(token)
-            else:
-                # Alguns vocabulários mantêm literais como <unk> fora do alfabeto byte-level.
-                flush()
-                parts.append(token)
-        flush()
-        return "".join(parts)
-
-
 class HFTokenizerAdapter:
     """Adapter para tokenizador Hugging Face local, sem download.
 
     Aceita objetos `tokenizers.Tokenizer` ou `PreTrainedTokenizerFast` já carregados.
-    Use `from_file` para um `tokenizer.json` local.  Se o pacote `tokenizers` não estiver
-    instalado, `from_file(..., allow_stdlib_fallback=True)` usa o fallback BPE simples.
+    `from_file` exige o pacote local `tokenizers`; não há reimplementação parcial da pipeline.
     """
 
     def __init__(self, tokenizer_obj: Any, *, source: str, special_tokens: Mapping[str, int] | None = None):
@@ -501,17 +370,14 @@ class HFTokenizerAdapter:
         self._special_tokens = _validate_special_tokens(specials)
 
     @classmethod
-    def from_file(cls, path: str | Path, *, allow_stdlib_fallback: bool = True) -> "HFTokenizerAdapter | TokenizerJsonBPEAdapter":
+    def from_file(cls, path: str | Path) -> "HFTokenizerAdapter":
         local = Path(path)
         if not local.is_file():
             raise ValueError(f"tokenizer.json local não encontrado: {local}")
         try:
             from tokenizers import Tokenizer  # type: ignore[import-not-found]
-        except ImportError:
-            if not allow_stdlib_fallback:
-                raise ValueError("Pacote opcional 'tokenizers' ausente; instale localmente ou use fallback stdlib.")
-            obj = json.loads(local.read_text(encoding="utf-8"))
-            return TokenizerJsonBPEAdapter(obj, source=str(local))
+        except ImportError as exc:
+            raise ValueError("Pacote local 'tokenizers' é obrigatório para ler tokenizer.json real.") from exc
         tokenizer = Tokenizer.from_file(str(local))
         obj = json.loads(local.read_text(encoding="utf-8"))
         specials = {
@@ -524,6 +390,9 @@ class HFTokenizerAdapter:
     @property
     def vocab_size(self) -> int:
         return len(self._vocab)
+
+    def has_exact_token(self, token: str) -> bool:
+        return token in self._vocab
 
     @property
     def next_token_id(self) -> int:
@@ -561,11 +430,22 @@ def make_special_token_map(contents: Sequence[str], *, start_id: int) -> dict[st
     return {content: start_id + idx for idx, content in enumerate(dict.fromkeys(contents))}
 
 
+def _exists_exactly_in_base(base: TokenizerAdapterProtocol, token: str) -> bool:
+    checker = getattr(base, "has_exact_token", None)
+    if callable(checker) and checker(token):
+        return True
+    try:
+        ids = base.encode(token)
+        return len(ids) == 1 and base.decode(ids) == token
+    except Exception:
+        return False
+
+
 class ExtendedTokenizerAdapter:
     """Wrapper append-only que preserva IDs antigos e adiciona literais ao final.
 
-    A varredura é determinística leftmost-longest.  Tokens especiais da base têm
-    precedência sobre extensões; uma extensão nunca pode colidir com eles.
+    A varredura é determinística leftmost-longest somente para extensões.  Tokens
+    especiais continuam sendo tratados pelo próprio backend base dentro de cada chunk.
     """
 
     def __init__(
@@ -584,10 +464,14 @@ class ExtendedTokenizerAdapter:
         for token in self.extension_tokens:
             if not token:
                 raise ValueError("Token de extensão vazio.")
+            if _exists_exactly_in_base(base, token):
+                raise ValueError(f"Token de extensão já existe como unidade atômica na base: {token!r}")
             if token in base_special_contents:
                 raise ValueError(f"Extensão colide com token especial da base: {token!r}")
             if any(special and (special in token or token in special) for special in base_special_contents):
                 raise ValueError(f"Extensão sobrepõe token especial da base: {token!r}")
+            if any(_has_boundary_overlap(token, special) for special in base_special_contents):
+                raise ValueError(f"Extensão tem sobreposição de borda com token especial da base: {token!r}")
         self.start_id = int(start_id if start_id is not None else base.next_token_id)
         if self.start_id < base.next_token_id:
             raise ValueError(
@@ -595,8 +479,7 @@ class ExtendedTokenizerAdapter:
             )
         self.extension_id_map = {token: self.start_id + idx for idx, token in enumerate(self.extension_tokens)}
         self._id_to_extension = {v: k for k, v in self.extension_id_map.items()}
-        self._literals = dict(base_specials)
-        self._literals.update(self.extension_id_map)
+        self._literals = dict(self.extension_id_map)
 
     @property
     def vocab_size(self) -> int:
@@ -657,6 +540,7 @@ def evaluate_corpus(
     texts: Sequence[str],
     *,
     max_coverage_chars: int = 512,
+    include_document_results: bool = False,
 ) -> dict[str, Any]:
     """Mede compressão, roundtrip e cobertura Unicode em corpus UTF-8."""
     total_tokens = 0
@@ -668,6 +552,7 @@ def evaluate_corpus(
     unk_count = 0
     mismatch_examples: list[dict[str, Any]] = []
     unique_chars: set[str] = set()
+    document_roundtrip_exact: list[bool] = []
 
     for idx, text in enumerate(texts):
         validate_utf8_text(text)
@@ -681,6 +566,7 @@ def evaluate_corpus(
             if tokenizer.unk_token_id is not None:
                 unk_count += sum(1 for token_id in ids if token_id == tokenizer.unk_token_id)
             decoded = tokenizer.decode(ids)
+            document_roundtrip_exact.append(decoded == text)
             if decoded != text:
                 roundtrip_failures += 1
                 if len(mismatch_examples) < 3:
@@ -693,6 +579,7 @@ def evaluate_corpus(
                     )
         except Exception as exc:  # adapter externo pode falhar; a métrica deve expor isso
             encode_failures += 1
+            document_roundtrip_exact.append(False)
             if len(mismatch_examples) < 3:
                 mismatch_examples.append({"document_index": idx, "error": f"{type(exc).__name__}: {exc}"})
 
@@ -709,7 +596,7 @@ def evaluate_corpus(
     docs = len(texts)
     exact_total = max(0, docs - encode_failures)
     roundtrip_exact = exact_total - roundtrip_failures
-    return {
+    result = {
         "documents": docs,
         "characters": total_chars,
         "utf8_bytes": total_bytes,
@@ -731,6 +618,9 @@ def evaluate_corpus(
         "unk_token_rate": round(unk_count / total_tokens, 8) if total_tokens else None,
         "mismatch_examples": mismatch_examples,
     }
+    if include_document_results:
+        result["_roundtrip_exact_by_document"] = document_roundtrip_exact
+    return result
 
 
 def compare_metric_tokens(baseline: Mapping[str, Any], variant: Mapping[str, Any]) -> dict[str, Any]:
@@ -790,6 +680,32 @@ def deterministic_split(
         "validation": keyed[n_discovery : n_discovery + n_validation],
         "holdout": keyed[n_discovery + n_validation :],
     }
+
+
+def _move_cross_language_shared_to_discovery(
+    split: Mapping[str, Sequence[str]], shared_documents: set[str]
+) -> tuple[dict[str, list[str]], int]:
+    moved: list[str] = []
+    validation: list[str] = []
+    holdout: list[str] = []
+    for doc in split["validation"]:
+        (moved if doc in shared_documents else validation).append(doc)
+    for doc in split["holdout"]:
+        (moved if doc in shared_documents else holdout).append(doc)
+    discovery = list(dict.fromkeys(list(split["discovery"]) + moved))
+    return {"discovery": discovery, "validation": validation, "holdout": holdout}, len(moved)
+
+
+def _capped_bilingual_documents(
+    ptbr_texts: Sequence[str], en_texts: Sequence[str], max_chars: int | None
+) -> list[str]:
+    if max_chars is None:
+        return list(ptbr_texts) + list(en_texts)
+    if max_chars < 2:
+        raise ValueError("max_discovery_chars deve ser pelo menos 2 para o controle bilíngue sintético.")
+    en_budget = max_chars // 2
+    ptbr_budget = max_chars - en_budget
+    return cap_documents_by_chars(ptbr_texts, ptbr_budget) + cap_documents_by_chars(en_texts, en_budget)
 
 
 def split_report(split: Mapping[str, Sequence[str]]) -> dict[str, Any]:
@@ -858,6 +774,8 @@ def generate_ptbr_candidates(
             if len(word) <= max_word_chars:
                 upper = min(12, len(word))
                 for size in range(3, upper + 1):
+                    if size == len(word):
+                        continue
                     for start in range(0, len(word) - size + 1):
                         counts[word[start : start + size]] += 1
         if include_phrases:
@@ -876,6 +794,8 @@ def generate_ptbr_candidates(
         if freq < min_frequency or not _valid_candidate_text(token, specials, max_token_bytes):
             continue
         base_cost = len(base.encode(token))
+        if _exists_exactly_in_base(base, token):
+            continue
         estimated = max(0, base_cost - 1) * freq
         candidates.append(
             CandidateToken(
@@ -935,7 +855,7 @@ class _OccurrenceTokenCounter:
         candidate_texts = list(dict.fromkeys(candidate.text for candidate in candidates))
         for text in texts:
             occurrences: dict[str, tuple[int, ...]] = {}
-            for literal in list(base.special_tokens) + candidate_texts:
+            for literal in candidate_texts:
                 positions = _overlapping_positions(text, literal)
                 if positions:
                     occurrences[literal] = positions
@@ -954,7 +874,7 @@ class _OccurrenceTokenCounter:
         total = 0
         for text, occurrences in self.documents:
             by_start: dict[int, tuple[int, int]] = {}
-            active_literals = list(self.base.special_tokens) + [token for token in selected if token in occurrences]
+            active_literals = [token for token in selected if token in occurrences]
             for literal in active_literals:
                 positions = occurrences.get(literal, ())
                 width = len(literal)
@@ -1262,19 +1182,33 @@ def embedding_extension_plan(
     }
 
 
+def _language_metric_pair(
+    base: TokenizerAdapterProtocol,
+    variant: TokenizerAdapterProtocol,
+    texts: Sequence[str],
+) -> dict[str, Any]:
+    baseline = evaluate_corpus(base, texts, include_document_results=True)
+    variant_metrics = evaluate_corpus(variant, texts, include_document_results=True)
+    base_flags = baseline.pop("_roundtrip_exact_by_document")
+    variant_flags = variant_metrics.pop("_roundtrip_exact_by_document")
+    regressions = [idx for idx, (before, after) in enumerate(zip(base_flags, variant_flags)) if before and not after]
+    repaired = [idx for idx, (before, after) in enumerate(zip(base_flags, variant_flags)) if not before and after]
+    comparison = compare_metric_tokens(baseline, variant_metrics)
+    comparison["roundtrip_regressions"] = len(regressions)
+    comparison["roundtrip_regression_document_indexes"] = regressions[:10]
+    comparison["roundtrip_repaired_documents"] = len(repaired)
+    return {"baseline": baseline, "variant": variant_metrics, "comparison": comparison}
+
+
 def _metric_pair_report(
     base: TokenizerAdapterProtocol,
     variant: TokenizerAdapterProtocol,
     ptbr_texts: Sequence[str],
     en_texts: Sequence[str],
 ) -> dict[str, Any]:
-    pt_base = evaluate_corpus(base, ptbr_texts)
-    pt_variant = evaluate_corpus(variant, ptbr_texts)
-    en_base = evaluate_corpus(base, en_texts)
-    en_variant = evaluate_corpus(variant, en_texts)
     return {
-        "ptbr": {"baseline": pt_base, "variant": pt_variant, "comparison": compare_metric_tokens(pt_base, pt_variant)},
-        "en": {"baseline": en_base, "variant": en_variant, "comparison": compare_metric_tokens(en_base, en_variant)},
+        "ptbr": _language_metric_pair(base, variant, ptbr_texts),
+        "en": _language_metric_pair(base, variant, en_texts),
     }
 
 
@@ -1313,6 +1247,9 @@ def run_bilingual_extension_experiment(
 
     pt_split = deterministic_split(ptbr_documents, seed=seed + ":pt-BR")
     en_split = deterministic_split(en_documents, seed=seed + ":en")
+    shared_documents = set(ptbr_documents).intersection(en_documents)
+    pt_split, pt_shared_moved = _move_cross_language_shared_to_discovery(pt_split, shared_documents)
+    en_split, en_shared_moved = _move_cross_language_shared_to_discovery(en_split, shared_documents)
     if not pt_split["discovery"] or not en_split["discovery"]:
         raise ValueError("Corpora PT-BR e EN precisam ter documentos após deduplicação.")
     for language, split in (("pt-BR", pt_split), ("en", en_split)):
@@ -1321,17 +1258,18 @@ def run_bilingual_extension_experiment(
                 f"Corpus {language} precisa de ao menos 3 documentos únicos para discovery/validation/holdout."
             )
 
+    using_synthetic_reference_control = base_tokenizer is None
     if base_tokenizer is None:
-        combined_discovery = list(pt_split["discovery"]) + list(en_split["discovery"])
+        combined_discovery = _capped_bilingual_documents(
+            pt_split["discovery"], en_split["discovery"], max_discovery_chars
+        )
         base_tokenizer = train_byte_bpe_tokenizer(
             combined_discovery,
             target_vocab_size=reference_vocab_size,
-            max_train_chars=(
-                max_discovery_chars if max_discovery_chars is not None else sum(len(text) for text in combined_discovery)
-            ),
+            max_train_chars=sum(len(text) for text in combined_discovery),
             special_token_strings=reference_special_tokens,
         )
-        baseline_kind = "stdlib_byte_bpe_reference_discovery_only"
+        baseline_kind = "synthetic_stdlib_byte_bpe_reference_discovery_only"
     else:
         baseline_kind = "external_local_adapter"
 
@@ -1381,6 +1319,8 @@ def run_bilingual_extension_experiment(
                 and pt_cmp["token_saving_ratio"] >= min_ptbr_improvement_ratio
                 and pt_cmp["roundtrip_exact_ratio_delta"] >= 0
                 and en_cmp["roundtrip_exact_ratio_delta"] >= 0
+                and pt_cmp["roundtrip_regressions"] == 0
+                and en_cmp["roundtrip_regressions"] == 0
             )
             entry = {
                 "strategy": strategy,
@@ -1466,13 +1406,15 @@ def run_bilingual_extension_experiment(
             holdout_gate_reasons.append("tokens especiais não preservados em holdout")
         if pt_cmp["roundtrip_exact_ratio_delta"] < 0 or en_cmp["roundtrip_exact_ratio_delta"] < 0:
             holdout_gate_reasons.append("roundtrip piorou em holdout")
+        if pt_cmp["roundtrip_regressions"] or en_cmp["roundtrip_regressions"]:
+            holdout_gate_reasons.append("documento individual perdeu roundtrip exato em holdout")
         champion_pass = not holdout_gate_reasons
 
-    recommended_tokens: list[str] = []
-    recommended_extended: ExtendedTokenizerAdapter | None = None
+    candidate_tokens: list[str] = []
+    candidate_extended: ExtendedTokenizerAdapter | None = None
     if overall_winner is not None and champion_pass:
-        recommended_tokens = selections[overall_winner["strategy"]]["tokens"][: overall_winner["budget"]]
-        recommended_extended = ExtendedTokenizerAdapter(base_tokenizer, recommended_tokens)
+        candidate_tokens = selections[overall_winner["strategy"]]["tokens"][: overall_winner["budget"]]
+        candidate_extended = ExtendedTokenizerAdapter(base_tokenizer, candidate_tokens)
 
     probes = [
         "Acentuação: avó, coração, ação, músico, péssimo, não.",
@@ -1480,9 +1422,10 @@ def run_bilingual_extension_experiment(
         "Código: def solve(x):\n    return x if x >= 0 else None\n",
     ]
     probe_rows: list[dict[str, Any]] = []
-    for probe in probes:
+    probe_regressions: list[dict[str, Any]] = []
+    for probe_index, probe in enumerate(probes):
         row: dict[str, Any] = {"probe": probe}
-        for name, tok in (("baseline", base_tokenizer), ("recommended", recommended_extended)):
+        for name, tok in (("baseline", base_tokenizer), ("candidate", candidate_extended)):
             if tok is None:
                 row[name] = None
                 continue
@@ -1493,14 +1436,45 @@ def run_bilingual_extension_experiment(
                 }
             except Exception as exc:
                 row[name] = {"error": f"{type(exc).__name__}: {exc}"}
+        baseline_probe = row["baseline"]
+        candidate_probe = row["candidate"]
+        regression_reasons: list[str] = []
+        if isinstance(candidate_probe, dict) and candidate_probe is not None:
+            if "error" in candidate_probe:
+                regression_reasons.append("candidate_probe_error")
+            elif isinstance(baseline_probe, dict) and "error" not in baseline_probe:
+                if baseline_probe.get("roundtrip_exact") is True and candidate_probe.get("roundtrip_exact") is not True:
+                    regression_reasons.append("roundtrip_exact_lost")
+                if int(candidate_probe.get("tokens") or 0) > int(baseline_probe.get("tokens") or 0):
+                    regression_reasons.append("token_count_increased")
+        row["regression_vs_baseline"] = bool(regression_reasons)
+        if regression_reasons:
+            probe_regressions.append({"probe_index": probe_index, "reasons": regression_reasons})
         probe_rows.append(row)
 
-    action = "extend_append_only" if recommended_extended is not None else "keep_base_conservative"
     embedding_plan = (
-        embedding_extension_plan(base_tokenizer, recommended_extended, model_config=model_config)
-        if recommended_extended is not None
+        embedding_extension_plan(base_tokenizer, candidate_extended, model_config=model_config)
+        if candidate_extended is not None
         else None
     )
+    embedding_incompatible = bool(
+        embedding_plan
+        and embedding_plan["model_compatibility"].get("compatible") is False
+    )
+    recommendation_blockers: list[str] = []
+    if candidate_extended is None:
+        recommendation_blockers.extend(holdout_gate_reasons)
+    if using_synthetic_reference_control:
+        recommendation_blockers.append("controle sintético byte-BPE não autoriza recomendação de candidato")
+    if probe_regressions:
+        recommendation_blockers.append("probe Unicode/acentos/código regrediu contra o controle")
+    if embedding_incompatible:
+        recommendation_blockers.append("embeddings/saída incompatíveis com config.json local")
+
+    candidate_for_validation = candidate_extended is not None and not recommendation_blockers
+    action = "candidate_for_post_training_validation" if candidate_for_validation else "keep_base_conservative"
+    recommended_tokens = candidate_tokens if candidate_for_validation else []
+    recommended_extended = candidate_extended if candidate_for_validation else None
     return {
         "schema_version": SCHEMA_VERSION,
         "model_or_training_executed": False,
@@ -1511,6 +1485,12 @@ def run_bilingual_extension_experiment(
             "next_token_id": base_tokenizer.next_token_id,
             "special_tokens": dict(base_tokenizer.special_tokens),
             "unchanged": True,
+            "synthetic_reference": using_synthetic_reference_control,
+            "candidate_recommendation_allowed": not using_synthetic_reference_control,
+        },
+        "cross_language_exact_overlap": {
+            "shared_documents": len(shared_documents),
+            "moved_to_discovery": {"ptbr": pt_shared_moved, "en": en_shared_moved},
         },
         "splits": {
             "ptbr": {
@@ -1569,14 +1549,18 @@ def run_bilingual_extension_experiment(
         },
         "recommendation": {
             "action": action,
-            "strategy": overall_winner["strategy"] if overall_winner and champion_pass else None,
-            "budget": overall_winner["budget"] if overall_winner and champion_pass else 0,
+            "strategy": overall_winner["strategy"] if recommended_extended is not None else None,
+            "budget": overall_winner["budget"] if recommended_extended is not None else 0,
             "extension_tokens": recommended_tokens,
             "extension_ids": recommended_extended.extension_id_map if recommended_extended else {},
+            "blocked_reasons": recommendation_blockers,
+            "probe_regressions": probe_regressions,
+            "extension_adoption_authorized": False,
+            "post_training_validation_required": True,
             "rationale": (
-                "adotar extensão append-only somente porque passou validação e gate confirmatório de holdout"
+                "candidato append-only apenas para validação em pós-treino; economia isolada não autoriza adoção"
                 if recommended_extended is not None
-                else "manter base inalterada: não há evidência suficiente sob as restrições bilíngues"
+                else "manter base inalterada: não há candidato liberado sob as restrições bilíngues e estruturais"
             ),
         },
         "embedding_extension_plan": embedding_plan,
@@ -1585,7 +1569,6 @@ def run_bilingual_extension_experiment(
             "sem execução de modelo, GPU, downloads, servidor ou benchmark real",
             "economia de tokens não implica melhor compreensão; compreensão exige avaliação pareada de respostas",
             "o wrapper leftmost-longest é um protocolo de planejamento; valide no tokenizer de produção antes do treino",
-            "fallback tokenizer.json stdlib é aproximação para BPE byte-level simples, não pipeline HF completa",
             "splits pequenos são pilotos e têm alta variância",
         ],
     }
@@ -1599,7 +1582,7 @@ def load_utf8_documents(paths: Sequence[str | Path], *, split_mode: str = "lines
     for raw_path in paths:
         path = Path(raw_path)
         try:
-            text = path.read_text(encoding="utf-8", errors="strict")
+            text = path.read_bytes().decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise ValueError(f"Arquivo não é UTF-8 válido: {path}: {exc}") from exc
         if split_mode == "documents":
@@ -1621,215 +1604,3 @@ def load_jsonl(path: str | Path) -> list[dict[str, Any]]:
                 raise ValueError(f"JSONL {path}:{lineno} não é objeto.")
             rows.append(obj)
     return rows
-
-
-def _match_value(text: str, value: str, case_sensitive: bool) -> bool:
-    if case_sensitive:
-        return value in text
-    return value.casefold() in text.casefold()
-
-
-def score_instruction_check(response: str, check: Mapping[str, Any]) -> dict[str, Any]:
-    """Aplica uma verificação determinística e auditável a uma resposta."""
-    check_type = str(check.get("type") or "")
-    case_sensitive = bool(check.get("case_sensitive", True))
-    passed = False
-    detail: dict[str, Any] = {"type": check_type}
-
-    if check_type == "contains_all":
-        values = [str(v) for v in check.get("values", [])]
-        missing = [v for v in values if not _match_value(response, v, case_sensitive)]
-        passed = not missing and bool(values)
-        detail.update({"missing": missing, "values": values})
-    elif check_type == "contains_any":
-        values = [str(v) for v in check.get("values", [])]
-        matches = [v for v in values if _match_value(response, v, case_sensitive)]
-        passed = bool(matches)
-        detail.update({"matches": matches, "values": values})
-    elif check_type == "not_contains":
-        values = [str(v) for v in check.get("values", [])]
-        present = [v for v in values if _match_value(response, v, case_sensitive)]
-        passed = not present
-        detail.update({"present": present, "values": values})
-    elif check_type == "regex":
-        pattern = str(check.get("pattern") or "")
-        flags = 0 if case_sensitive else re.IGNORECASE
-        found = re.findall(pattern, response, flags=flags)
-        min_count = int(check.get("min_count", 1))
-        max_count = check.get("max_count")
-        passed = len(found) >= min_count and (max_count is None or len(found) <= int(max_count))
-        detail.update({"pattern": pattern, "count": len(found), "min_count": min_count, "max_count": max_count})
-    elif check_type == "line_count":
-        lines = response.splitlines()
-        exact = check.get("exact")
-        minimum = check.get("min")
-        maximum = check.get("max")
-        passed = True
-        if exact is not None:
-            passed = len(lines) == int(exact)
-        if minimum is not None:
-            passed = passed and len(lines) >= int(minimum)
-        if maximum is not None:
-            passed = passed and len(lines) <= int(maximum)
-        detail.update({"count": len(lines), "exact": exact, "min": minimum, "max": maximum})
-    elif check_type == "starts_with":
-        value = str(check.get("value") or "")
-        lhs = response if case_sensitive else response.casefold()
-        rhs = value if case_sensitive else value.casefold()
-        passed = lhs.startswith(rhs)
-        detail.update({"value": value})
-    elif check_type == "ends_with":
-        value = str(check.get("value") or "")
-        lhs = response if case_sensitive else response.casefold()
-        rhs = value if case_sensitive else value.casefold()
-        passed = lhs.endswith(rhs)
-        detail.update({"value": value})
-    elif check_type == "char_count":
-        minimum = check.get("min")
-        maximum = check.get("max")
-        passed = True
-        if minimum is not None:
-            passed = len(response) >= int(minimum)
-        if maximum is not None:
-            passed = passed and len(response) <= int(maximum)
-        detail.update({"count": len(response), "min": minimum, "max": maximum})
-    elif check_type == "json_keys":
-        try:
-            parsed = json.loads(response)
-        except json.JSONDecodeError:
-            parsed = None
-        required = sorted(str(v) for v in check.get("required", []))
-        exact = bool(check.get("exact", False))
-        keys = sorted(parsed) if isinstance(parsed, dict) else []
-        passed = isinstance(parsed, dict) and all(k in keys for k in required)
-        if exact:
-            passed = passed and keys == required
-        detail.update({"keys": keys, "required": required, "exact": exact})
-    else:
-        detail["error"] = "tipo de verificação não suportado"
-
-    return {
-        "name": str(check.get("name") or check_type),
-        "type": check_type,
-        "passed": bool(passed),
-        "detail": detail,
-    }
-
-
-def validate_instruction_tasks(tasks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    required = {"task_id", "language", "pair_id", "instruction", "checks"}
-    validated: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for idx, raw in enumerate(tasks):
-        missing = required.difference(raw)
-        if missing:
-            raise ValueError(f"Tarefa {idx} sem campos obrigatórios: {sorted(missing)}")
-        task_id = str(raw["task_id"])
-        if task_id in seen:
-            raise ValueError(f"task_id duplicado: {task_id}")
-        seen.add(task_id)
-        language = str(raw["language"])
-        if language not in {"pt-BR", "en"}:
-            raise ValueError(f"language deve ser 'pt-BR' ou 'en': {task_id}")
-        checks = raw["checks"]
-        if not isinstance(checks, list) or not checks:
-            raise ValueError(f"Tarefa sem checks: {task_id}")
-        validated.append(dict(raw))
-    return validated
-
-
-def score_instruction_response_task(task: Mapping[str, Any], response: str) -> dict[str, Any]:
-    checks = [score_instruction_check(response, check) for check in task["checks"]]
-    return {
-        "passed": all(row["passed"] for row in checks),
-        "checks": checks,
-        "passed_checks": sum(1 for row in checks if row["passed"]),
-        "total_checks": len(checks),
-    }
-
-
-def evaluate_instruction_response_file(
-    tasks: Sequence[Mapping[str, Any]],
-    responses: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Pontua piloto pareado control/variant a partir de respostas já gravadas em arquivo.
-
-    Nenhum modelo é executado.  A acurácia é binária por tarefa: todos os checks passam.
-    """
-    validated_tasks = validate_instruction_tasks(tasks)
-    response_map: dict[tuple[str, str], str] = {}
-    synthetic_rows = 0
-    for idx, row in enumerate(responses):
-        for key in ("task_id", "arm", "response"):
-            if key not in row:
-                raise ValueError(f"Resposta {idx} sem campo obrigatório {key!r}.")
-        arm = str(row["arm"])
-        if arm not in {"control", "variant"}:
-            raise ValueError(f"arm deve ser control/variant na resposta {idx}.")
-        key = (str(row["task_id"]), arm)
-        if key in response_map:
-            raise ValueError(f"Resposta duplicada para {key}.")
-        response_map[key] = str(row["response"])
-        synthetic_rows += 1 if row.get("synthetic") is True else 0
-
-    per_task: list[dict[str, Any]] = []
-    regressions: list[str] = []
-    improvements: list[str] = []
-    language_stats: dict[str, dict[str, dict[str, int]]] = {
-        lang: {arm: {"passed": 0, "total": 0} for arm in ("control", "variant")} for lang in ("pt-BR", "en")
-    }
-
-    for task in validated_tasks:
-        task_id = str(task["task_id"])
-        missing = [arm for arm in ("control", "variant") if (task_id, arm) not in response_map]
-        if missing:
-            raise ValueError(f"Tarefa {task_id} sem resposta pareada em {missing}.")
-        row: dict[str, Any] = {
-            "task_id": task_id,
-            "language": task["language"],
-            "pair_id": task["pair_id"],
-            "instruction": task["instruction"],
-        }
-        for arm in ("control", "variant"):
-            response_text = response_map[(task_id, arm)]
-            scored = score_instruction_response_task(task, response_text)
-            row[arm] = {
-                "response_sha256": hashlib.sha256(response_text.encode("utf-8")).hexdigest(),
-                "response_characters": len(response_text),
-                **scored,
-            }
-            language_stats[str(task["language"])][arm]["passed"] += int(scored["passed"])
-            language_stats[str(task["language"])][arm]["total"] += 1
-        if row["control"]["passed"] and not row["variant"]["passed"]:
-            regressions.append(task_id)
-        if not row["control"]["passed"] and row["variant"]["passed"]:
-            improvements.append(task_id)
-        row["regression_vs_control"] = bool(row["control"]["passed"] and not row["variant"]["passed"])
-        row["improvement_vs_control"] = bool(not row["control"]["passed"] and row["variant"]["passed"])
-        per_task.append(row)
-
-    language_report: dict[str, Any] = {}
-    for language, arms in language_stats.items():
-        language_report[language] = {}
-        for arm, stats in arms.items():
-            total = stats["total"]
-            language_report[language][arm] = {
-                "passed": stats["passed"],
-                "total": total,
-                "accuracy": round(stats["passed"] / total, 6) if total else None,
-            }
-
-    return {
-        "schema_version": INSTRUCTION_SCHEMA_VERSION,
-        "pilot": True,
-        "model_execution": False,
-        "synthetic_response_rows": synthetic_rows,
-        "semantic_evidence_warning": (
-            "amostra pequena; se as respostas forem sintéticas, o resultado valida apenas o scorer, não um modelo"
-        ),
-        "tasks_total": len(validated_tasks),
-        "languages": language_report,
-        "regressions_vs_control": regressions,
-        "improvements_vs_control": improvements,
-        "per_task": per_task,
-    }

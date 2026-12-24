@@ -9,11 +9,12 @@ Frente isolada, independente de Dory, para investigar tokenização voltada a PT
 1. descoberta em corpus PT-BR de treino/discovery, sem holdout;
 2. seleção em validation pela economia marginal real de tokens PT-BR;
 3. restrição de não piorar EN em validation (`token_delta_en <= 0` por padrão);
-4. roundtrip UTF-8 sem regressão e tokens especiais preservados/atomicamente codificados;
-5. confirmação única em holdout PT-BR e EN separados;
-6. piloto pareado de compreensão de instruções com respostas reais de controle e variante, antes de qualquer afirmação semântica.
+4. roundtrip UTF-8 por documento e probes de acentos/Unicode/código sem regressão, com tokens especiais preservados;
+5. compatibilidade estrutural de embeddings/saída quando `config.json` local for informado;
+6. confirmação única em holdout PT-BR e EN separados;
+7. validação em pós-treino, incluindo piloto pareado de compreensão com respostas reais de controle e variante, antes de qualquer afirmação semântica ou adoção.
 
-Se qualquer gate falhar, o default é **manter a base inalterada**. Essa decisão é intencionalmente conservadora: economia de tokens reduz custo/contexto, mas não implica, por si só, melhor entendimento de requisições.
+Se qualquer gate falhar, o default é **manter a base inalterada**. Mesmo quando passa, o resultado é apenas **candidato para validação em pós-treino**: economia isolada de tokens não autoriza adoção. O controle sintético byte-BPE serve à experimentação offline, mas não autoriza recomendação de candidato para tokenizer real.
 
 **Por que append-only para preservar EN:** o trabalho Cabrita treinou um tokenizer PT, manteve todos os tokens do tokenizer original, anexou tokens PT ausentes até 52k e expandiu embedding/head no final sem alterar o mapeamento antigo. Isso é diretamente alinhado ao objetivo PT-BR + preservação de EN. Em contraste, uma troca completa para tokenizer monolingue PT-BR pode comprimir melhor PT, mas quebra a correspondência token→embedding e exige adaptação muito mais invasiva.
 
@@ -41,7 +42,8 @@ Se qualquer gate falhar, o default é **manter a base inalterada**. Essa decisã
 
 Arquivos novos e isolados:
 
-- `lib/tokenizacao_ptbr.py` — protocolo, adaptadores, seleção de extensão, métricas, plano de embeddings e scoring do piloto de instruções;
+- `lib/tokenizacao_ptbr.py` — protocolo, adaptadores, seleção de extensão, métricas e plano de embeddings;
+- `lib/tokenizacao_ptbr_instructions.py` — scoring verificável do piloto de instruções, separado do núcleo de tokenização;
 - `scripts/tokenizacao_ptbr.py` — CLI offline;
 - `tests/test_tokenizacao_ptbr.py` — testes CPU com doubles/fixtures;
 - `tests/fixtures/tokenizacao_ptbr_instruction_tasks.jsonl` — tarefas pequenas PT-BR/EN com checks verificáveis;
@@ -67,10 +69,10 @@ Implementações offline:
 
 1. `ByteTokenizerAdapter` — controle/double UTF-8 de bytes, roundtrip exato;
 2. `ByteBPETokenizerAdapter` — byte-BPE pequeno treinável em stdlib, apenas referência controlada;
-3. `HFTokenizerAdapter` — tokenizador Hugging Face local já existente; se o pacote `tokenizers` existir usa a pipeline real, caso contrário há fallback BPE byte-level simples;
-4. `ExtendedTokenizerAdapter` — wrapper append-only que preserva IDs antigos, adiciona extensões após `base.next_token_id` e protege tokens especiais.
+3. `HFTokenizerAdapter` — tokenizador Hugging Face local já existente; para `tokenizer.json` real exige o pacote local `tokenizers` e usa a pipeline completa, sem reimplementação stdlib de normalizadores/pré-tokenizers/decoders;
+4. `ExtendedTokenizerAdapter` — wrapper append-only que preserva IDs antigos, adiciona extensões após `base.next_token_id`, rejeita extensão já atômica na base e evita overlap de borda com especiais.
 
-A varredura de extensão é determinística **leftmost-longest**. Ela aproxima o comportamento de added tokens, mas não é promessa universal de igualdade com todo backend: normalizadores, pré-tokenizers, flags `single_word/lstrip/rstrip` e decoders específicos podem mudar o resultado. Antes de treinar, valide o tokenizer serializado de produção.
+A varredura de extensão é determinística **leftmost-longest** somente para tokens novos; dentro dos demais trechos o backend original decide normalização, pré-tokenização e especiais. Ela aproxima added tokens, mas não é promessa universal de igualdade com todo backend: flags `single_word/lstrip/rstrip` e decoders específicos podem mudar o resultado. Antes de treinar, valide o tokenizer serializado de produção.
 
 ## 4. Metodologia de comparação bilíngue
 
@@ -79,6 +81,7 @@ A varredura de extensão é determinística **leftmost-longest**. Ela aproxima o
 - leitura estrita como UTF-8;
 - deduplicação exata antes do split;
 - split determinístico independente por idioma: discovery 70%, validation 15%, holdout 15%;
+- texto exatamente igual presente nos dois corpora é movido para discovery, nunca validation/holdout, para evitar vazamento cruzado;
 - candidatos são gerados **somente** no discovery PT-BR;
 - a escolha entre alternativas usa **somente** validation;
 - holdout é usado uma vez como gate confirmatório e relatório PT-BR/EN separado;
@@ -121,7 +124,7 @@ python -m scripts.tokenizacao_ptbr \
   --output resultados/tokenizacao_ptbr.json
 ```
 
-Sem `--tokenizer-json`, o protótipo treina um byte-BPE de referência somente no discovery combinado. Ele é um controle offline, não um tokenizer de produção.
+Sem `--tokenizer-json`, o protótipo treina um byte-BPE de referência somente no discovery combinado, com orçamento de caracteres dividido entre PT-BR e EN. Ele é um controle sintético offline, não um tokenizer de produção, e o relatório bloqueia recomendação de candidato nesse modo.
 
 ### Tokenizer Hugging Face local
 
@@ -130,12 +133,11 @@ python -m scripts.tokenizacao_ptbr \
   --ptbr-corpus /caminho/ptbr.txt \
   --en-corpus /caminho/en.txt \
   --tokenizer-json /caminho/local/tokenizer.json \
-  --no-stdlib-tokenizer-fallback \
   --budgets 32,64,128 \
   --output resultados/tokenizacao_ptbr_hf.json
 ```
 
-`--no-stdlib-tokenizer-fallback` exige o pacote opcional `tokenizers` já instalado. Sem essa flag, um fallback stdlib tenta BPE byte-level simples e deve ser tratado como aproximação.
+Para `--tokenizer-json`, instale previamente o pacote local `tokenizers` no ambiente. Não há fallback parcial: normalização e pré-tokenização precisam ser as do tokenizer real.
 
 Parâmetros importantes:
 
@@ -159,12 +161,13 @@ Interpretação dos campos principais do JSON:
 - `holdout.baseline_metrics`: controle inalterado em PT-BR e EN;
 - `holdout.entries[]`: braços pré-selecionados comparados em holdout;
 - `holdout.champion_gate_pass`: gate confirmatório;
-- `recommendation.action`: `extend_append_only` ou `keep_base_conservative`;
+- `recommendation.action`: `candidate_for_post_training_validation` ou `keep_base_conservative`; `extension_adoption_authorized` permanece `false` e adoção depende de validação real em pós-treino;
+- `recommendation.blocked_reasons`: motivos estruturais/metodológicos do bloqueio, incluindo controle sintético, probes regredidos ou incompatibilidade de embeddings;
 - `embedding_extension_plan`: decomposição base, requisitos de linhas novas e compatibilidade estrutural opcional com `config.json` (`vocab_size`, `tie_word_embeddings`, padding), sem carregar ou modificar pesos.
 
 ## 6. Adaptação de vocabulário no pós-treino preservando inglês
 
-Se e somente se `recommendation.action == "extend_append_only"`:
+Somente para `recommendation.action == "candidate_for_post_training_validation"`, e ainda assim como candidato experimental:
 
 1. **Preserve IDs antigos:** IDs `0..base.next_token_id-1` não podem ser remapeados. Tokens novos começam em `base.next_token_id`.
 2. **Preserve especiais:** `<|im_start|>`, `<|im_end|>`, EOS/BOS/PAD/UNK e tokens de ferramenta devem continuar atômicos e com os mesmos IDs.
@@ -206,11 +209,11 @@ Formato de tarefa JSONL:
 Formato de resposta JSONL:
 
 ```json
-{"task_id":"pt-format-001","arm":"control","response":"..."}
-{"task_id":"pt-format-001","arm":"variant","response":"..."}
+{"task_id":"pt-format-001","arm":"control","response":"...","synthetic":false}
+{"task_id":"pt-format-001","arm":"variant","response":"...","synthetic":false}
 ```
 
-Tipos de checks implementados: `contains_all`, `contains_any`, `not_contains`, `regex`, `line_count`, `starts_with`, `ends_with`, `char_count`, `json_keys`. Uma tarefa passa somente se todos os checks passarem. O relatório separa acurácia por língua, lista regressões/melhoras individuais contra o controle e inclui SHA-256/tamanho da resposta de cada braço para auditoria contra o arquivo de entrada.
+Tipos de checks implementados: `contains_all`, `contains_any`, `not_contains`, `regex`, `line_count`, `starts_with`, `ends_with`, `char_count`, `json_keys`. Uma tarefa passa somente se todos os checks passarem. O validador rejeita `response` não-string, resposta para `task_id` inexistente e qualquer `pair_id` sem exatamente uma tarefa PT-BR e uma EN. O relatório separa acurácia por língua e por classe de resposta (`synthetic`, `real`, `unlabeled`), lista regressões/melhoras individuais contra o controle e inclui SHA-256/tamanho da resposta de cada braço para auditoria contra o arquivo de entrada.
 
 Para uso real em pós-treino:
 
@@ -228,7 +231,7 @@ Para uso real em pós-treino:
 - O greedy marginal não garante ótimo global; budgets e pool são contidos para manter o protótipo pequeno.
 - Candidatos são lexicais/morfológicos aproximados por Unicode words e substrings; não há análise linguística completa de PT-BR.
 - Added tokens literais podem quebrar merges longos existentes ao redor das bordas; por isso a seleção mede economia marginal real no wrapper em vez de usar apenas frequência.
-- O fallback `tokenizer.json` stdlib não reproduz todos os normalizadores/pré-tokenizers/decoders HF.
+- `HFTokenizerAdapter.from_file` exige `tokenizers` instalado localmente; sem a pipeline real o arquivo `tokenizer.json` não é interpretado por aproximação parcial.
 - Corpora EN/EN-holdout precisam ser representativos do uso real; um EN apenas de programação ou apenas prosa pode esconder regressões.
 - Roundtrip exato é necessário para integridade, mas não suficiente para qualidade semântica.
 - Não há promessa de troca universal de vocabulário entre modelos distintos: cada arquitetura/checkpoint exige validação de IDs, embeddings, head, tokenizer_config e chat template.
