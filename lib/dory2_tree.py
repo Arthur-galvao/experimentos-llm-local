@@ -19,7 +19,7 @@ from lib.dory2_client import DEFAULT_BASE_URL, DEFAULT_MODEL, generate as client
 from lib.dory2_eval import MAX_LOOPS, MIN_LOOPS, VALID_KV_MODES, EvalConfig, GenerateFn, run_eval
 from lib.dory2_router import layer_multiplier
 
-TREE_POLICY_VERSION = "tree_2x1_v2"
+TREE_POLICY_VERSION = "tree_2x1_v3"
 _CHOICE_RE = re.compile(r"\b(?:CHOICE|SELECT|ESCOLHA)\s*[:=-]?\s*([AB])\b", re.IGNORECASE)
 _BRANCH_RE = re.compile(r"\bBRANCH\s*[:=-]?\s*([AB])\b", re.IGNORECASE)
 _LEAD_RE = re.compile(r"^\s*[\[\(\*]*([AB])[\]\)\*:\.\-\s]", re.IGNORECASE)
@@ -177,22 +177,25 @@ def make_tree_generate_fn(
         r_a = _invoke(HYP_A_TEMPLATE.format(prompt=prompt), b_a, seed + 101, tree_cfg.branch_thinking)
         hyp_a = _extract_text(r_a)
         pa, ca, ea = _req_int(r_a, "prompt_tokens", "A"), _req_int(r_a, "completion_tokens", "A"), float(r_a["elapsed_s"])
+        ta = bool(r_a.get("truncated"))
         used_comp, calls = ca, 1
 
         b_b = min(tree_cfg.hyp_budget, max(0, pre_solve_cap - used_comp))
-        pb, cb, eb, hyp_b = 0, 0, 0.0, ""
+        pb, cb, eb, hyp_b, tb = 0, 0, 0.0, "", False
         if b_b > 0:
             r_b = _invoke(HYP_B_TEMPLATE.format(prompt=prompt, hyp_a=hyp_a[:300]), b_b, seed + 202, tree_cfg.branch_thinking)
             hyp_b = _extract_text(r_b)
             pb, cb, eb = _req_int(r_b, "prompt_tokens", "B"), _req_int(r_b, "completion_tokens", "B"), float(r_b["elapsed_s"])
+            tb = bool(r_b.get("truncated"))
             used_comp, calls = used_comp + cb, calls + 1
 
         b_sel = min(tree_cfg.select_budget, max(0, pre_solve_cap - used_comp))
-        ps, cs, es, sel_text, selected, fallback = 0, 0, 0.0, "", "A", True
+        ps, cs, es, sel_text, selected, fallback, ts = 0, 0, 0.0, "", "A", True, False
         if b_sel > 0 and hyp_b:
             r_sel = _invoke(SELECT_TEMPLATE.format(prompt=prompt, hyp_a=hyp_a, hyp_b=hyp_b), b_sel, seed + 303, tree_cfg.branch_thinking)
             sel_text = _extract_text(r_sel)
             ps, cs, es = _req_int(r_sel, "prompt_tokens", "select"), _req_int(r_sel, "completion_tokens", "select"), float(r_sel["elapsed_s"])
+            ts = bool(r_sel.get("truncated"))
             selected, fallback = parse_selection(sel_text)
             used_comp, calls = used_comp + cs, calls + 1
 
@@ -211,12 +214,16 @@ def make_tree_generate_fn(
         tot_prompt, tot_comp, tot_elapsed = pa + pb + ps + p_sol, ca + cb + cs + c_sol, ea + eb + es + e_sol
         tot_rt: int | None = None if sol_rt is None else (ca + cb + cs + sol_rt)
         discarded = "B" if selected == "A" else "A"
+        any_truncated = bool(ta or tb or ts or solve_trunc)
         trace: dict[str, Any] = {
             "arm": resolved_arm, "seed": int(seed), "loops": eff_loops, "kv_mode": tree_cfg.kv_mode,
             "tree_policy": TREE_POLICY_VERSION, "budget_total": total_budget, "pre_solve_cap": pre_solve_cap,
             "calls": calls, "selected_branch": selected, "discarded_branch": discarded,
             "selection_fallback": fallback, "distinct_branches": _is_distinct(hyp_a, hyp_b),
             "solve_budget": solve_budget, "solve_skipped": solve_skipped,
+            "branch_a_truncated": ta, "branch_b_truncated": tb,
+            "select_truncated": ts, "solve_truncated": solve_trunc,
+            "any_stage_truncated": any_truncated,
             "branch_a_prompt_tokens": pa, "branch_a_completion_tokens": ca,
             "branch_b_prompt_tokens": pb, "branch_b_completion_tokens": cb,
             "select_prompt_tokens": ps, "select_completion_tokens": cs,
@@ -235,7 +242,7 @@ def make_tree_generate_fn(
         return {
             "content": content, "reasoning": summary_reason, "prompt_tokens": tot_prompt,
             "completion_tokens": tot_comp, "reasoning_tokens": tot_rt,
-            "elapsed_s": tot_elapsed, "truncated": solve_trunc, "empty": not content.strip(),
+            "elapsed_s": tot_elapsed, "truncated": any_truncated, "empty": not content.strip(),
             "meta": trace,
         }
 

@@ -45,12 +45,12 @@ A CLI agora forma uma grade pareada por:
 - `--ratios`: aceita razões `N:D` (`D > 0`, `N >= D`, ex.: `1:1`, `2:1`, `2.5:1`, `4:1`), frações diretas em `[0, 1)` ou razão escalar `> 1` (ex.: `2.5`). O escalar `1`/`1.0` é **rejeitado explicitamente** por ambiguidade entre `1:1` (`f=0.0`) e remoção total (`C8_drop_cot`); use `1:1` ou `0`.
 - `--lengths 32,64,128`: comprimentos sintéticos;
 - `--redundancy low,high`: baixa redundância (spans curtos/ruído menos correlacionado) vs alta redundância (spans longos/ruído temporalmente correlacionado);
-- `--n-samples N`: réplicas por combinação seed/comprimento/regime;
+- `--n-samples N`: réplicas por combinação seed/comprimento/regime no modo sintético (padrão `1`) ou limite máximo de linhas em `--input` (padrão: ler todas as linhas válidas);
 - `--permute-order`: permuta deterministicamente as linhas antes da avaliação e reindexa a sequência permutada. Isso testa dependência de continuidade temporal/adjacência sem violar monotonicidade posicional.
 
 Pareamento: para cada `(regime, comprimento, seed, réplica, permutação)` a matriz `X` é construída uma única vez e **todos os braços recebem exatamente os mesmos vetores**. As comparações entre métodos, incluindo o delta contra `uniform_preserved`, são pareadas nessa unidade.
 
-A agregação é agrupada por `(regime, comprimento, permuted, arm, fraction)` e reporta:
+A agregação é reportada por `(regime, comprimento, permuted, arm, fraction)` em `cells` e também agregada independentemente de `L` por `(regime, permuted, arm, fraction)` em `aggregate_cells` (útil em `--input` com traces reais de comprimentos variados). Valores não finitos (ex.: spans degenerados de 1 token `L=1` onde `gap <= EPS`) são serializados como `null` em JSON estrito RFC 8259 (`allow_nan=False`). Cada célula reporta:
 
 - média de `recovery`;
 - IC aproximado de 95% (`recovery_ci95_lo/hi`, aproximação normal sobre réplicas pareadas) e faixa `recovery_min/max`;

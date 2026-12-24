@@ -340,10 +340,47 @@ def evaluate_samples(samples: Sequence[dict[str, Any] | np.ndarray], fractions: 
             "uniform_delta_min": d_min, "uniform_delta_max": d_max, "paired_n": len(deltas),
         })
         cells.append(numeric)
-    return {
+    agg_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for row in records:
+        agg_key = (row["regime"], row["permuted"], row["arm"], row["fraction"])
+        agg_groups.setdefault(agg_key, []).append(row)
+    aggregate_cells = []
+    for (regime, permuted, arm, frac), rows in sorted(agg_groups.items(), key=lambda kv: (str(kv[0][0]), kv[0][1], kv[0][2], kv[0][3])):
+        numeric = {k: _mean([r[k] for r in rows]) for k in rows[0] if isinstance(rows[0].get(k), (int, float)) and not isinstance(rows[0].get(k), bool) and k not in skip}
+        rec_mean, rec_lo, rec_hi, rec_min, rec_max = _interval([r["recovery"] for r in rows])
+        deltas = []
+        for r in rows:
+            base = uniform_base.get((regime, r["L"], permuted, frac, r["sample"]))
+            if base is not None and math.isfinite(base) and math.isfinite(r["recovery"]):
+                deltas.append(r["recovery"] - base)
+        d_mean, d_lo, d_hi, d_min, d_max = _interval(deltas)
+        lengths_seen = [int(r["L"]) for r in rows]
+        numeric.update({
+            "arm": arm, "fraction": frac, "regime": regime, "permuted": permuted, "n": len(rows),
+            "length_min": min(lengths_seen), "length_max": max(lengths_seen), "length_mean": float(np.mean(lengths_seen)),
+            "positions_monotonic_all": all(r["positions_monotonic"] for r in rows), "nominal_ratio": 1.0 / max(1.0 - frac, EPS),
+            "recovery": rec_mean, "recovery_ci95_lo": rec_lo, "recovery_ci95_hi": rec_hi, "recovery_min": rec_min, "recovery_max": rec_max,
+            "uniform_delta": d_mean, "uniform_delta_ci95_lo": d_lo, "uniform_delta_ci95_hi": d_hi,
+            "uniform_delta_min": d_min, "uniform_delta_max": d_max, "paired_n": len(deltas),
+        })
+        aggregate_cells.append(numeric)
+    return sanitize_for_json({
         "proxy": "offline_cpu_cosine_attention_reconstruction_mse_not_pass@1", "geometry": "Dory2.0 Euclidean/RMSNorm hybrid GDP+GQA (not nGPT unit hypersphere)",
-        "n_samples": len(samples), "fractions": [float(f) for f in fractions], "loops": loops, "cells": cells, "records": records,
+        "n_samples": len(samples), "fractions": [float(f) for f in fractions], "loops": loops, "cells": cells, "aggregate_cells": aggregate_cells, "records": records,
         "interval_note": "ci95 uses a normal approximation over paired sample/seed replicates; min/max are also reported",
         "decode_note": "post-CoT compression cannot reduce decode tokens already generated inside <think>; it reduces later KV/prefill/attention context only",
         "gdp_note": "Gated DeltaProduct recurrent state size is constant in sequence length; measured KV deltas apply to full-attention slots only",
-    }
+    })
+
+
+def sanitize_for_json(obj: Any) -> Any:
+    """Replace non-finite floats (NaN/Inf) with None for strict RFC 8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_for_json(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [sanitize_for_json(v) for v in obj]
+    return obj

@@ -155,6 +155,11 @@ def build_grpo_dataset(
             raise ValueError(f"task_id={task_id} seed={seed}: content deve ser string.")
         canonical_reasoning, canonical_content = canonical_completion_parts(reasoning_raw, content_raw)
 
+        is_empty = bool(row.get("empty"))
+        passed = bool(row.get("passed")) and not is_empty
+        raw_comp_tokens = row.get("completion_tokens")
+        completion_tokens = max(0, int(raw_comp_tokens or 0))
+
         supplied_completion = row.get("completion")
         if supplied_completion not in (None, ""):
             if not isinstance(supplied_completion, str):
@@ -174,11 +179,23 @@ def build_grpo_dataset(
             parts_error = completion_parts_rejection(canonical_reasoning, canonical_content)
             if parts_error is not None:
                 raise ValueError(f"task_id={task_id} seed={seed}: completion inválida ({parts_error}).")
-            completion = format_dory2_completion(canonical_reasoning, canonical_content)
-            parsed_content = canonical_content
+            if not passed and not canonical_reasoning.strip() and not canonical_content.strip():
+                completion = ""
+                parsed_content = ""
+            else:
+                completion = format_dory2_completion(canonical_reasoning, canonical_content)
+                parsed_content = canonical_content
 
-        if not prompt.strip() or not completion.strip() or not parsed_content.strip():
-            raise ValueError(f"task_id={task_id} seed={seed}: prompt ou completion vazio.")
+        if not prompt.strip():
+            raise ValueError(f"task_id={task_id} seed={seed}: prompt vazio.")
+        if passed and (not completion.strip() or not parsed_content.strip()):
+            raise ValueError(f"task_id={task_id} seed={seed}: rollout aprovado com completion ou content vazio.")
+
+        has_trainable_completion = (
+            bool(completion.strip())
+            and bool(canonical_reasoning.strip() or parsed_content.strip())
+            and (raw_comp_tokens is None or completion_tokens > 0)
+        )
 
         old_lp = row.get("old_logprobs")
         if old_lp is not None:
@@ -194,10 +211,11 @@ def build_grpo_dataset(
                 "seed": seed,
                 "prompt": prompt,
                 "completion": completion,
-                "passed": bool(row.get("passed")) and not bool(row.get("empty")),
+                "has_trainable_completion": has_trainable_completion,
+                "passed": passed,
                 "truncated": bool(row.get("truncated")),
-                "empty": bool(row.get("empty")),
-                "completion_tokens": max(0, int(row.get("completion_tokens") or 0)),
+                "empty": is_empty,
+                "completion_tokens": completion_tokens,
                 "loops": max(1, int(row.get("loops") or 1)),
                 "old_logprobs": old_lp,
                 "reward": compute_grpo_reward(row, reward_cfg),
@@ -268,6 +286,7 @@ def build_grpo_dataset(
 
     n = len(examples)
     n_with_old_lp = sum(1 for e in examples if e["old_logprobs"] is not None)
+    n_zero_trainable = sum(1 for e in examples if not e["has_trainable_completion"])
     drop_group_frac = (binary_filter_would_drop_groups / eligible_groups) if eligible_groups else 0.0
     drop_rollout_frac = (binary_filter_would_drop_rollouts / eligible_rollouts) if eligible_rollouts else 0.0
     summary = {
@@ -307,6 +326,7 @@ def build_grpo_dataset(
         "pass_rate": (sum(1 for e in examples if e["passed"]) / n) if n else 0.0,
         "mean_reward": (sum(e["reward"] for e in examples) / n) if n else 0.0,
         "mean_completion_tokens": (sum(e["completion_tokens"] for e in examples) / n) if n else 0.0,
+        "zero_trainable_completion_rollouts": n_zero_trainable,
         "recorded_old_logprobs_count": n_with_old_lp,
         "has_all_recorded_old_logprobs": n > 0 and n_with_old_lp == n,
         "len_alpha": reward_cfg.len_alpha,
@@ -417,6 +437,9 @@ def dr_grpo_loss(
         clipped = ((ratio < 1.0 - clip_eps) | (ratio > 1.0 + clip_eps)) & (mask > 0)
         clip_frac = float(clipped.sum().item() / masked_tokens.item())
         mean_ratio = float((ratio * mask).sum().item() / masked_tokens.item())
+        row_tokens = mask.sum(dim=-1)
+        active_rollouts = float((row_tokens > 0).sum().item())
+        zero_token_rollouts = float((row_tokens == 0).sum().item())
 
     return total_loss, {
         "loss": float(total_loss.detach().item()),
@@ -425,6 +448,8 @@ def dr_grpo_loss(
         "clip_frac": clip_frac,
         "mean_ratio": mean_ratio,
         "masked_tokens": float(masked_tokens.item()),
+        "active_rollouts": active_rollouts,
+        "zero_token_rollouts": zero_token_rollouts,
     }
 
 
