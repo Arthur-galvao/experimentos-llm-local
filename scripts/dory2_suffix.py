@@ -55,12 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkpoint-group-size", type=int, default=1)
     p.add_argument("--ce-chunk-size", type=int, default=256)
     p.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    p.add_argument("--backend-gdp", choices=("fla", "torch"), default="fla", help="Kernel GDP explícito; torch é apenas referência lenta/FP32.")
     p.add_argument("--prefix-streaming", action="store_true")
     p.add_argument("--device", default="cuda")
     p.add_argument("--hardware-profile", choices=tuple(HARDWARE_PROFILES), default="rtx5060ti-24gb")
     p.add_argument("--vram-gb", type=float, default=None, help="Override manual; padrão vem do hardware-profile.")
     p.add_argument("--ram-gb", type=float, default=None, help="Override manual; padrão vem do hardware-profile.")
-    p.add_argument("--resume-adapter", default=None, help="Adapter LoRA suffix .pt a restaurar/validar antes do treino.")
+    p.add_argument("--resume-adapter", default=None, help="checkpoint_latest.pt com adapter+otimizador+cursor para retomada exata.")
+    p.add_argument("--save-every-steps", type=int, default=100, help="Intervalo de checkpoints retomáveis; 0 só grava o final.")
     p.add_argument("--no-strict-preflight", action="store_true")
     p.add_argument("-o", "--output", type=Path, default=None, help="Escreve resumo JSON em arquivo.")
     return p
@@ -100,12 +102,14 @@ def config_from_args(args: argparse.Namespace) -> Dory2SuffixConfig:
         checkpoint_group_size=args.checkpoint_group_size,
         ce_chunk_size=args.ce_chunk_size,
         dtype=args.dtype,
+        backend_gdp=args.backend_gdp,
         prefix_streaming=args.prefix_streaming,
         device=args.device,
         hardware_profile=args.hardware_profile,
         vram_gb=args.vram_gb if args.vram_gb is not None else float(profile["vram_gb"]),
         ram_gb=args.ram_gb if args.ram_gb is not None else float(profile["ram_gb"]),
         resume_adapter=args.resume_adapter,
+        save_every_steps=args.save_every_steps,
         strict_preflight=not args.no_strict_preflight,
         dry_run=not args.execute,
         allow_download=args.allow_download,

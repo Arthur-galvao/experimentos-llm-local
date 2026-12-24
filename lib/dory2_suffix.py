@@ -20,11 +20,12 @@ import gc
 import hashlib
 import json
 import math
+import os
 import resource
 import shutil
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -41,6 +42,7 @@ from lib.dory2_train import (
     SimpleHashTokenizer,
     check_vram_fits_initialization,
     collate_microbatch,
+    build_epoch_order,
     cosine_lr_multiplier,
     encode_dataset,
     extract_lora_adapter_state,
@@ -51,8 +53,13 @@ from lib.dory2_train import (
 
 SUFFIX_LAYER_RANGE = (38, 52)
 PREFIX_LAYER_RANGE = (0, 38)
-CACHE_SCHEMA_VERSION = "dory2.suffix-cache.v1"
-ADAPTER_SCHEMA_VERSION = "dory2.suffix-lora-adapter.v1"
+CACHE_SCHEMA_VERSION = "dory2.suffix-cache.v2"
+ADAPTER_SCHEMA_VERSION = "dory2.suffix-lora-adapter.v2"
+SUFFIX_LAYER_TYPES = (
+    "mlp", "linear_attention", "mlp", "linear_attention", "full_attention", "mlp",
+    "linear_attention", "mlp", "linear_attention", "mlp", "linear_attention", "mlp",
+    "linear_attention", "mlp",
+)
 DEFAULT_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "z_proj", "out_proj", "up_proj", "down_proj")
 HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
     # Perfil conservador padrão: a RTX 5060 Ti alvo tem menos RAM do que a 4060.
@@ -103,6 +110,7 @@ class Dory2SuffixConfig:
     checkpoint_group_size: int = 1
     ce_chunk_size: int = 256
     dtype: str = "bfloat16"
+    backend_gdp: str = "fla"
     prefix_streaming: bool = False
     device: str = "cuda"
     hardware_profile: str = "rtx5060ti-24gb"
@@ -112,6 +120,7 @@ class Dory2SuffixConfig:
     dry_run: bool = True
     allow_download: bool = False
     resume_adapter: str | None = None
+    save_every_steps: int = 100
 
     def validate(self) -> None:
         if not self.data_path:
@@ -136,8 +145,16 @@ class Dory2SuffixConfig:
             raise SuffixValidationError("checkpoint_group_size deve ser >= 0")
         if self.dtype not in ("bfloat16", "float32"):
             raise SuffixValidationError("dtype deve ser bfloat16 ou float32")
+        if self.backend_gdp not in ("fla", "torch"):
+            raise SuffixValidationError("backend_gdp deve ser fla ou torch")
+        if self.backend_gdp == "fla" and (self.dtype != "bfloat16" or not self.device.startswith("cuda")):
+            raise SuffixValidationError("backend_gdp=fla exige CUDA e bfloat16; use torch apenas explicitamente para referência")
+        if self.save_every_steps < 0:
+            raise SuffixValidationError("save_every_steps deve ser >= 0")
         if self.lr <= 0 or self.min_lr < 0 or self.min_lr > self.lr:
             raise SuffixValidationError("lr inválido ou min_lr fora de [0, lr]")
+        if self.weight_decay < 0 or self.max_grad_norm <= 0:
+            raise SuffixValidationError("weight_decay deve ser >= 0 e max_grad_norm > 0")
         if self.hardware_profile not in HARDWARE_PROFILES:
             raise SuffixValidationError(f"hardware_profile deve ser um de {sorted(HARDWARE_PROFILES)}")
         if self.vram_gb <= 0 or self.ram_gb <= 0:
@@ -176,25 +193,36 @@ def examples_fingerprint(examples: Sequence[EncodedSFTExample]) -> str:
     return stable_hash_json(parts)
 
 
+def _sha256_file(path: Path, *, chunk_size: int = 16 * 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _local_checkpoint_fingerprint(model_path: str | None) -> str | None:
-    """Fingerprint leve de config/índice/shards locais para invalidar cache se pesos forem trocados."""
+    """Fingerprint de conteúdo dos metadados e de todos os shards de pesos locais.
+
+    Não usa caminho absoluto, mtime ou apenas tamanho: qualquer troca do conteúdo dos
+    pesos invalida o cache, enquanto montar o mesmo checkpoint em outro caminho da LAN
+    preserva compatibilidade.
+    """
     if not model_path:
         return None
     root = Path(model_path).expanduser()
     if not root.exists():
         return None
     if root.is_file():
-        st = root.stat()
-        return stable_hash_json({"file": root.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+        return stable_hash_json({"file": root.name, "sha256": _sha256_file(root)})
     meta: dict[str, Any] = {"files": {}, "shards": []}
     for name in ("config.json", "model.safetensors.index.json", "pytorch_model.bin.index.json"):
         fp = root / name
         if fp.is_file():
-            meta["files"][name] = hashlib.sha256(fp.read_bytes()).hexdigest()
+            meta["files"][name] = _sha256_file(fp)
     shards = sorted(root.glob("*.safetensors")) or sorted(root.glob("pytorch_model*.bin"))
     for shard in shards:
-        st = shard.stat()
-        meta["shards"].append({"name": shard.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+        meta["shards"].append({"name": shard.name, "size": shard.stat().st_size, "sha256": _sha256_file(shard)})
     return stable_hash_json(meta)
 
 
@@ -203,7 +231,6 @@ def build_cache_identity(cfg: Dory2SuffixConfig, examples: Sequence[EncodedSFTEx
     return {
         "schema": CACHE_SCHEMA_VERSION,
         "model_id": cfg.model_id,
-        "model_path": str(Path(cfg.model_path).expanduser()) if cfg.model_path else None,
         "checkpoint_fingerprint": None if cfg.dry_run else _local_checkpoint_fingerprint(cfg.model_path),
         "revision": cfg.revision,
         "automodel_revision": cfg.automodel_revision,
@@ -213,7 +240,7 @@ def build_cache_identity(cfg: Dory2SuffixConfig, examples: Sequence[EncodedSFTEx
         "normalize_missing_think": cfg.normalize_missing_think,
         "split": cfg.split,
         "dtype": cfg.dtype,
-        "prefix_streaming": bool(cfg.prefix_streaming),
+        "backend_gdp": cfg.backend_gdp,
         "examples_sha256": examples_fingerprint(examples),
         "num_examples": len(examples),
         "layer_ranges": {"prefix": list(PREFIX_LAYER_RANGE), "suffix": list(SUFFIX_LAYER_RANGE)},
@@ -270,7 +297,7 @@ class MemoryProbe:
             self._torch = torch
             self._cuda = self.device.startswith("cuda") and bool(torch.cuda.is_available())
             if self._cuda:
-                torch.cuda.reset_peak_memory_stats()
+                torch.cuda.reset_peak_memory_stats(torch.device(self.device))
         except Exception:
             self._torch = None
             self._cuda = False
@@ -294,7 +321,7 @@ class MemoryProbe:
             "cuda_measured": self._cuda,
         }
         if self._cuda and self._torch is not None:
-            out["vram_peak_bytes"] = int(self._torch.cuda.max_memory_allocated())
+            out["vram_peak_bytes"] = int(self._torch.cuda.max_memory_allocated(torch.device(self.device)))
         return out
 
 
@@ -390,6 +417,26 @@ def numpy_chunked_cross_entropy(
     return loss_sum / count, grad_hidden
 
 
+def fp32_lm_logits_chunk(hidden_chunk: Any, weight: Any, *, vocab_chunk: int = 4096) -> Any:
+    """Logits FP32 de um chunk sem converter os 0,75 GiB do `lm_head` de uma vez."""
+    import torch  # type: ignore
+
+    if hidden_chunk.dtype in (torch.float32, torch.float64):
+        return torch.matmul(hidden_chunk, weight.t()).float()
+    if hidden_chunk.is_cuda and hidden_chunk.dtype in (torch.bfloat16, torch.float16):
+        nemo_ops = getattr(torch.ops, "nemo_automodel", None)
+        fp32_logits = getattr(nemo_ops, "fp32_logits", None) if nemo_ops is not None else None
+        if fp32_logits is not None:
+            return fp32_logits(hidden_chunk, weight, None)
+    rows = hidden_chunk.shape[0]
+    logits = torch.empty((rows, weight.shape[0]), dtype=torch.float32, device=hidden_chunk.device)
+    h32 = hidden_chunk.float()
+    for start in range(0, weight.shape[0], vocab_chunk):
+        end = min(start + vocab_chunk, weight.shape[0])
+        logits[:, start:end] = torch.matmul(h32, weight[start:end].float().t())
+    return logits
+
+
 def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *, chunk_size: int = 256) -> Any:
     """CE causal chunked com autograd customizado; não retém `[B,T,V]` para backward."""
     import torch  # type: ignore
@@ -413,23 +460,25 @@ def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *
             for start in range(0, int(valid_idx.numel()), chunk):
                 hc = sup_h[start : start + chunk]
                 y = sup_y[start : start + chunk]
-                logits = torch.matmul(hc, weight.t()).float()
+                logits = fp32_lm_logits_chunk(hc, weight)
                 loss_sum = loss_sum + F.cross_entropy(logits, y, reduction="sum")
-            ctx.save_for_backward(hidden_in, weight, sup_h, sup_y, valid_idx)
+            ctx.save_for_backward(weight, sup_h, sup_y, valid_idx)
+            ctx.hidden_shape = tuple(hidden_in.shape)
             ctx.chunk = chunk
             ctx.count = count
             return loss_sum / count
 
         @staticmethod
         def backward(ctx: Any, grad_output: Any) -> tuple[Any, Any, None, None]:
-            hidden_in, weight, sup_h, sup_y, valid_idx = ctx.saved_tensors
-            flat_shape = (hidden_in.shape[0] * (hidden_in.shape[1] - 1), hidden_in.shape[-1])
+            weight, sup_h, sup_y, valid_idx = ctx.saved_tensors
+            hidden_shape = ctx.hidden_shape
+            flat_shape = (hidden_shape[0] * (hidden_shape[1] - 1), hidden_shape[-1])
             grad_sup = torch.zeros_like(sup_h)
             grad_weight = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
             for start in range(0, int(valid_idx.numel()), ctx.chunk):
                 hc = sup_h[start : start + ctx.chunk]
                 y = sup_y[start : start + ctx.chunk]
-                logits = torch.matmul(hc, weight.t()).float()
+                logits = fp32_lm_logits_chunk(hc, weight)
                 probs = torch.softmax(logits, dim=-1)
                 rows = torch.arange(y.numel(), device=y.device)
                 probs[rows, y] -= 1.0
@@ -448,9 +497,9 @@ def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *
                     grad_weight += torch.matmul(probs.t().to(hc.dtype), hc).to(grad_weight.dtype)
             grad_flat = torch.zeros(flat_shape, dtype=grad_sup.dtype, device=grad_sup.device)
             grad_flat.index_copy_(0, valid_idx, grad_sup)
-            grad_shift = grad_flat.reshape(hidden_in.shape[0], hidden_in.shape[1] - 1, hidden_in.shape[-1])
-            grad_hidden = torch.zeros_like(hidden_in)
-            grad_hidden[:, :-1, :] = grad_shift.to(hidden_in.dtype)
+            grad_shift = grad_flat.reshape(hidden_shape[0], hidden_shape[1] - 1, hidden_shape[-1])
+            grad_hidden = torch.zeros(hidden_shape, dtype=grad_sup.dtype, device=grad_sup.device)
+            grad_hidden[:, :-1, :] = grad_shift
             if grad_weight is not None:
                 grad_weight *= grad_output
             return grad_hidden * grad_output, grad_weight, None, None
@@ -612,6 +661,10 @@ def _safe_entry_name(task_id: str, index: int) -> str:
     return f"{index:06d}-{digest}"
 
 
+def _numpy_digest(array: np.ndarray) -> str:
+    return hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
+
+
 def write_prefix_cache_npz(
     cache_dir: str | Path,
     identity: Mapping[str, Any],
@@ -626,15 +679,16 @@ def write_prefix_cache_npz(
         for key in ("state", "cond", "attention_mask", "labels", "input_ids"):
             arrays[key] = np.asarray(entry[key])
         name = _safe_entry_name(str(entry["task_id"]), i) + ".npz"
-        np.savez(root / name, **arrays)
-        manifest_entries.append(
-            {
-                "task_id": str(entry["task_id"]),
-                "file": name,
-                "shape": list(arrays["state"].shape),
-                "state_sha256": hashlib.sha256(np.ascontiguousarray(arrays["state"]).tobytes()).hexdigest(),
-            }
-        )
+        dest = root / name
+        tmp = root / f".{name}.{time.time_ns()}.tmp"
+        with tmp.open("wb") as fh:
+            np.savez(fh, **arrays)
+        tmp.replace(dest)
+        item = {"task_id": str(entry["task_id"]), "file": name}
+        for key, array in arrays.items():
+            item[f"{key}_shape"] = list(array.shape)
+            item[f"{key}_sha256"] = _numpy_digest(array)
+        manifest_entries.append(item)
     manifest = {
         "schema": CACHE_SCHEMA_VERSION,
         "identity": dict(identity),
@@ -642,7 +696,9 @@ def write_prefix_cache_npz(
         "format": "npz",
         "entries": manifest_entries,
     }
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_manifest = root / f".manifest.{time.time_ns()}.tmp"
+    tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_manifest.replace(root / "manifest.json")
     return root / "manifest.json"
 
 
@@ -675,10 +731,10 @@ def load_prefix_cache_npz(cache_dir: str | Path, identity: Mapping[str, Any]) ->
             raise CacheMismatchError(f"arquivo de cache ausente: {path}")
         with np.load(path) as data:
             entry: dict[str, np.ndarray | str] = {k: data[k].copy() for k in data.files}
-            state = np.asarray(entry["state"])
-            digest = hashlib.sha256(np.ascontiguousarray(state).tobytes()).hexdigest()
-            if digest != item["state_sha256"] or list(state.shape) != item["shape"]:
-                raise CacheMismatchError(f"arquivo de cache corrompido ou trocado: {path}")
+            for key in ("state", "cond", "labels", "attention_mask", "input_ids"):
+                array = np.asarray(entry[key])
+                if _numpy_digest(array) != item[f"{key}_sha256"] or list(array.shape) != list(item[f"{key}_shape"]):
+                    raise CacheMismatchError(f"arquivo de cache corrompido ou trocado: {path} ({key})")
             entry["task_id"] = item["task_id"]
             out.append(entry)
     return out
@@ -780,6 +836,23 @@ def _require_torch() -> Any:
         raise RuntimeError("PyTorch é obrigatório para execução real; use --dry-run/offline sem torch") from exc
 
 
+def validate_gdp_runtime(cfg: Dory2SuffixConfig, torch_module: Any) -> None:
+    """Falha cedo se o kernel GDP explícito não tiver sua dependência upstream exata."""
+    if cfg.backend_gdp != "fla":
+        return
+    if not torch_module.cuda.is_available():
+        raise SuffixValidationError("backend_gdp=fla exige CUDA disponível; não há fallback silencioso para torch")
+    try:
+        import importlib.metadata
+        from packaging.version import Version  # type: ignore
+
+        version = Version(importlib.metadata.version("fla-core"))
+    except Exception as exc:
+        raise SuffixValidationError("backend_gdp=fla exige fla-core >= 0.5.2 (nemo-automodel[fla])") from exc
+    if version < Version("0.5.2"):
+        raise SuffixValidationError(f"fla-core {version} é inferior ao mínimo upstream 0.5.2")
+
+
 def resolve_model_root(cfg: Dory2SuffixConfig) -> Path:
     """Resolve um checkout local do checkpoint; download é opt-in explícito e nunca usado em testes."""
     if cfg.model_path:
@@ -813,8 +886,15 @@ def _checkpoint_shards(root: Path) -> list[Path]:
     raise SuffixValidationError(f"nenhum shard safetensors/pytorch_model encontrado em {root}")
 
 
-def load_dory2_cpu_model(cfg: Dory2SuffixConfig) -> Any:
-    """Instancia e carrega o Dory2 completo **somente em CPU**; nunca move o modelo inteiro para CUDA."""
+def is_suffix_checkpoint_key(key: str) -> bool:
+    """Chave de state_dict pertencente somente a layers[38:52], norm_f ou lm_head."""
+    if key.startswith("lm_head.") or key.startswith("model.norm_f."):
+        return True
+    return any(key.startswith(f"model.layers.{idx}.") for idx in range(38, 52))
+
+
+def load_dory2_cpu_model(cfg: Dory2SuffixConfig, *, suffix_only: bool = False) -> Any:
+    """Instancia em CPU e, na Fase B isolada, materializa somente os pesos do sufixo."""
     torch = _require_torch()
     root = resolve_model_root(cfg)
     try:
@@ -828,13 +908,12 @@ def load_dory2_cpu_model(cfg: Dory2SuffixConfig) -> Any:
 
     config = Dory2Config.from_pretrained(str(root))
     dtype = torch.bfloat16 if cfg.dtype == "bfloat16" else torch.float32
-    gdp_backend = "fla" if str(cfg.device).startswith("cuda") else "torch"
     backend = BackendConfig(
         attn="sdpa",
         linear="torch",
         rms_norm="torch",
         rope_fusion=False,
-        gated_delta_product=gdp_backend,
+        gated_delta_product=cfg.backend_gdp,
     )
     # Instanciar já no dtype final evita um pico temporário FP32+BF16 na RAM de 24 GB.
     previous_default_dtype = torch.get_default_dtype()
@@ -850,15 +929,29 @@ def load_dory2_cpu_model(cfg: Dory2SuffixConfig) -> Any:
     finally:
         torch.set_default_dtype(previous_default_dtype)
     model = model.to(dtype=dtype)  # permanece em CPU; esta chamada não especifica CUDA
+    if suffix_only:
+        drop_prefix_weights(model)
     seen: set[str] = set()
     for shard in _checkpoint_shards(root):
         if shard.suffix == ".safetensors":
             try:
-                from safetensors.torch import load_file  # type: ignore
+                if suffix_only:
+                    from safetensors import safe_open  # type: ignore
+                else:
+                    from safetensors.torch import load_file  # type: ignore
             except ImportError as exc:
                 raise RuntimeError("safetensors é obrigatório para carregar o checkpoint BF16") from exc
-            part = load_file(str(shard), device="cpu")
+            if suffix_only:
+                part = {}
+                with safe_open(str(shard), framework="pt", device="cpu") as sf:
+                    for key in sf.keys():
+                        if is_suffix_checkpoint_key(key):
+                            part[key] = sf.get_tensor(key)
+            else:
+                part = load_file(str(shard), device="cpu")
         else:
+            if suffix_only:
+                raise SuffixValidationError("Fase B isolada com carga seletiva exige checkpoint safetensors, não pytorch_model.bin")
             part = torch.load(shard, map_location="cpu")
         model.load_state_dict(part, strict=False)
         seen.update(part.keys())
@@ -913,6 +1006,20 @@ def move_suffix_to_device(model: Any, device: str) -> None:
 def unload_prefix_from_device(model: Any) -> None:
     # Voltar explicitamente para CPU remove a Fase A da VRAM sem descartar os pesos residentes em RAM.
     _move_modules(prefix_modules(model), "cpu")
+
+
+def drop_prefix_weights(model: Any) -> None:
+    """Remove da RAM os pesos do prefixo quando ele não será mais executado neste processo."""
+    import torch.nn as nn  # type: ignore
+
+    core = model.model
+    for idx in range(38):
+        core.layers[idx] = nn.Module()
+    core.embed_tokens = nn.Module()
+    core.loop_conditioner = nn.Module()
+    core.loop_seam = nn.Module()
+    core.state_update = nn.Module()
+    gc.collect()
 
 
 def extract_prefix_batch(model: Any, batch: Mapping[str, Any], *, num_loops: int, device: str, streaming: bool = False) -> tuple[Any, Any, Any]:
@@ -972,14 +1079,17 @@ def make_lora_linear(orig: Any, *, r: int, alpha: int, dropout: float = 0.0) -> 
             self.base = orig
             for p in self.base.parameters():
                 p.requires_grad_(False)
-            self.lora_A = nn.Linear(orig.in_features, r, bias=False, device=orig.weight.device, dtype=orig.weight.dtype)
-            self.lora_B = nn.Linear(r, orig.out_features, bias=False, device=orig.weight.device, dtype=orig.weight.dtype)
+            self.lora_A = nn.Linear(orig.in_features, r, bias=False, device=orig.weight.device, dtype=torch.float32)
+            self.lora_B = nn.Linear(r, orig.out_features, bias=False, device=orig.weight.device, dtype=torch.float32)
             nn.init.zeros_(self.lora_B.weight)
             self.scale = float(alpha) / float(r)
             self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
 
         def forward(self, x: Any) -> Any:
-            return self.base(x) + self.lora_B(self.lora_A(self.dropout(x))) * self.scale
+            base_out = self.base(x)
+            lora_in = self.dropout(x.to(dtype=torch.float32))
+            delta = self.lora_B(self.lora_A(lora_in)) * self.scale
+            return base_out + delta.to(dtype=base_out.dtype)
 
     return LoRALinear()
 
@@ -994,7 +1104,9 @@ def apply_lora_to_suffix(model: Any, *, target_modules: Sequence[str], r: int, a
         replacements: list[tuple[Any, str, Any]] = []
         for name, module in layer.named_modules():
             leaf = name.rsplit(".", 1)[-1]
-            if leaf in targets and isinstance(module, nn.Linear):
+            # loop_conditioning.up_proj/down_proj ficam fora por padrão: somente projeções
+            # do mixer real (atenção, GDP ou MLP) recebem LoRA.
+            if name.startswith("mixer.") and leaf in targets and isinstance(module, nn.Linear):
                 parent_name, _, child_name = name.rpartition(".")
                 parent = layer.get_submodule(parent_name) if parent_name else layer
                 replacements.append((parent, child_name, module))
@@ -1067,11 +1179,28 @@ def collate_suffix_cache_entries(entries: Sequence[Mapping[str, Any]], *, torch_
     input_ids = torch.zeros(batch, max_len, dtype=torch.long)
     for i, entry in enumerate(entries):
         n = int(entry["state"].shape[0])
+        if i and not torch.equal(torch.as_tensor(entry["cond"]), torch.as_tensor(entries[0]["cond"])):
+            raise CacheMismatchError("cond divergente entre exemplos do mesmo microbatch de cache")
         state[i, :n] = torch.as_tensor(entry["state"])
         labels[i, :n] = torch.as_tensor(entry["labels"], dtype=torch.long)
         mask[i, :n] = torch.as_tensor(entry["attention_mask"], dtype=torch.long)
         input_ids[i, :n] = torch.as_tensor(entry["input_ids"], dtype=torch.long)
     return {"state": state, "labels": labels, "attention_mask": mask, "input_ids": input_ids, "task_ids": [e["task_id"] for e in entries]}
+
+
+def atomic_torch_save(payload: Any, path: str | Path) -> Path:
+    """Grava `.pt` em arquivo temporário no mesmo diretório e publica por rename atômico."""
+    torch = _require_torch()
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{time.time_ns()}.tmp")
+    try:
+        torch.save(payload, tmp)
+        tmp.replace(dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return dest
 
 
 def save_torch_suffix_adapter(module: Any, path: str | Path, *, cfg: Dory2SuffixConfig) -> Path:
@@ -1087,27 +1216,43 @@ def save_torch_suffix_adapter(module: Any, path: str | Path, *, cfg: Dory2Suffix
         "revision": cfg.revision,
         "r": cfg.lora_r,
         "alpha": cfg.lora_alpha,
+        "dropout": cfg.lora_dropout,
         "target_modules": list(cfg.target_modules),
+        "lora_dtype": "float32",
         "tensor_names": sorted(tensors),
     }
-    torch.save({"tensors": tensors, "metadata": metadata}, dest)
+    atomic_torch_save({"tensors": tensors, "metadata": metadata}, dest)
     return dest
 
 
-def load_torch_suffix_adapter(module: Any, path: str | Path, *, expected_metadata: Mapping[str, Any]) -> dict[str, Any]:
+def load_torch_suffix_adapter(
+    module: Any,
+    path: str | Path,
+    *,
+    expected_metadata: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     torch = _require_torch()
-    payload = torch.load(path, map_location="cpu")
+    if payload is None:
+        payload = torch.load(path, map_location="cpu")
     tensors, meta = payload["tensors"], payload["metadata"]
     for key, value in expected_metadata.items():
         if meta.get(key) != value:
             raise SuffixValidationError(f"adapter Torch incompatível em metadata[{key!r}]")
     current = dict(module.named_parameters())
+    expected_names = sorted(name for name, param in current.items() if "lora_" in name and param.requires_grad)
+    if sorted(tensors) != expected_names:
+        raise SuffixValidationError("adapter Torch não cobre exatamente os parâmetros LoRA treináveis do sufixo")
+    if sorted(meta.get("tensor_names", [])) != expected_names:
+        raise SuffixValidationError("metadata do adapter Torch diverge dos tensores LoRA esperados")
     restored = 0
     with torch.no_grad():
         for name, tensor in tensors.items():
             if name not in current:
                 raise SuffixValidationError(f"tensor LoRA ausente no módulo: {name}")
-            current[name].copy_(tensor.to(device=current[name].device, dtype=current[name].dtype))
+            if tensor.dtype != current[name].dtype:
+                raise SuffixValidationError(f"dtype divergente do tensor LoRA {name}: {tensor.dtype} != {current[name].dtype}")
+            current[name].copy_(tensor.to(device=current[name].device))
             if not torch.equal(current[name].detach().cpu(), tensor.detach().cpu()):
                 raise SuffixValidationError(f"restauração não-exata do tensor LoRA: {name}")
             restored += 1
@@ -1116,8 +1261,63 @@ def load_torch_suffix_adapter(module: Any, path: str | Path, *, expected_metadat
     return meta
 
 
+def move_optimizer_state_to_device(opt: Any, device: str) -> None:
+    """Move tensores do estado AdamW carregados em CPU para o dispositivo dos parâmetros."""
+    torch = _require_torch()
+    for state in opt.state.values():
+        for key, value in list(state.items()):
+            if torch.is_tensor(value):
+                state[key] = value.to(device)
+
+
+def capture_torch_rng_state(device: str) -> dict[str, Any]:
+    """Estado RNG necessário para retomada exata quando LoRA dropout > 0."""
+    torch = _require_torch()
+    state: dict[str, Any] = {"cpu": torch.get_rng_state()}
+    if device.startswith("cuda") and torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state(torch.device(device))
+    return state
+
+
+def restore_torch_rng_state(state: Mapping[str, Any], device: str) -> None:
+    torch = _require_torch()
+    if "cpu" not in state:
+        raise SuffixValidationError("checkpoint retomável não contém rng_state['cpu']")
+    torch.set_rng_state(state["cpu"])
+    if device.startswith("cuda"):
+        if "cuda" not in state:
+            raise SuffixValidationError("checkpoint retomável não contém rng_state['cuda']")
+        torch.cuda.set_rng_state(state["cuda"], torch.device(device))
+
+
+def save_torch_training_checkpoint(module: Any, opt: Any, path: str | Path, *, cfg: Dory2SuffixConfig, training: Mapping[str, Any]) -> Path:
+    """Checkpoint retomável: adapter LoRA + metadata + otimizador + cursor de época/grupo."""
+    tensors = extract_lora_adapter_state(module)
+    metadata = {
+        "schema": ADAPTER_SCHEMA_VERSION,
+        "layer_range": list(SUFFIX_LAYER_RANGE),
+        "num_loops": cfg.num_loops,
+        "model_id": cfg.model_id,
+        "revision": cfg.revision,
+        "r": cfg.lora_r,
+        "alpha": cfg.lora_alpha,
+        "dropout": cfg.lora_dropout,
+        "target_modules": list(cfg.target_modules),
+        "lora_dtype": "float32",
+        "tensor_names": sorted(tensors),
+    }
+    payload = {
+        "tensors": tensors,
+        "metadata": metadata,
+        "optimizer": opt.state_dict(),
+        "training": dict(training),
+        "rng_state": capture_torch_rng_state(cfg.device),
+    }
+    return atomic_torch_save(payload, path)
+
+
 def torch_tensor_digest(tensor: Any) -> str:
-    """SHA-256 dos bytes exatos de um tensor CPU, incluindo BF16 sem depender de NumPy."""
+    """SHA-256 dos bytes exatos de um tensor CPU; falha em vez de degradar BF16 silenciosamente."""
     torch = _require_torch()
     t = tensor.detach().cpu().contiguous()
     try:
@@ -1125,10 +1325,19 @@ def torch_tensor_digest(tensor: Any) -> str:
             raw = t.view(torch.uint16).numpy().tobytes()
         else:
             raw = t.numpy().tobytes()
-    except (TypeError, RuntimeError):
-        # Fallback deterministico para runtimes PyTorch sem view/NumPy de bf16.
-        raw = t.to(torch.float32).numpy().tobytes()
+    except (TypeError, RuntimeError) as exc:
+        raise SuffixValidationError(f"não foi possível hashar bytes exatos do tensor {t.dtype}") from exc
     return hashlib.sha256(raw).hexdigest()
+
+
+def torch_cache_tensor_manifest(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Shapes/digests estritos de todos os tensores que definem uma entrada de cache."""
+    out: dict[str, Any] = {}
+    for key in ("state", "cond", "labels", "attention_mask", "input_ids"):
+        tensor = payload[key]
+        out[f"{key}_shape"] = list(tensor.shape)
+        out[f"{key}_sha256"] = torch_tensor_digest(tensor)
+    return out
 
 
 def load_torch_cache_entry(cache_root: str | Path, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -1138,15 +1347,62 @@ def load_torch_cache_entry(cache_root: str | Path, item: Mapping[str, Any]) -> d
     if not path.exists():
         raise CacheMismatchError(f"arquivo de cache ausente: {path}")
     payload = torch.load(path, map_location="cpu")
-    state = payload["state"]
-    if list(state.shape) != list(item["shape"]) or torch_tensor_digest(state) != item["state_sha256"]:
-        raise CacheMismatchError(f"arquivo de cache corrompido ou trocado: {path}")
+    for key in ("state", "cond", "labels", "attention_mask", "input_ids"):
+        if key not in payload:
+            raise CacheMismatchError(f"tensor obrigatório ausente no cache {path}: {key}")
+        shape_key = f"{key}_shape"
+        digest_key = f"{key}_sha256"
+        if shape_key not in item or digest_key not in item:
+            raise CacheMismatchError(f"manifesto de cache v2 incompleto para {path}: {key}")
+        tensor = payload[key]
+        if list(tensor.shape) != list(item[shape_key]) or torch_tensor_digest(tensor) != item[digest_key]:
+            raise CacheMismatchError(f"arquivo de cache corrompido ou trocado: {path} ({key})")
     return payload
 
 
 # ---------------------------------------------------------------------------
 # Orçamento/preflight e pipeline real de alto nível
 # ---------------------------------------------------------------------------
+
+
+def estimate_suffix_lora_params(cfg: Dory2SuffixConfig) -> int:
+    """Estimativa exata pela topologia liberada 38:52 e pelas dimensões upstream."""
+    h = DORY2_ARCH["hidden_size"]
+    inter = DORY2_ARCH["intermediate_size"]
+    q_out = DORY2_ARCH["num_attention_heads"] * DORY2_ARCH["head_dim"]
+    kv_out = DORY2_ARCH["num_key_value_heads"] * DORY2_ARCH["head_dim"]
+    value_dim = DORY2_ARCH["linear_num_value_heads"] * DORY2_ARCH["linear_value_head_dim"]
+    key_dim = DORY2_ARCH["linear_num_key_heads"] * DORY2_ARCH["linear_key_head_dim"]
+    householder = DORY2_ARCH["linear_num_householder"]
+    layer_types = list(SUFFIX_LAYER_TYPES)
+    dims_by_type = {
+        "full_attention": {
+            "q_proj": (h, q_out),
+            "k_proj": (h, kv_out),
+            "v_proj": (h, kv_out),
+            "o_proj": (q_out, h),
+        },
+        "linear_attention": {
+            "z_proj": (h, value_dim),
+            "v_proj": (h, householder * value_dim),
+            "k_proj": (h, householder * key_dim),
+            "q_proj": (h, key_dim),
+            "out_proj": (value_dim, h),
+            "a_proj": (h, DORY2_ARCH["linear_num_value_heads"]),
+            "b_proj": (h, householder * DORY2_ARCH["linear_num_value_heads"]),
+        },
+        "mlp": {
+            "up_proj": (h, inter),
+            "down_proj": (inter, h),
+        },
+    }
+    total = 0
+    targets = set(cfg.target_modules)
+    for layer_type in layer_types:
+        for name, (in_features, out_features) in dims_by_type[layer_type].items():
+            if name in targets:
+                total += cfg.lora_r * (in_features + out_features)
+    return total
 
 
 def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str = "all") -> dict[str, Any]:
@@ -1162,9 +1418,37 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     state_bytes_per_token = DORY2_ARCH["hidden_size"] * bytes_per_weight
     cache_gib = num_examples * cfg.max_seq_len * state_bytes_per_token / (1024**3)
     cache_resident_gib = cfg.micro_batch_size * cfg.max_seq_len * state_bytes_per_token / (1024**3)
-    lora_params_est = 12_000_000 * (cfg.lora_r / 16) * (len(cfg.target_modules) / len(DEFAULT_TARGETS))
+    lora_params_est = estimate_suffix_lora_params(cfg)
     optim_gib = lora_params_est * 16 / (1024**3)
-    activation_gib = (14 / max(1, cfg.checkpoint_group_size or 14)) * cfg.max_seq_len * DORY2_ARCH["hidden_size"] * 8 / (1024**3)
+    effective_group = cfg.checkpoint_group_size or 14
+    batch_tokens = cfg.micro_batch_size * cfg.max_seq_len
+    checkpoint_inputs_bytes = math.ceil(14 / effective_group) * batch_tokens * DORY2_ARCH["hidden_size"] * bytes_per_weight
+    # Multiplicador estático conservador: cobre projeções/estados intermediários do mixer
+    # e temporários de backward por camada recomputada, sem pretender modelar workspaces de driver.
+    recompute_working_bytes = effective_group * batch_tokens * DORY2_ARCH["hidden_size"] * 24
+    vocab_slice_conversion_bytes = 4096 * DORY2_ARCH["hidden_size"] * 4
+    ce_chunk_bytes = cfg.ce_chunk_size * DORY2_ARCH["vocab_size"] * 8 + vocab_slice_conversion_bytes + cfg.ce_chunk_size * DORY2_ARCH["hidden_size"] * 4
+    if cfg.backend_gdp == "torch":
+        group_size_for_gdp = cfg.checkpoint_group_size or 14
+        max_gdp_in_group = 0
+        for start in range(0, len(SUFFIX_LAYER_TYPES), group_size_for_gdp):
+            max_gdp_in_group = max(
+                max_gdp_in_group,
+                sum(1 for kind in SUFFIX_LAYER_TYPES[start : start + group_size_for_gdp] if kind == "linear_attention"),
+            )
+        torch_gdp_state_bytes = (
+            max_gdp_in_group
+            * batch_tokens
+            * 4
+            * (DORY2_ARCH["linear_num_householder"] + 1)
+            * DORY2_ARCH["linear_num_value_heads"]
+            * DORY2_ARCH["linear_key_head_dim"]
+            * DORY2_ARCH["linear_value_head_dim"]
+        )
+    else:
+        torch_gdp_state_bytes = 0
+    activation_bytes = checkpoint_inputs_bytes + recompute_working_bytes + ce_chunk_bytes + torch_gdp_state_bytes
+    activation_gib = activation_bytes / (1024**3)
     phase_b_peak_gib = suffix_weights_gib + optim_gib + activation_gib + 0.55
     ram_model_gib = DORY2_BF16_WEIGHT_GIB * scale
     fits_a = phase_a_peak_gib < cfg.vram_gb - 0.45
@@ -1184,6 +1468,8 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     check_a = mode in {"all", "phase_a"}
     check_b = mode in {"all", "phase_b"}
     warnings = []
+    if cfg.backend_gdp == "torch":
+        warnings.append("backend_gdp=torch é referência FP32 explícita e pode ser inviável em 8 GB; FLA é o caminho operacional")
     if check_a and not fits_a:
         warnings.append(f"Fase A estimada em {phase_a_peak_gib:.2f} GiB; ative prefix_streaming ou reduza max_seq_len")
     if check_b and not fits_b:
@@ -1200,6 +1486,12 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
         "fits_ram_cache": fits_ram,
         "phase_a_estimated_vram_gib": round(phase_a_peak_gib, 3),
         "phase_b_estimated_vram_gib": round(phase_b_peak_gib, 3),
+        "activation_estimated_gib": round(activation_gib, 3),
+        "lora_params_estimate": lora_params_est,
+        "ce_chunk_estimated_gib": round(ce_chunk_bytes / (1024**3), 3),
+        "checkpoint_input_estimated_gib": round(checkpoint_inputs_bytes / (1024**3), 3),
+        "recompute_working_estimated_gib": round(recompute_working_bytes / (1024**3), 3),
+        "torch_gdp_state_estimated_gib": round(torch_gdp_state_bytes / (1024**3), 3),
         "cache_estimated_gib": round(cache_gib, 3),
         "cache_ssd_estimated_gib": round(cache_gib, 3),
         "cache_ram_microbatch_estimated_gib": round(cache_resident_gib, 3),
@@ -1207,6 +1499,7 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
         "required_ram_estimate_gib": round(required_ram_gib, 3),
         "hardware_profile": cfg.hardware_profile,
         "configured_memory_gb": {"vram": cfg.vram_gb, "ram": cfg.ram_gb},
+        "backend_gdp": cfg.backend_gdp,
         "hardware_targets": hardware_targets,
         "full_bf16_initialization_blocked": not fits_full_bf16,
         "full_bf16_block_message": full_bf16_msg if not fits_full_bf16 else "ok",
@@ -1243,7 +1536,7 @@ def build_dry_run_plan(cfg: Dory2SuffixConfig) -> dict[str, Any]:
         "mode": "dry_run",
         "architecture_contract": {
             "prefix": "embed_tokens + layers[0:38] + loop_conditioner/loop_seam/state_update sob no_grad",
-            "suffix": "layers[38:52] + norm_f + lm_head; LoRA somente em lineares de layers[38:52]",
+            "suffix": "layers[38:52] + norm_f + lm_head; LoRA FP32 somente em projeções mixer.* de layers[38:52]",
             "output_condition": "conds[num_loops] (linha de progresso 1 do loop_conditioner)",
             "causal_loss": "hidden[..., :-1, :] contra labels[..., 1:], ignore_index=-100",
             "position_ids": "não usado pelo Dory2 (sem RoPE); alinhamento por attention_mask/document_ids/stream",
@@ -1278,32 +1571,78 @@ def prepare_cache_entries_from_encoded(examples: Sequence[EncodedSFTExample]) ->
 
 
 def suffix_logprobs_interface(state_batch: Any, attention_mask: Any, cond: Any, suffix_module: Any, labels: Any, *, chunk_size: int = 256) -> Any:
-    """Interface limpa para futuro Dr. GRPO: logprobs do sufixo sobre `state` cacheado.
+    """Logprobs supervisionados do sufixo para futuro Dr. GRPO, com backward chunked.
 
-    Contrato previsto: `suffix_module(state, attention_mask, cond)` produz hidden do
-    sufixo; o retorno são log-probabilities dos tokens supervisionados com o mesmo shift
-    causal da SFT. A implementação Torch final reutilizará exatamente este ponto de
-    integração, sem reexecutar o prefixo para `pi_ref`/`pi_old`.
+    A `torch.autograd.Function` recompute os logits por bloco no backward; nenhum chunk
+    `[N, vocab]` fica retido no grafo. Posições `ignore_index` recebem logprob zero.
     """
     hidden = suffix_module(state_batch, attention_mask, cond)
     lm_weight = suffix_module.lm_head.weight if hasattr(suffix_module, "lm_head") else suffix_module["lm_head_weight"]
-    if hasattr(hidden, "new_zeros"):
-        import torch  # type: ignore
+    if not hasattr(hidden, "new_zeros"):
+        raise TypeError("suffix_logprobs_interface espera tensores Torch no backend real")
+    import torch  # type: ignore
 
-        flat_h = hidden[..., :-1, :].reshape(-1, hidden.shape[-1])
-        flat_y = labels[..., 1:].reshape(-1)
-        valid = flat_y != IGNORE_INDEX
-        out = torch.zeros_like(flat_y, dtype=torch.float32)
-        idx = torch.nonzero(valid, as_tuple=False).flatten()
-        vals = []
-        for start in range(0, int(idx.numel()), chunk_size):
-            part = idx[start : start + chunk_size]
-            logits = torch.matmul(flat_h.index_select(0, part), lm_weight.t()).float()
-            vals.append(torch.log_softmax(logits, dim=-1).gather(1, flat_y.index_select(0, part).unsqueeze(1)).squeeze(1))
-        if vals:
-            out[idx] = torch.cat(vals)
-        return out.reshape(labels.shape[0], labels.shape[1] - 1)
-    raise TypeError("suffix_logprobs_interface espera tensores Torch no backend real")
+    class _ChunkedLogProbs(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, hidden_in: Any, weight: Any, labels_in: Any, chunk: int) -> Any:
+            flat_h = hidden_in[..., :-1, :].reshape(-1, hidden_in.shape[-1])
+            flat_y = labels_in[..., 1:].reshape(-1)
+            valid_idx = torch.nonzero(flat_y != IGNORE_INDEX, as_tuple=False).flatten()
+            if valid_idx.numel() == 0:
+                raise ValueError("nenhum label supervisionado válido")
+            sup_h = flat_h.index_select(0, valid_idx).contiguous()
+            sup_y = flat_y.index_select(0, valid_idx).contiguous()
+            out_valid = torch.empty(valid_idx.numel(), dtype=torch.float32, device=hidden_in.device)
+            for start in range(0, int(valid_idx.numel()), chunk):
+                hc = sup_h[start : start + chunk]
+                y = sup_y[start : start + chunk]
+                logits = fp32_lm_logits_chunk(hc, weight)
+                chosen = logits.gather(1, y.unsqueeze(1)).squeeze(1)
+                out_valid[start : start + chunk] = chosen - torch.logsumexp(logits, dim=-1)
+            out_flat = torch.zeros_like(flat_y, dtype=torch.float32)
+            out_flat.index_copy_(0, valid_idx, out_valid)
+            ctx.save_for_backward(weight, sup_h, sup_y, valid_idx)
+            ctx.hidden_shape = tuple(hidden_in.shape)
+            ctx.chunk = chunk
+            return out_flat.reshape(labels_in.shape[0], labels_in.shape[1] - 1)
+
+        @staticmethod
+        def backward(ctx: Any, grad_output: Any) -> tuple[Any, Any, None, None]:
+            weight, sup_h, sup_y, valid_idx = ctx.saved_tensors
+            hidden_shape = ctx.hidden_shape
+            flat_upstream = grad_output.reshape(-1).float().index_select(0, valid_idx)
+            grad_sup = torch.zeros_like(sup_h)
+            grad_weight = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
+            for start in range(0, int(valid_idx.numel()), ctx.chunk):
+                hc = sup_h[start : start + ctx.chunk]
+                y = sup_y[start : start + ctx.chunk]
+                upstream = flat_upstream[start : start + ctx.chunk].unsqueeze(1)
+                logits = fp32_lm_logits_chunk(hc, weight)
+                probs = torch.softmax(logits, dim=-1)
+                dlogits = -probs
+                rows = torch.arange(y.numel(), device=y.device)
+                dlogits[rows, y] += 1.0
+                dlogits *= upstream
+                grad_rows_fp32 = torch.zeros(
+                    (dlogits.shape[0], weight.shape[1]), dtype=torch.float32, device=weight.device
+                )
+                vocab_chunk = 4096
+                for vstart in range(0, weight.shape[0], vocab_chunk):
+                    vend = min(vstart + vocab_chunk, weight.shape[0])
+                    grad_rows_fp32 += torch.matmul(dlogits[:, vstart:vend], weight[vstart:vend].float())
+                grad_sup[start : start + ctx.chunk] = grad_rows_fp32.to(grad_sup.dtype)
+                if grad_weight is not None:
+                    grad_weight += torch.matmul(dlogits.t().to(hc.dtype), hc).to(grad_weight.dtype)
+            flat_shape = (hidden_shape[0] * (hidden_shape[1] - 1), hidden_shape[-1])
+            grad_flat = torch.zeros(flat_shape, dtype=grad_sup.dtype, device=grad_sup.device)
+            grad_flat.index_copy_(0, valid_idx, grad_sup)
+            grad_hidden = torch.zeros(hidden_shape, dtype=grad_sup.dtype, device=grad_sup.device)
+            grad_hidden[:, :-1, :] = grad_flat.reshape(
+                hidden_shape[0], hidden_shape[1] - 1, hidden_shape[-1]
+            )
+            return grad_hidden, grad_weight, None, None
+
+    return _ChunkedLogProbs.apply(hidden, lm_weight, labels, int(chunk_size))
 
 
 def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> dict[str, Any]:
@@ -1312,13 +1651,26 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
     if cfg.dry_run:
         return build_dry_run_plan(cfg)
     torch = _require_torch()
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    torch.manual_seed(cfg.seed)
+    if cfg.device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.manual_seed_all(cfg.seed)
+    validate_gdp_runtime(cfg, torch)
+    if not cfg.model_path:
+        cfg = replace(cfg, model_path=str(resolve_model_root(cfg)))
     tokenizer = load_real_tokenizer(cfg)
     examples, data_summary = encode_suffix_dataset(cfg, tokenizer=tokenizer)
     if not examples:
         raise SuffixValidationError(f"nenhum exemplo selecionado para split={cfg.split!r}")
     identity = build_cache_identity(cfg, examples)
     preflight = suffix_preflight(cfg, num_examples=len(examples), mode=mode)
-    model = load_dory2_cpu_model(cfg)
+    prevalidated_cache_manifest = None
+    if mode == "phase_b":
+        prevalidated_cache_manifest = read_validated_cache_manifest(Path(cfg.cache_dir), identity)
+        if not prevalidated_cache_manifest.get("entries"):
+            raise SuffixValidationError("cache de Fase A não contém entradas para treino")
+    model = load_dory2_cpu_model(cfg, suffix_only=mode == "phase_b")
     memory: dict[str, Any] = {}
 
     def phase_a() -> dict[str, Any]:
@@ -1332,7 +1684,10 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             if manifest_path.is_file():
                 try:
                     prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    if isinstance(prev_manifest, dict) and prev_manifest.get("schema") == CACHE_SCHEMA_VERSION:
+                    if isinstance(prev_manifest, dict) and prev_manifest.get("schema") in {
+                        "dory2.suffix-cache.v1",
+                        CACHE_SCHEMA_VERSION,
+                    }:
                         prev_entries = prev_manifest.get("entries")
                         if isinstance(prev_entries, list) and prev_entries:
                             subdirs: set[str] = set()
@@ -1374,9 +1729,9 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                         "input_ids": torch.as_tensor(ex.input_ids, dtype=torch.long),
                         "task_id": ex.task_id,
                     }
-                    torch.save(payload, entries_dir / fname)
-                    digest = torch_tensor_digest(payload["state"])
-                    entries_meta.append({"task_id": ex.task_id, "file": rel_path, "shape": list(payload["state"].shape), "state_sha256": digest})
+                    atomic_torch_save(payload, entries_dir / fname)
+                    tensor_meta = torch_cache_tensor_manifest(payload)
+                    entries_meta.append({"task_id": ex.task_id, "file": rel_path, **tensor_meta})
             manifest = {
                 "schema": CACHE_SCHEMA_VERSION,
                 "identity": identity,
@@ -1397,6 +1752,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
 
     def phase_b(_: Any) -> dict[str, Any]:
         with MemoryProbe("phase_b", cfg.device) as probe:
+            drop_prefix_weights(model)
             move_suffix_to_device(model, cfg.device)
             n_lora = apply_lora_to_suffix(
                 model, target_modules=cfg.target_modules, r=cfg.lora_r, alpha=cfg.lora_alpha, dropout=cfg.lora_dropout
@@ -1404,10 +1760,24 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             # Wrapper criado após o patching para refletir exatamente os módulos LoRA substituídos.
             suffix = TorchSuffixOnlyModule(model, checkpoint_group_size=cfg.checkpoint_group_size)
             suffix.train()
+            resume_payload = None
+            resume_training: dict[str, Any] = {}
+            resume_optimizer = None
             if cfg.resume_adapter:
+                resume_payload = torch.load(cfg.resume_adapter, map_location="cpu")
+                if "training" not in resume_payload or "optimizer" not in resume_payload:
+                    raise SuffixValidationError(
+                        "retomada exata exige checkpoint_latest.pt com adapter+otimizador+cursor; adapter final isolado não basta"
+                    )
+                resume_training = dict(resume_payload["training"])
+                resume_optimizer = resume_payload["optimizer"]
+                if "rng_state" not in resume_payload:
+                    raise SuffixValidationError("checkpoint retomável incompleto: rng_state ausente")
+                restore_torch_rng_state(resume_payload["rng_state"], cfg.device)
                 load_torch_suffix_adapter(
                     suffix,
                     cfg.resume_adapter,
+                    payload=resume_payload,
                     expected_metadata={
                         "schema": ADAPTER_SCHEMA_VERSION,
                         "layer_range": list(SUFFIX_LAYER_RANGE),
@@ -1416,7 +1786,9 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                         "revision": cfg.revision,
                         "r": cfg.lora_r,
                         "alpha": cfg.lora_alpha,
+                        "dropout": cfg.lora_dropout,
                         "target_modules": list(cfg.target_modules),
+                        "lora_dtype": "float32",
                     },
                 )
             contract = verify_base_frozen_and_lora_trainable(suffix)
@@ -1426,30 +1798,67 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                 betas=(0.9, 0.95),
                 weight_decay=cfg.weight_decay,
             )
+            if resume_optimizer is not None:
+                opt.load_state_dict(resume_optimizer)
+                move_optimizer_state_to_device(opt, cfg.device)
             cache_root = Path(cfg.cache_dir)
-            manifest = read_validated_cache_manifest(cache_root, identity)
+            manifest = prevalidated_cache_manifest or read_validated_cache_manifest(cache_root, identity)
             cache_items = list(manifest["entries"])
             if not cache_items:
                 raise SuffixValidationError("cache de Fase A não contém entradas para treino")
-            epoch_micros = [
-                cache_items[i : i + cfg.micro_batch_size]
-                for i in range(0, len(cache_items), cfg.micro_batch_size)
-            ]
-            epoch_groups = [
-                epoch_micros[i : i + cfg.grad_accum_steps]
-                for i in range(0, len(epoch_micros), cfg.grad_accum_steps)
-            ]
-            updates_per_epoch = len(epoch_groups)
+
+            def groups_for_epoch(epoch: int) -> list[list[list[Mapping[str, Any]]]]:
+                order = build_epoch_order(len(cache_items), cfg.seed, epoch)
+                ordered = [cache_items[i] for i in order]
+                micros = [ordered[i : i + cfg.micro_batch_size] for i in range(0, len(ordered), cfg.micro_batch_size)]
+                return [micros[i : i + cfg.grad_accum_steps] for i in range(0, len(micros), cfg.grad_accum_steps)]
+
+            updates_per_epoch = len(groups_for_epoch(0))
             planned_steps = cfg.epochs * updates_per_epoch
             total_steps = min(cfg.max_steps, planned_steps) if cfg.max_steps is not None else planned_steps
             metrics_path = Path(cfg.output_dir) / "metrics.jsonl"
             metrics_path.parent.mkdir(parents=True, exist_ok=True)
-            step = 0
+            checkpoint_path = Path(cfg.output_dir) / "checkpoint_latest.pt"
+            step = int(resume_training.get("step", 0))
+            start_epoch = int(resume_training.get("next_epoch", 0))
+            start_group_index = int(resume_training.get("next_group_index", 0))
+            if step < 0 or start_epoch < 0 or start_group_index < 0 or step > total_steps:
+                raise SuffixValidationError("cursor de retomada inválido ou além do total planejado")
+            resume_cfg = {
+                "seed": cfg.seed,
+                "micro_batch_size": cfg.micro_batch_size,
+                "grad_accum_steps": cfg.grad_accum_steps,
+                "lr": cfg.lr,
+                "min_lr": cfg.min_lr,
+                "warmup_steps": cfg.warmup_steps,
+                "weight_decay": cfg.weight_decay,
+                "max_grad_norm": cfg.max_grad_norm,
+                "lora_dropout": cfg.lora_dropout,
+                "checkpoint_group_size": cfg.checkpoint_group_size,
+                "ce_chunk_size": cfg.ce_chunk_size,
+                "epochs": cfg.epochs,
+                "max_steps": cfg.max_steps,
+            }
+            if cfg.resume_adapter:
+                for key, value in resume_cfg.items():
+                    if key in resume_training and resume_training[key] != value:
+                        raise SuffixValidationError(f"retomada não-exata: training[{key}] diverge da configuração atual")
             losses: list[float] = []
-            for _epoch in range(cfg.epochs):
-                for group_micros in epoch_groups:
+            current_cursor = {
+                "step": step,
+                "next_epoch": start_epoch,
+                "next_group_index": start_group_index,
+                **resume_cfg,
+            }
+            for epoch in range(start_epoch, cfg.epochs):
+                epoch_groups = groups_for_epoch(epoch)
+                first_group = start_group_index if epoch == start_epoch else 0
+                if first_group >= len(epoch_groups) and epoch_groups:
+                    raise SuffixValidationError("cursor de grupo de retomada fora da época")
+                for group_index in range(first_group, len(epoch_groups)):
                     if step >= total_steps:
                         break
+                    group_micros = epoch_groups[group_index]
                     opt.zero_grad(set_to_none=True)
                     update_loss = 0.0
                     total_group_examples = sum(len(m) for m in group_micros)
@@ -1472,16 +1881,46 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                     for group in opt.param_groups:
                         group["lr"] = cfg.lr * cosine_lr_multiplier(step, total_steps, cfg.warmup_steps, cfg.min_lr / cfg.lr)
                     opt.step()
+                    step += 1
                     losses.append(update_loss)
-                    rec = {"step": step + 1, "loss": losses[-1], "memory": probe.result()}
+                    next_epoch = epoch
+                    next_group_index = group_index + 1
+                    if next_group_index >= len(epoch_groups):
+                        next_epoch = epoch + 1
+                        next_group_index = 0
+                    training_cursor = {
+                        "step": step,
+                        "next_epoch": next_epoch,
+                        "next_group_index": next_group_index,
+                        **resume_cfg,
+                    }
+                    current_cursor = dict(training_cursor)
+                    rec = {
+                        "step": step,
+                        "epoch": epoch,
+                        "group_index": group_index,
+                        "loss": losses[-1],
+                        "memory": probe.result(),
+                    }
                     with metrics_path.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(rec) + "\n")
-                    step += 1
+                    if cfg.save_every_steps and step % cfg.save_every_steps == 0:
+                        save_torch_training_checkpoint(suffix, opt, checkpoint_path, cfg=cfg, training=training_cursor)
                 if step >= total_steps:
                     break
+            final_cursor = dict(current_cursor)
+            final_cursor["step"] = step
+            checkpoint = save_torch_training_checkpoint(suffix, opt, checkpoint_path, cfg=cfg, training=final_cursor)
             adapter = save_torch_suffix_adapter(suffix, Path(cfg.output_dir) / "suffix_lora_adapter.pt", cfg=cfg)
         memory["phase_b"] = probe.result()
-        return {"steps": step, "losses": losses, "adapter": str(adapter), "lora_modules": n_lora, "contract": contract}
+        return {
+            "steps": step,
+            "losses": losses,
+            "adapter": str(adapter),
+            "checkpoint": str(checkpoint),
+            "lora_modules": n_lora,
+            "contract": contract,
+        }
 
     if mode == "phase_a":
         result_a = phase_a()
