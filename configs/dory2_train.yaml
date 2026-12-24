@@ -1,0 +1,91 @@
+# Receita NeMo AutoModel SFT LoRA para NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+# Referencias verificadas:
+#   - HF checkpoint: nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 @ d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be
+#   - NeMo AutoModel: NVIDIA-NeMo/Automodel @ 5ce6040c0b56a48999b97042c4f4cc0f5de63b41
+#
+# Requisitos de VRAM:
+#   - Pesos BF16 sozinhos: 8.23 GB (7.67 GiB).
+#   - GPU 16 GB (ex.: RTX 5060 Ti 16GB): roda diretamente com LoRA + checkpoint_group_size=2.
+#   - GPU 8 GB (ex.: RTX 4060 / 5060 Ti 8GB) + 32 GB RAM: habilite `distributed.cpu_offload: true`
+#     ou use FSDP2 em 2+ GPUs. 4-bit BitsAndBytes QLoRA NAO e suportado pelo Dory2ForCausalLM.
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+seed: 1111
+
+step_scheduler:
+  global_batch_size: 8
+  local_batch_size: 1
+  ckpt_every_steps: 50
+  val_every_steps: 50
+  max_steps: 200
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+  revision: d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be
+  torch_dtype: bf16
+  n_recurrent_loops: 2
+  checkpoint_group_size: 2
+  checkpoint_free_layers: 0
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: sdpa
+    linear: torch
+    gated_delta_product: fla
+    compile_norm: false
+  fsdp_root_layers: 14-37
+
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - z_proj
+    - out_proj
+    - up_proj
+    - down_proj
+  exclude_modules:
+    - lm_head
+    - embed_tokens
+  dim: 16
+  alpha: 32
+  dropout: 0.0
+  use_memory_efficient_lora: true
+  use_triton: false
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: outputs/dory2_sft_lora/nemo_checkpoints
+  model_save_format: safetensors
+  save_consolidated: false
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  sequence_parallel: false
+  activation_checkpointing: false
+  # Descomente para GPU de 8 GB VRAM + 32 GB RAM:
+  # cpu_offload: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+optimizer:
+  _target_: torch.optim.Adam
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  lr: 1.0e-4
+  weight_decay: 0.0
+
+lr_scheduler:
+  lr_warmup_steps: 0
+  lr_decay_style: cosine
+  min_lr: 0.0
+
+clip_grad_norm:
+  max_norm: 1.0
