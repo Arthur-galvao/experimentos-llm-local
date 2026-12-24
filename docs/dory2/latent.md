@@ -26,15 +26,16 @@ Consequências geométricas implementadas:
   - *Métricas:* `final_vs_init_cosine`, `step_cosine_mean`, `rms_drift_ratio`, `final_effective_rank`, `extra_sublayers_per_episode`, `extra_full_attn_kv_bytes`.
 - **F6 (Alinhamento Ortogonal & Evolução):**
   - *Hipótese:* pares de estados (`h_in/h_out`, loops `K1/K2`, ou checkpoints) exibem alinhamento ortogonal (`Procrustes` / `CKA` linear) significativamente acima de pareamento permutado, e mutações `SO(d)` via Cayley melhoram alinhamento preservando RMS.
-  - *Controle obrigatório:* controle nulo com linhas de `Y` permutadas (`permuted_control`).
-  - *Métricas:* `mean_cos_before/after`, `rel_error_before/after`, `linear_cka`, `orthogonality_err`, `det_q`, `rms_ratio_mean`, `gain_cos_over_control`, `gain_cka_over_control`.
+  - *Protocolo obrigatório:* split determinístico treino/teste (`train_frac=0.5` por padrão, partições não vazias). `Q` de Procrustes e a cadeia Cayley `SO(d)` são ajustados somente no treino; médias de centralização vêm apenas do treino; métricas `test_*`/`oos_*` são a avaliação fora da amostra.
+  - *Controle obrigatório:* controle nulo com linhas de `Y` permutadas independentemente dentro de treino e teste (`permuted_control`), repetindo o mesmo protocolo treino→teste e orçamento de busca.
+  - *Métricas:* `train_mean_cos_before/after`, `test_mean_cos_before/after`, `train/test_rel_error_before/after`, `train/test_linear_cka`, `orthogonality_err`, `det_q`, `train/test_rms_ratio_mean`, `test_gain_cos_over_control`, `test_gain_cka_over_control`; na evolução, `train/test_init_cosine`, `train/test_best_cosine` e `test_gain_over_permuted`.
 
 ## 3. Uso via CLI
 
 Demo sintética completa (F4 + controles + F6 Procrustes + evolução Cayley):
 
 ```bash
-python -m scripts.dory2_latent --mode demo --dim 64 --samples 32 --enforce-so
+python -m scripts.dory2_latent --mode demo --dim 64 --samples 32 --enforce-so --train-frac 0.5
 ```
 
 Com estados reais exportados (`.npz` com chaves `states`, `states_a`/`states_b` ou `h_in`/`h_out`; ou `.jsonl` com `state` ou `state_a`/`state_b`):

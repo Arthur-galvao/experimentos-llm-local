@@ -77,20 +77,26 @@ def test_f4_scales_to_full_dory2_hidden_size_3072() -> None:
 
 def test_f6_procrustes_so_and_null_control() -> None:
     x, y = make_synthetic_dory2_states(n_samples=48, dim=32, seed=5, noise_std=0.05)
-    aligned = procrustes_align(x, y, enforce_so=True)
+    aligned = procrustes_align(x, y, enforce_so=True, seed=5)
     assert aligned["orthogonality_err"] < 1e-10
     assert aligned["det_q"] == pytest.approx(1.0, abs=1e-6)
-    assert aligned["mean_cos_after"] > aligned["mean_cos_before"]
-    assert aligned["rel_error_after"] < aligned["rel_error_before"]
-    assert aligned["rms_ratio_mean"] == pytest.approx(1.15, abs=0.1)
+    assert aligned["n_train"] > 0 and aligned["n_test"] > 0
+    assert aligned["n_train"] + aligned["n_test"] == aligned["n_samples"]
+    assert aligned["train_mean_cos_after"] > aligned["train_mean_cos_before"]
+    assert aligned["train_rel_error_after"] < aligned["train_rel_error_before"]
+    assert aligned["test_rms_ratio_mean"] == pytest.approx(1.15, abs=0.1)
+
+    repeated = procrustes_align(x, y, enforce_so=True, seed=5)
+    assert np.allclose(repeated["q_matrix"], aligned["q_matrix"])
 
     # CKA is invariant to orthogonal rotations
     q = aligned["q_matrix"]
     assert linear_cka(x, y) == pytest.approx(linear_cka(x @ q, y), abs=1e-9)
 
     pair_eval = evaluate_alignment_pair(x, y, enforce_so=True, seed=5)
-    assert pair_eval["gain_cos_over_control"] > 0.25
-    assert pair_eval["gain_cka_over_control"] > 0.25
+    assert pair_eval["test_gain_cos_over_control"] > 0.25
+    assert pair_eval["test_gain_cka_over_control"] > 0.25
+    assert pair_eval["oos_gain_cos_over_control"] == pytest.approx(pair_eval["test_gain_cos_over_control"])
 
 
 def test_f6_cayley_rotation_norm_preservation_at_dory2_dim() -> None:
@@ -106,9 +112,30 @@ def test_f6_cayley_rotation_norm_preservation_at_dory2_dim() -> None:
 def test_f6_evolution_demo_improves_monotonic() -> None:
     x, y = make_synthetic_dory2_states(n_samples=20, dim=24, seed=9, noise_std=0.05)
     evo = run_f6_evolution_demo(x, y, generations=10, pop_size=8, rank=4, sigma=0.12, seed=9)
-    assert evo["best_cosine"] >= evo["init_cosine"]
-    assert evo["history"] == sorted(evo["history"])
-    assert evo["rms_preserved_err"] < 1e-4
+    assert evo["train_best_cosine"] >= evo["train_init_cosine"]
+    assert evo["train_history"] == sorted(evo["train_history"])
+    assert evo["test_rms_preserved_err"] < 1e-4
+    assert evo["test_gain_over_permuted"] > 0.25
+    assert evo["n_train"] > 0 and evo["n_test"] > 0
+
+
+def test_f6_pure_noise_oos_near_zero_structured_pair_keeps_gain() -> None:
+    rng = np.random.default_rng(123)
+    x_noise = rng.normal(0.0, 1.0, size=(48, 32))
+    y_noise = rng.normal(0.0, 1.0, size=(48, 32))
+
+    noise_pair = evaluate_alignment_pair(x_noise, y_noise, enforce_so=True, seed=17)
+    noise_evo = run_f6_evolution_demo(x_noise, y_noise, generations=8, pop_size=6, rank=3, sigma=0.12, seed=17)
+    assert abs(noise_pair["true_pair"]["test_mean_cos_after"]) < 0.10
+    assert abs(noise_evo["test_best_cosine"]) < 0.10
+
+    x_struct, y_struct = make_synthetic_dory2_states(n_samples=48, dim=32, seed=17, noise_std=0.05)
+    struct_pair = evaluate_alignment_pair(x_struct, y_struct, enforce_so=True, seed=17)
+    struct_evo = run_f6_evolution_demo(x_struct, y_struct, generations=8, pop_size=6, rank=3, sigma=0.12, seed=17)
+    assert struct_pair["test_gain_cos_over_control"] > 0.40
+    assert struct_evo["test_gain_over_permuted"] > 0.40
+    assert struct_pair["true_pair"]["test_mean_cos_after"] > 0.5
+    assert struct_evo["test_best_cosine"] > 0.7
 
 
 def test_load_exported_states_npz_and_jsonl(tmp_path: Path) -> None:
@@ -132,8 +159,9 @@ def test_cli_demo_and_exported_states(tmp_path: Path) -> None:
     assert out_json.exists()
     loaded = json.loads(out_json.read_text(encoding="utf-8"))
     assert loaded["f4"]["arms"]["feedback"]["final_vs_init_cosine"] > loaded["f4"]["arms"]["random_control"]["final_vs_init_cosine"]
-    assert loaded["f6_alignment"]["gain_cos_over_control"] > 0.2
-    assert rep["f6_evolution"]["best_cosine"] >= rep["f6_evolution"]["init_cosine"]
+    assert loaded["f6_alignment"]["test_gain_cos_over_control"] > 0.2
+    assert rep["f6_evolution"]["train_best_cosine"] >= rep["f6_evolution"]["train_init_cosine"]
+    assert rep["f6_evolution"]["test_gain_over_permuted"] > 0.2
 
     # Subprocess smoke via python -m scripts.dory2_latent
     x, y = make_synthetic_dory2_states(n_samples=16, dim=16, seed=2)

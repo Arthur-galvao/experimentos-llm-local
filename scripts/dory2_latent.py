@@ -40,6 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--enforce-so", action="store_true", help="Constrain Procrustes alignment to SO(d) (det=+1).")
     p.add_argument("--evolve", action="store_true", help="Run CPU Cayley SO(d) evolutionary search demo in F6.")
     p.add_argument("--generations", type=int, default=10, help="Evolution generations for --evolve.")
+    p.add_argument("--train-frac", type=float, default=0.5, help="Deterministic F6 train fraction; remaining rows are held out.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--output-json", type=str, default=None, help="Optional JSON output path.")
     return p
@@ -72,7 +73,13 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
     if args.mode in ("demo", "f6"):
         if states_b is None:
             raise ValueError("F6 mode requires paired states (states_a/states_b or h_in/h_out).")
-        report["f6_alignment"] = evaluate_alignment_pair(states_a, states_b, enforce_so=args.enforce_so, seed=args.seed)
+        report["f6_alignment"] = evaluate_alignment_pair(
+            states_a,
+            states_b,
+            enforce_so=args.enforce_so,
+            seed=args.seed,
+            train_frac=args.train_frac,
+        )
         if args.mode == "demo" or args.evolve:
             report["f6_evolution"] = run_f6_evolution_demo(
                 states_a,
@@ -80,6 +87,7 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
                 generations=args.generations,
                 rank=min(args.rank, 8),
                 seed=args.seed,
+                train_frac=args.train_frac,
             )
 
     payload = json.dumps(report, indent=2, sort_keys=True)
