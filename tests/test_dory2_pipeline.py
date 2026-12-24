@@ -49,6 +49,79 @@ def test_matrix_fleet_resume_and_taco_flags(tmp_path, monkeypatch):
         matrix.shards_for(plan, "pc")
 
 
+def test_matrix_kv_cache_defaults_and_suffixes(tmp_path, capsys):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+    base_args = [
+        "--gguf", str(weights), "--arms", "k4-last", "--output", str(tmp_path / "run"),
+    ]
+    matrix.main(base_args)
+    default_out = capsys.readouterr().out
+    assert "--cache-type-k f16" in default_out
+    assert "--cache-type-v f16" in default_out
+    assert "--arm k4-last " in default_out
+    assert "k4-last-0000-of-0001.jsonl" in default_out
+    assert "k4-last-kv" not in default_out
+
+    matrix.main([*base_args, "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"])
+    q8_out = capsys.readouterr().out
+    assert "--cache-type-k q8_0" in q8_out
+    assert "--cache-type-v q8_0" in q8_out
+    assert "--arm k4-last-kv-q8_0 " in q8_out
+    assert "k4-last-kv-q8_0-0000-of-0001.jsonl" in q8_out
+
+    matrix.main([*base_args, "--cache-type-k", "q8_0", "--cache-type-v", "q4_0"])
+    mixed_out = capsys.readouterr().out
+    assert "--arm k4-last-kv-q8_0-q4_0 " in mixed_out
+    assert "k4-last-kv-q8_0-q4_0-0000-of-0001.jsonl" in mixed_out
+
+    assert matrix.kv_arm_id("k4-last") == "k4-last"
+    assert matrix.kv_arm_id("k4-last", "q8_0", "q8_0") == "k4-last-kv-q8_0"
+    assert matrix.kv_arm_id("k4-last", "q8_0", "q4_0") == "k4-last-kv-q8_0-q4_0"
+
+
+def test_matrix_kv_cache_manifest_and_resume_guard(tmp_path, monkeypatch):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+    commands = []
+    launches = []
+
+    def fake_server(command, *args):
+        launches.append(command)
+        return nullcontext()
+
+    monkeypatch.setattr(matrix, "server", fake_server)
+    monkeypatch.setattr(matrix.subprocess, "check_output", lambda *a, **kw: "test")
+    monkeypatch.setattr(matrix.subprocess, "run", lambda cmd, check: commands.append(cmd))
+    base_args = [
+        "--gguf", str(weights), "--arms", "k2", "--output", str(tmp_path / "run"),
+        "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--run",
+    ]
+    matrix.main(base_args)
+    manifest = json.loads((tmp_path / "run" / "run.json").read_text(encoding="utf-8"))
+    assert manifest["cache_type_k"] == "q8_0"
+    assert manifest["cache_type_v"] == "q8_0"
+    launch = launches[0]
+    assert launch[launch.index("--cache-type-k") + 1] == "q8_0"
+    assert launch[launch.index("--cache-type-v") + 1] == "q8_0"
+
+    matrix.main(base_args)
+    changed_args = base_args.copy()
+    changed_args[changed_args.index("q8_0")] = "f16"
+    with pytest.raises(ValueError, match="Protocolo diferente"):
+        matrix.main(changed_args)
+
+
+def test_matrix_rejects_invalid_kv_cache_type(tmp_path):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+    with pytest.raises(SystemExit):
+        matrix.main([
+            "--gguf", str(weights), "--output", str(tmp_path / "run"),
+            "--cache-type-k", "q6_K",
+        ])
+
+
 def test_matrix_rejects_occupied_port():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

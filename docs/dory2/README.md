@@ -45,7 +45,22 @@
      --gguf /caminho/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
      --arms k2 --benchmark taco --taco-path data/dory2_taco/taco.jsonl \
      --output results/dory2_taco_rollouts --run
+
+   # Comparar KV f16 vs q8_0 (pastas separadas: run.json impede misturar protocolos)
+   python -m scripts.dory2_matrix \
+     --gguf /caminho/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+     --arms k4-last --benchmark custom_v4 --output results/dory2_kv_f16 --run
+   python -m scripts.dory2_matrix \
+     --gguf /caminho/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+     --arms k4-last --benchmark custom_v4 --cache-type-k q8_0 --cache-type-v q8_0 \
+     --output results/dory2_kv_q8 --run
+   python -m scripts.dory2_report \
+     --baseline k4-last --candidate k4-last-kv-q8_0 \
+     results/dory2_kv_f16/k4-last-*.jsonl results/dory2_kv_q8/k4-last-kv-q8_0-*.jsonl
    ```
+
+   O teste `f16` vs `q8_0` usa apenas a quantização genérica de KV do `llama-server`; ele é inspirado por [ResidualQuant](https://github.com/Arthur-galvao/community-memo/blob/d3068d78f46ee5e5c521cfc5083757fbc91029ad/Papers/arquiteturas/2610.10381-residualquant-kv-cache-quantization-for-looped-transformers.md#L19-L26), mas **não implementa ResidualQuant**.
+
 5. **Relatório estatístico pareado e fronteira de Pareto** ([report.md](report.md))
    ```bash
    python -m scripts.dory2_report \
