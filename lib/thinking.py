@@ -20,16 +20,31 @@ def _positions_outside_fenced_code(text: str, needle: str) -> list[int]:
     positions: list[int] = []
     in_fence = False
     offset = 0
+    inline_open_re = re.compile(r"```[a-zA-Z0-9_+-]*\s*$")
     for line in text.splitlines(keepends=True):
         line_body = line.rstrip("\r\n")
-        opens_fence = in_fence is False and _FENCE_OPEN_RE.match(line_body) is not None
+        opens_fence = False
+        open_at: int | None = None
         closes_fence = in_fence is True and _FENCE_CLOSE_RE.match(line_body) is not None
 
         if not in_fence:
+            if _FENCE_OPEN_RE.match(line_body) is not None:
+                opens_fence = True
+                open_at = 0
+            else:
+                inline_open = inline_open_re.search(line_body)
+                if inline_open and needle in line_body[: inline_open.start()]:
+                    # Também aceitar `</think>```python` na mesma linha. Sem isso,
+                    # um literal posterior dentro da cerca vira o último fechamento.
+                    opens_fence = True
+                    open_at = inline_open.start()
+
             start = 0
             while True:
                 found = line.find(needle, start)
                 if found < 0:
+                    break
+                if open_at is not None and found + len(needle) > open_at:
                     break
                 positions.append(offset + found)
                 start = found + len(needle)

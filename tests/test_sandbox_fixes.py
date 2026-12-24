@@ -77,6 +77,12 @@ def test_extract_uses_last_think_close_but_not_fenced_code_literal() -> None:
     )
     assert extract_python_code(literal) == 'x = "</think>"\nprint(x)'
 
+    same_line_fence = (
+        "<think>short reasoning</think>```python\n"
+        "x = \"</think>\"\nprint(x)\n```"
+    )
+    assert extract_python_code(same_line_fence) == 'x = "</think>"\nprint(x)'
+
 
 # --- EvalPlus (Windows e POSIX) -------------------------------------------------------------------
 def _evalplus_kwargs() -> dict:
