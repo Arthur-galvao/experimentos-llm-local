@@ -1458,17 +1458,18 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     # O cache completo fica em SSD; somente o microbatch corrente é materializado na RAM.
     required_ram_gib = ram_model_gib + cache_resident_gib + 4.0
     fits_ram = required_ram_gib < cfg.ram_gb
+    check_a = mode in {"all", "phase_a"}
+    check_b = mode in {"all", "phase_b"}
+    fits_vram_mode = (fits_a if check_a else True) and (fits_b if check_b else True)
     hardware_targets = {
         name: {
             **profile,
-            "fits_vram_estimates": fits_a and fits_b,
+            "fits_vram_estimates": fits_vram_mode,
             "fits_ram_cache": required_ram_gib < float(profile["ram_gb"]),
             "ram_headroom_gib": round(float(profile["ram_gb"]) - required_ram_gib, 3),
         }
         for name, profile in HARDWARE_PROFILES.items()
     }
-    check_a = mode in {"all", "phase_a"}
-    check_b = mode in {"all", "phase_b"}
     warnings = []
     if cfg.backend_gdp == "torch":
         warnings.append("backend_gdp=torch é referência FP32 explícita e pode ser inviável em 8 GB; FLA é o caminho operacional")
