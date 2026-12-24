@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,16 +15,19 @@ from lib.dory2_client import Dory2ClientError
 from lib.dory2_fit import (
     ERROR_CONTRACT,
     ERROR_OOM,
+    PROFILES,
     FitConfig,
     base_manifest,
     build_fit_plan,
     classify_failure_text,
     estimate_memory,
     execute_fit,
+    full_attention_slots,
     parse_ngl_ladder,
     validate_fit_config,
 )
 import scripts.dory2_fit as fit_cli
+import lib.dory2_fit as fit_module
 
 
 def unused_port() -> int:
@@ -47,12 +52,16 @@ def make_config(
     *,
     ladder: tuple[int, ...] = (4, 2, 0),
     port: int | None = None,
+    max_tokens: int = 64,
+    ctx_size: int = 4096,
 ) -> FitConfig:
     return FitConfig(
         model_path=str(model),
         server=str(server),
         ngl_ladder=ladder,
         port=port or unused_port(),
+        max_tokens=max_tokens,
+        ctx_size=ctx_size,
         startup_timeout=2.0,
         request_timeout=2.0,
         attempt_timeout=5.0,
@@ -161,6 +170,13 @@ def test_memory_accounting_matches_8gb_reference() -> None:
     assert estimate["gdp_conv_state_mib"] == pytest.approx(27.68)
     assert estimate["cpu_layers"] == 24
     assert estimate["estimated_vram_mib"] < 7400
+    assert full_attention_slots("last_loop", 1) == 6
+    assert full_attention_slots("last_loop", 4) == 6
+    assert full_attention_slots("per_loop", 1) == 6
+    assert full_attention_slots("per_loop", 2) == 8
+    assert full_attention_slots("per_loop", 4) == 12
+    per_loop = estimate_memory(ngl=28, ctx_size=4096, loops=2, kv_mode="per_loop")
+    assert per_loop["kv_slots"] == 8
 
 
 def test_print_only_builds_valid_commands_without_process(contract_files) -> None:
@@ -197,6 +213,18 @@ def test_custom_ladder_is_strictly_descending(contract_files) -> None:
     assert [item["ngl"] for item in plan["attempts"]] == [8, 4, 0]
 
 
+def test_context_and_probe_token_contract(contract_files) -> None:
+    model, server = contract_files
+    config = make_config(model, server)
+    with pytest.raises(ValueError, match="0 < max_tokens < ctx_size <= 262144"):
+        validate_fit_config(replace(config, max_tokens=4096))
+    with pytest.raises(ValueError, match="0 < max_tokens < ctx_size <= 262144"):
+        validate_fit_config(replace(config, ctx_size=262145))
+    with pytest.raises(ValueError, match="0 < max_tokens < ctx_size <= 262144"):
+        validate_fit_config(replace(config, max_tokens=0))
+    assert PROFILES["8gb_rtx5060ti"].budget.ram_total_mib == 32 * 1024
+
+
 def test_oom_fallback_reduces_ngl_preserves_protocol_and_records_peaks(contract_files) -> None:
     model, server = contract_files
     config = make_config(model, server)
@@ -225,7 +253,8 @@ def test_oom_fallback_reduces_ngl_preserves_protocol_and_records_peaks(contract_
     assert generated[0]["model"] == "dory"
     assert generated[0]["max_tokens"] == 64
     assert generated[0]["seed"] == 42
-    assert generated[0]["num_loops"] == 2
+    assert generated[0]["thinking"] is False
+    assert "num_loops" not in generated[0]
 
     assert len(popen.commands) == 2
     stable_flags = ("-m", "--alias", "--ctx-size", "--parallel", "--override-kv")
@@ -353,6 +382,35 @@ def test_timeout_kills_only_owned_child_and_is_contract_without_oom(contract_fil
     assert manifest["attempts"][0]["error_class"] == ERROR_CONTRACT
     assert popen.processes[0].terminated
     assert not popen.processes[0].killed
+
+
+def test_nvidia_smi_pid_fallback_uses_device_memory_with_limitation(monkeypatch, contract_files) -> None:
+    model, server = contract_files
+    config = make_config(model, server)
+    popen = FakePopenFactory()
+    commands: list[list[str]] = []
+
+    def fake_which(name: str):
+        return "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None
+
+    def fake_run(command, **kwargs):
+        command = list(command)
+        commands.append(command)
+        if "--query-compute-apps=pid,used_memory" in command:
+            return SimpleNamespace(returncode=0, stdout="[N/A]\n")
+        if "--query-gpu=memory.used" in command:
+            return SimpleNamespace(returncode=0, stdout="2048\n")
+        raise AssertionError(f"comando inesperado: {command}")
+
+    monkeypatch.setattr(fit_module.shutil, "which", fake_which)
+    monkeypatch.setattr(fit_module.subprocess, "run", fake_run)
+    manifest = execute_with_doubles(config, popen, gpu_sampler_factory=None)
+
+    assert manifest["status"] == "success"
+    assert manifest["attempts"][0]["gpu_peak_mib"] == pytest.approx(2048.0)
+    assert any("--query-compute-apps=pid,used_memory" in command for command in commands)
+    assert any("--query-gpu=memory.used" in command for command in commands)
+    assert any("dispositivo GPU" in item for item in manifest["limitations"])
 
 
 def test_missing_nvidia_smi_degrades_with_null_gpu_peak(contract_files) -> None:

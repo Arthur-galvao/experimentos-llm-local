@@ -28,6 +28,7 @@ from lib.dory2_client import Dory2ClientError, generate, list_models
 from lib.dory2_serve import (
     DEFAULT_ALIAS,
     DEFAULT_CTX_8GB,
+    DORY2_MAX_CONTEXT,
     LLAMA_CPP_COMMIT,
     MODEL_GGUF_FILE,
     MODEL_GGUF_REV,
@@ -145,9 +146,9 @@ PROFILES: dict[str, FitProfile] = {
     ),
     "8gb_rtx5060ti": FitProfile(
         name="8gb_rtx5060ti",
-        description="RTX 5060 Ti sm_120, 8 GB VRAM e 24 GB RAM.",
+        description="RTX 5060 Ti sm_120, 8 GB VRAM e 32 GB RAM.",
         budget=HardwareBudget(
-            ram_total_mib=24 * 1024,
+            ram_total_mib=32 * 1024,
             gpu_label="RTX 5060 Ti",
             compute_capability="sm_120",
         ),
@@ -269,8 +270,8 @@ def validate_fit_config(config: FitConfig) -> tuple[int, ...]:
         raise ValueError("gpu_index não pode ser negativo")
     if config.ctx_size <= 0:
         raise ValueError("ctx_size deve ser positivo")
-    if config.max_tokens <= 0:
-        raise ValueError("max_tokens deve ser positivo")
+    if not 0 < config.max_tokens < config.ctx_size <= DORY2_MAX_CONTEXT:
+        raise ValueError(f"Exige 0 < max_tokens < ctx_size <= {DORY2_MAX_CONTEXT}")
     if not config.alias:
         raise ValueError("alias não pode ser vazio")
     if not config.probe_prompt:
@@ -288,6 +289,13 @@ def virtual_gdp_layers(loops: int) -> int:
     return 12 + 11 * loops
 
 
+def full_attention_slots(kv_mode: str, loops: int) -> int:
+    """Slots KV de atenção completa para o modo recorrente escolhido."""
+    if kv_mode == "last_loop":
+        return FULL_ATTENTION_SLOTS_LAST_LOOP
+    return 4 + 2 * loops
+
+
 def estimate_memory(
     *,
     ngl: int,
@@ -302,9 +310,10 @@ def estimate_memory(
 
     Em ``last_loop`` há seis slots ``full_attention``.  Cada slot usa cerca de
     4096 bytes FP16 por token (K+V), de modo que 4K tokens ocupam ~96 MiB.
-    Estados GDP+Conv não crescem com o contexto, mas permanecem por loop.
+    Em ``per_loop`` o contrato operacional usa ``4 + 2*K`` slots. Estados
+    GDP+Conv não crescem com o contexto, mas permanecem por loop.
     """
-    kv_slots = FULL_ATTENTION_SLOTS_LAST_LOOP if kv_mode == "last_loop" else PHYSICAL_LAYERS
+    kv_slots = full_attention_slots(kv_mode, loops)
     kv_mib = kv_slots * KV_BYTES_PER_TOKEN_PER_SLOT_FP16 * ctx_size / 1024**2
     gdp_mib = virtual_gdp_layers(loops) * GDP_CONV_STATE_MIB_PER_LAYER_SEQ * parallel
     gpu_weight_mib = 0.0 if ngl == 0 else FIXED_GPU_RESIDENT_MIB + ngl * LAYER_OFFLOAD_MIB
@@ -630,15 +639,63 @@ def query_nvidia_smi_pid_memory_mib(gpu_index: int, pid: int) -> float | None:
     return total if found else None
 
 
+def query_nvidia_smi_gpu_memory_mib(gpu_index: int) -> float | None:
+    """Consulta memória total usada no dispositivo GPU via nvidia-smi."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        result = subprocess.run(
+            [
+                exe,
+                "-i",
+                str(gpu_index),
+                "--query-gpu=memory.used",
+                "--format=csv,noheader,nounits",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        value = line.strip().split(",")[0].strip()
+        try:
+            return float(value)
+        except ValueError:
+            continue
+    return None
+
+
 def default_gpu_sampler_factory(gpu_index: int, pid: int) -> tuple[Sampler | None, list[str]]:
-    """Cria sampler de VRAM; degrada para None quando nvidia-smi não existe."""
+    """Cria sampler de VRAM por PID com fallback para o dispositivo GPU."""
     if not shutil.which("nvidia-smi"):
         return None, ["nvidia-smi não encontrado: gpu_peak_mib será null."]
 
-    def sample() -> float | None:
-        return query_nvidia_smi_pid_memory_mib(gpu_index, pid)
+    limitations: list[str] = []
+    fallback_notice = (
+        "nvidia-smi não reportou memória por PID; gpu_peak_mib usa memory.used "
+        "do dispositivo GPU e pode incluir outros processos."
+    )
+    fallback_noted = False
 
-    return sample, []
+    def sample() -> float | None:
+        nonlocal fallback_noted
+        pid_memory = query_nvidia_smi_pid_memory_mib(gpu_index, pid)
+        if pid_memory is not None:
+            return pid_memory
+        device_memory = query_nvidia_smi_gpu_memory_mib(gpu_index)
+        if device_memory is not None and not fallback_noted:
+            limitations.append(fallback_notice)
+            fallback_noted = True
+        return device_memory
+
+    return sample, limitations
 
 
 def read_proc_ram_mib(pid: int) -> float | None:
@@ -807,6 +864,8 @@ def run_attempt(
     stderr_file = tempfile.TemporaryFile(mode="w+b")
     process: Any = None
     monitor: ResourceMonitor | None = None
+    gpu_limits: list[str] = []
+    ram_limits: list[str] = []
     failure: tuple[str, str, str] | None = None
     probe_elapsed_s: float | None = None
 
@@ -894,7 +953,7 @@ def run_attempt(
                         max_tokens=config.max_tokens,
                         seed=config.seed,
                         timeout=remaining,
-                        num_loops=config.loops,
+                        thinking=False,
                     )
                 except Exception as exc:
                     body = getattr(exc, "body", "")
@@ -929,6 +988,9 @@ def run_attempt(
     finally:
         if monitor is not None:
             monitor.stop()
+            for limitation in [*gpu_limits, *ram_limits]:
+                if limitation not in limitations:
+                    limitations.append(limitation)
             record["gpu_peak_mib"] = (
                 round(monitor.gpu_peak_mib, 2) if monitor.gpu_peak_mib is not None else None
             )
