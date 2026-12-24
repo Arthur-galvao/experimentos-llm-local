@@ -1336,8 +1336,8 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                     fname = _safe_entry_name(ex.task_id, idx) + ".pt"
                     rel_path = f"{run_subdir}/{fname}"
                     payload = {
-                        "state": state[row, :n].cpu(),
-                        "cond": cond.cpu(),
+                        "state": state[row, :n].detach().cpu().contiguous().clone(),
+                        "cond": cond.detach().cpu().contiguous().clone(),
                         "attention_mask": torch.as_tensor(ex.attention_mask, dtype=torch.long),
                         "labels": torch.as_tensor(ex.labels, dtype=torch.long),
                         "input_ids": torch.as_tensor(ex.input_ids, dtype=torch.long),
