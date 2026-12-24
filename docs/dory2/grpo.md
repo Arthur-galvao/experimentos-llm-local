@@ -1,0 +1,52 @@
+# F1c-v2: Dr. GRPO Offline sobre Rollouts TACO do Dory2.0
+
+Desenho experimental e implementação básica (CPU/PyTorch) de **Dr. GRPO offline** consumindo rollouts verificados de `scripts.dory2_rollout`.
+
+## Desenho Experimental
+
+- **Hipótese**: otimizar a política com vantagem centrada por grupo sem normalização por desvio-padrão (Dr. GRPO) e penalidade linear de comprimento/custo (`len_alpha=0.1`) reduz tokens gerados por acerto em código/raciocínio sem degradar `pass@1`, evitando o viés de dificuldade e o viés de comprimento do GRPO padrão.
+- **Controle vs Tratamento**:
+  - **Controle (`len_alpha=0.0`)**: recompensa pura de acerto (`1.0` se passou no sandbox e não vazio, `0.0` caso contrário).
+  - **Tratamento (`len_alpha=0.1`)**: `acerto - len_alpha * max(0, completion_tokens - free_tokens) / l_ref * (1 + loop_cost_scale * (loops - 1)) - truncated_penalty`.
+- **Vantagem por grupo (Dr. GRPO)**: para cada `task_id` com `G >= 2` seeds distintas, `A_i = r_i - mean(r_1..r_G)` (sem dividir por `std`; `--normalize-std` existe apenas como ablação).
+- **Objetivo mascarado**: perda PPO/GRPO com clipping (`clip_eps=0.2`) aplicada estritamente sobre tokens de `completion_mask` (prompt e padding zerados), opcionalmente normalizada por `B * max_completion_len` e com termo KL contra `ref_logprobs`.
+- **Métricas de avaliação**: comparar controle vs tratamento via `python -m scripts.dory2_report` (pareado por `(benchmark, task_id, seed)`): `pass@1` (McNemar + bootstrap IC), `completion_tokens_per_pass`, `seconds_per_pass`, `truncated_rate`, `empty_rate` e fronteira de Pareto.
+
+## Regra sobre `old_logprobs` (sem inventar logprobs)
+
+O servidor OpenAI-compatível usado em `scripts.dory2_rollout` normalmente não grava `old_logprobs` por token no JSONL. Este módulo **nunca inventa** `old_logprobs`:
+1. Se o JSONL contiver `old_logprobs` gravados pelo amostrador, eles são preservados no lote (`recorded_old_logprobs_count`).
+2. Caso contrário (`old_logprobs: null`), antes das épocas internas de atualização, o loop de treino deve computar `old_logprobs` reais sob a política inicial congelada `pi_old` via `lib.dory2_grpo.compute_old_logprobs(model, input_ids, target_ids, completion_mask)` (equivalente a 1 passada de política de comportamento congelada em RL offline / on-policy iterativo).
+
+## Uso via CLI
+
+```bash
+# 1. Coletar rollouts multi-seed (G >= 2) com scripts.dory2_rollout
+#    (--samples-per-task 4 gera 4 seeds por task_id)
+
+# 2. Montar lote offline — tratamento (len_alpha=0.1)
+python -m scripts.dory2_grpo build-batch \
+  --len-alpha 0.1 --l-ref 1024 \
+  -o results/grpo_f1cv2_alpha01.jsonl \
+  results/dory2_rollout_shard*.jsonl
+
+# 3. Montar lote offline — controle (len_alpha=0.0)
+python -m scripts.dory2_grpo build-batch \
+  --len-alpha 0.0 --l-ref 1024 \
+  -o results/grpo_f1cv2_ctrl.jsonl \
+  results/dory2_rollout_shard*.jsonl
+
+# 4. Smoke test CPU do objetivo PyTorch mascarado (clipping + gradiente)
+python -m scripts.dory2_grpo smoke-cpu --steps 2 --len-alpha 0.1 --kl-beta 0.01
+```
+
+## Testes CPU
+
+```bash
+python3 -m pytest -q tests/test_dory2_grpo.py
+```
+
+## Limites atuais
+
+- Implementação básica focada no pipeline de dados, recompensas, vantagens e objetivo PyTorch mascarado; não inclui loop completo de fine-tuning LoRA/QLoRA sobre o checkpoint de 4B nem tokenização específica do Dory2.0 (que depende do loader/tokenizer próprio em `lib/dory2_train.py` com GPU).
+- Sem `old_logprobs` gravados durante a coleta no servidor, o treino offline usa `pi_old` computado pelo checkpoint inicial antes do update, assumindo que os rollouts vieram desse mesmo checkpoint (off-policy severo exige gravar logprobs reais na coleta).
