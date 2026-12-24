@@ -83,6 +83,12 @@ def test_extract_uses_last_think_close_but_not_fenced_code_literal() -> None:
     )
     assert extract_python_code(same_line_fence) == 'x = "</think>"\nprint(x)'
 
+    inline_citation = (
+        "<think>draft menciona ```</think>``` como literal\n"
+        "</think>\n```python\nprint(1)\n```"
+    )
+    assert extract_python_code(inline_citation) == "print(1)"
+
 
 # --- EvalPlus (Windows e POSIX) -------------------------------------------------------------------
 def _evalplus_kwargs() -> dict:

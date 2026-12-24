@@ -33,11 +33,16 @@ def _positions_outside_fenced_code(text: str, needle: str) -> list[int]:
                 open_at = 0
             else:
                 inline_open = inline_open_re.search(line_body)
-                if inline_open and needle in line_body[: inline_open.start()]:
-                    # Também aceitar `</think>```python` na mesma linha. Sem isso,
-                    # um literal posterior dentro da cerca vira o último fechamento.
-                    opens_fence = True
-                    open_at = inline_open.start()
+                if inline_open:
+                    close_before_open = line_body.rfind(needle, 0, inline_open.start())
+                    if close_before_open >= 0:
+                        between = line_body[close_before_open + len(needle) : inline_open.start()]
+                        prefix = line_body[:close_before_open]
+                        if not between.strip() and prefix.count("```") % 2 == 0:
+                            # Aceitar `</think>```python` na mesma linha sem confundir
+                            # as crases finais de uma citação inline ```</think>``` com cerca.
+                            opens_fence = True
+                            open_at = inline_open.start()
 
             start = 0
             while True:
