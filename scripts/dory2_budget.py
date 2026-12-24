@@ -95,7 +95,7 @@ def _inference_inputs(args: argparse.Namespace) -> InferenceInputs:
         parallel_sequences=args.parallel_sequences,
         embedding_on_gpu=args.embedding_on_gpu,
         lm_head_on_gpu=False if args.lm_head_on_host else None,
-        loop_modules_on_gpu=not args.loop_modules_on_host,
+        loop_modules_on_gpu=False if args.loop_modules_on_host else None,
         compute_buffer_mib=args.compute_buffer_mib,
         gpu_runtime_overhead_mib=args.gpu_runtime_overhead_mib,
         host_process_overhead_mib=args.host_process_overhead_mib,

@@ -58,8 +58,6 @@ GGUF_TOTAL_BYTES = 8_243_634_912
 GGUF_WEIGHT_BYTES = SAFETENSORS_INDEX_TOTAL_BYTES
 GGUF_TOTAL_MIB = GGUF_TOTAL_BYTES / 1024**2
 GGUF_WEIGHT_MIB = GGUF_WEIGHT_BYTES / 1024**2
-LAYER_OFFLOAD_MIB = 121.0
-FIXED_GPU_RESIDENT_MIB = 1536.0
 CUDA_CONTEXT_MIB = 650.0
 COMPUTE_RESERVE_MIB = 512.0
 HOST_PROCESS_BASE_MIB = 1024.0
@@ -473,11 +471,12 @@ def build_fit_plan(config: FitConfig) -> dict[str, Any]:
     return {
         "protocol": protocol,
         "memory_model": {
+            "budget_schema": "dory2_budget.v1",
             "gguf_total_mib": round(GGUF_TOTAL_MIB, 2),
             "gguf_weight_mib": round(GGUF_WEIGHT_MIB, 2),
             "physical_layers": PHYSICAL_LAYERS,
-            "layer_offload_mib_estimate": LAYER_OFFLOAD_MIB,
-            "fixed_gpu_resident_mib_estimate": FIXED_GPU_RESIDENT_MIB,
+            "max_gpu_layers": MAX_GPU_LAYERS,
+            "embedding_on_gpu": False,
             "kv_bytes_per_token_per_slot_fp16": KV_BYTES_PER_TOKEN_PER_SLOT_FP16,
             "full_attention_slots_last_loop": FULL_ATTENTION_SLOTS_LAST_LOOP,
             "gdp_conv_state_mib_per_layer_seq": GDP_CONV_STATE_MIB_PER_LAYER_SEQ,

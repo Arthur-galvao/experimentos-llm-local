@@ -305,10 +305,10 @@ def _validate_positive(value: float, name: str) -> None:
 
 
 def llama_gpu_layer_start(n_gpu_layers: int) -> int:
-    """Índice físico inicial na GPU segundo llama.cpp (i_gpu_start = max(52 + 1 - ngl, 0))."""
+    """Índice físico inicial na GPU segundo llama.cpp (limitado a 0..52)."""
     if isinstance(n_gpu_layers, bool) or not isinstance(n_gpu_layers, int) or not 0 <= n_gpu_layers <= MAX_GPU_LAYERS:
         raise ValueError(f"n_gpu_layers deve estar em 0..{MAX_GPU_LAYERS}")
-    return max(NUM_HIDDEN_LAYERS + 1 - n_gpu_layers, 0)
+    return min(max(NUM_HIDDEN_LAYERS + 1 - n_gpu_layers, 0), NUM_HIDDEN_LAYERS)
 
 
 def cache_slot_placement(num_loops: int, kv_mode: str, n_gpu_layers: int) -> dict[str, int]:
@@ -397,7 +397,7 @@ class InferenceInputs:
     parallel_sequences: int = 1
     embedding_on_gpu: bool = False
     lm_head_on_gpu: bool | None = None
-    loop_modules_on_gpu: bool = True
+    loop_modules_on_gpu: bool | None = None
     compute_buffer_mib: float = 512.0
     gpu_runtime_overhead_mib: float = 384.0
     host_process_overhead_mib: float = 512.0
@@ -531,6 +531,7 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
     lm_head_bytes = WEIGHT_INVENTORY["lm_head_params"] * 2
     global_bytes = sum(WEIGHT_INVENTORY["global_params"].values()) * 2
     lm_head_on_gpu = (inputs.n_gpu_layers >= 1) if inputs.lm_head_on_gpu is None else inputs.lm_head_on_gpu
+    loop_modules_on_gpu = (inputs.n_gpu_layers >= 1) if inputs.loop_modules_on_gpu is None else inputs.loop_modules_on_gpu
 
     components = [
         component(
@@ -564,7 +565,7 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
         component(
             "loop_conditioning_and_final_norm",
             global_bytes,
-            "gpu" if inputs.loop_modules_on_gpu else "host",
+            "gpu" if loop_modules_on_gpu else "host",
             "explicit_placement_hypothesis",
         ),
     ]
@@ -693,6 +694,7 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
             "gpu_decoder_layers": gpu_decoder_layers,
             "host_decoder_layers": host_decoder_layers,
             "lm_head_on_gpu": lm_head_on_gpu,
+            "loop_modules_on_gpu": loop_modules_on_gpu,
             "full_attention_slots": kv_slots,
             "gdp_state_slots": gdp_slots,
             "cache_bytes_per_element_effective": cache_bytes_per_element,

@@ -25,8 +25,9 @@ Os números vêm da pesquisa em `docs/dory2/8gb.md`:
 - Em `kv_mode=last_loop`, há apenas **6 slots de atenção completa**.
 - KV FP16 em contexto 4096: aproximadamente **0,09 GiB** (96 MiB).
 - Estados GDP+Conv não crescem com o contexto, mas permanecem por loop:
-  aproximadamente **0,814 MiB por camada GDP virtual por sequência**.
-- Em K=2 há 34 camadas GDP virtuais: aproximadamente **27,7 MiB/seq**.
+  no `llama.cpp` (`conv_state` em `GGML_TYPE_F32`), ocupam aproximadamente
+  **0,879 MiB por camada GDP virtual por sequência**.
+- Em K=2 há 34 camadas GDP virtuais: aproximadamente **29,9 MiB/seq**.
 - O gargalo de 8 GB não é o KV cache; é o peso BF16 de cerca de 7,67 GiB.
 
 A estimativa exibida pelo plano é conservadora e serve para triagem. Ela não
@@ -50,7 +51,8 @@ A escada pode ser substituída por `--ngl-ladder`, por exemplo:
 python3 -m scripts.dory2_fit --ngl-ladder 28,20,12,0
 ```
 
-Os valores precisam ser inteiros de 0 a 52 e estritamente decrescentes. Somente
+Os valores precisam ser inteiros de 0 a 53 (`52` camadas físicas + `1` unidade
+para `lm_head`, convenção `llama.cpp`) e estritamente decrescentes. Somente
 `-ngl` muda entre tentativas. Permanecem fixos `model_path`, `loops`, `kv_mode`,
 `ctx_size`, `parallel=1`, `max_tokens`, `seed` e `alias`.
 
