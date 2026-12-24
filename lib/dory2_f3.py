@@ -185,6 +185,8 @@ class F3BuildConfig:
     drop_empty_cot: bool = False
     min_candidate_freq: int = 2
     top_k_candidates: int = 15
+    synthetic: bool = False
+    pilot_only: bool = True
 
     def __post_init__(self) -> None:
         if not (0.05 <= self.target_ratio <= 1.0):
@@ -283,6 +285,8 @@ def build_f3_corpus(
 
     audit: dict[str, Any] = {
         "schema_version": "dory2.f3.v1",
+        "synthetic": cfg.synthetic,
+        "pilot_only": cfg.pilot_only,
         "model_reference": DORY2_MODEL_REF,
         "tokenizer": tok_info,
         "config": {

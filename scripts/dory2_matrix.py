@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -40,10 +41,11 @@ def kv_arm_id(arm: str, cache_type_k: str = "f16", cache_type_v: str = "f16") ->
 
 
 def shards_for(plan: Path | None, host: str | None, gpu: int = 0) -> list[tuple[int, int]]:
-    if plan is None and host is None:
+    if plan is None:
+        # Sem plano, `--host` é apenas telemetria do alias local; o shard permanece 0/1.
         return [(0, 1)]
-    if not plan or not host:
-        raise ValueError("Informe --plan e --host juntos")
+    if not host:
+        raise ValueError("Informe --host junto com --plan")
     inventory = json.loads(plan.read_text(encoding="utf-8"))
     rows = inventory["assignments"]
     n = len(rows)
@@ -110,15 +112,25 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def pin_run(args, shards):
+def valid_host_alias(host: str) -> bool:
+    """Host em telemetria é apenas alias de inventário, nunca hostname/IP real."""
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", host))
+
+
+def current_git_sha() -> str:
+    """SHA git único usado no manifesto e propagado aos JSONLs de eval."""
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+
+def pin_run(args, shards, *, git_sha: str, gguf_sha256: str):
     """Recusa misturar pesos, protocolo ou revisões ao retomar uma saída."""
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / "run.json"
     if not path.exists() and any(args.output.glob("*.jsonl")):
         raise ValueError(f"Resultados sem manifesto em {args.output}")
     manifest = {
-        "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-        "gguf_sha256": file_digest(args.gguf),
+        "git_sha": git_sha,
+        "gguf_sha256": gguf_sha256,
         "num_shards": shards[0][1],
         "benchmark": args.benchmark,
         "taco_sha256": file_digest(args.taco_path) if args.taco_path else None,
@@ -131,6 +143,9 @@ def pin_run(args, shards):
         "cache_type_k": args.cache_type_k,
         "cache_type_v": args.cache_type_v,
     }
+    if args.host:
+        # Apenas o alias anonimizado do inventário; nunca socket.gethostname().
+        manifest["host"] = args.host
     try:
         with path.open("x", encoding="utf-8") as stream:
             json.dump(manifest, stream, indent=2)
@@ -139,7 +154,7 @@ def pin_run(args, shards):
             raise ValueError(f"Protocolo diferente em {path}. Escolha outra pasta.")
 
 
-def jobs(args, shards):
+def jobs(args, shards, telemetry: dict[str, object] | None = None):
     runner = "scripts.dory2_rollout" if args.taco_path else "scripts.dory2_eval"
     for arm in args.arms:
         loops, kv_mode, thinking = ARMS[arm]
@@ -164,6 +179,19 @@ def jobs(args, shards):
             ]
             if args.taco_path:
                 cmd += ["--taco-path", str(args.taco_path), "--samples-per-task", str(args.samples_per_task)]
+            elif telemetry:
+                cmd += [
+                    "--git-sha", str(telemetry["git_sha"]),
+                    "--gguf-sha256", str(telemetry["gguf_sha256"]),
+                    "--ctx-size", str(telemetry["ctx_size"]),
+                    "--gpu-layers", str(telemetry["gpu_layers"]),
+                    "--cache-type-k", str(telemetry["cache_type_k"]),
+                    "--cache-type-v", str(telemetry["cache_type_v"]),
+                    "--loops-source", "matrix_server",
+                    "--kv-mode-source", "matrix_server",
+                ]
+                if telemetry.get("host"):
+                    cmd += ["--host", str(telemetry["host"])]
             if args.limit:
                 cmd += ["--limit", str(args.limit)]
             if not thinking:
@@ -205,10 +233,24 @@ def main(argv=None):
         parser.error("--samples-per-task deve ser positivo e só vale para TACO")
     if (args.benchmark == "taco") != bool(args.taco_path):
         parser.error("--benchmark taco requer --taco-path e vice-versa")
+    if args.host and not valid_host_alias(args.host):
+        parser.error("--host deve ser um alias anonimizado do inventário (ex.: PC-01), não hostname/IP")
     shards = shards_for(args.plan, args.host, args.gpu)
+    gguf_sha256 = file_digest(args.gguf)
+    git_sha = current_git_sha()
+    telemetry: dict[str, object] = {
+        "git_sha": git_sha,
+        "gguf_sha256": gguf_sha256,
+        "ctx_size": args.context,
+        "gpu_layers": args.gpu_layers,
+        "cache_type_k": args.cache_type_k,
+        "cache_type_v": args.cache_type_v,
+    }
+    if args.host:
+        telemetry["host"] = args.host
     if args.run:
-        pin_run(args, shards)
-    for launch, commands in jobs(args, shards):
+        pin_run(args, shards, git_sha=git_sha, gguf_sha256=gguf_sha256)
+    for launch, commands in jobs(args, shards, telemetry):
         if not args.run:
             print(f"CUDA_VISIBLE_DEVICES={args.gpu}", shlex.join(launch))
             for command in commands:

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Sequence
 
+from lib.dory2_serve import VALID_CACHE_TYPES
 from lib.dory2_eval import (
     DEFAULT_BASE_URL,
     DEFAULT_MAX_TOKENS,
@@ -94,7 +96,70 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Arquivo JSONL opcional de tarefas ({task_id, prompt, ...}) no lugar do loader padrão.",
     )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Alias anonimizado do host (ex.: PC-01); omitido quando indisponível, nunca hostname real.",
+    )
+    parser.add_argument("--gguf-sha256", default=None, help="SHA-256 do GGUF usado no servidor.")
+    parser.add_argument("--ctx-size", type=int, default=None, help="Contexto configurado no servidor.")
+    parser.add_argument("--gpu-layers", type=int, default=None, help="Offload `-ngl` configurado no servidor.")
+    parser.add_argument("--cache-type-k", choices=VALID_CACHE_TYPES, default=None, help="Tipo de cache K configurado no servidor.")
+    parser.add_argument("--cache-type-v", choices=VALID_CACHE_TYPES, default=None, help="Tipo de cache V configurado no servidor.")
+    parser.add_argument("--git-sha", default=None, help="SHA git do manifesto/execução para auditoria.")
+    parser.add_argument(
+        "--loops-source",
+        choices=("manual_cli", "matrix_server"),
+        default="manual_cli",
+        help="Origem da configuração de loops (manual na CLI vs servidor iniciado pela matrix).",
+    )
+    parser.add_argument(
+        "--kv-mode-source",
+        choices=("manual_cli", "matrix_server"),
+        default="manual_cli",
+        help="Origem da configuração de KV (manual na CLI vs servidor iniciado pela matrix).",
+    )
     return parser
+
+
+def _is_hex(value: str, *, length: int | None = None) -> bool:
+    if length is not None and len(value) != length:
+        return False
+    return bool(value) and all(ch in "0123456789abcdef" for ch in value.lower())
+
+
+def _extra_meta_from_args(args: argparse.Namespace) -> dict[str, object]:
+    """Monta apenas os metadados explícitos permitidos pela CLI restrita."""
+    meta: dict[str, object] = {
+        "loops_source": args.loops_source,
+        "kv_mode_source": args.kv_mode_source,
+    }
+    if args.host is not None:
+        host = args.host.strip()
+        if not host or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", host):
+            raise ValueError("--host deve ser um alias anonimizado simples (ex.: PC-01), não hostname/IP")
+        meta["host"] = host
+    if args.gguf_sha256 is not None:
+        if not _is_hex(args.gguf_sha256, length=64):
+            raise ValueError("--gguf-sha256 deve ter 64 caracteres hexadecimais")
+        meta["gguf_sha256"] = args.gguf_sha256.lower()
+    if args.ctx_size is not None:
+        if args.ctx_size <= 0:
+            raise ValueError("--ctx-size deve ser positivo")
+        meta["ctx_size"] = args.ctx_size
+    if args.gpu_layers is not None:
+        if args.gpu_layers < 0:
+            raise ValueError("--gpu-layers deve ser >= 0")
+        meta["gpu_layers"] = args.gpu_layers
+    if args.cache_type_k is not None:
+        meta["cache_type_k"] = args.cache_type_k
+    if args.cache_type_v is not None:
+        meta["cache_type_v"] = args.cache_type_v
+    if args.git_sha is not None:
+        if not (7 <= len(args.git_sha) <= 40) or not _is_hex(args.git_sha):
+            raise ValueError("--git-sha deve ser hexadecimal com 7..40 caracteres")
+        meta["git_sha"] = args.git_sha.lower()
+    return meta
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -121,7 +186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_retries=args.max_retries,
             retry_backoff_s=args.retry_backoff,
         )
-        summary = run_eval(config, args.output, tasks_file=args.tasks_file)
+        summary = run_eval(config, args.output, tasks_file=args.tasks_file, extra_meta=_extra_meta_from_args(args))
     except InfraError as exc:
         print(f"[dory2_eval] ERRO DE INFRAESTRUTURA: {exc}", file=sys.stderr)
         return 2

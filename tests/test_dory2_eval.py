@@ -482,3 +482,107 @@ def test_cli_module_help_and_infra_exit_code(tmp_path: Path) -> None:
     )
     assert rc == 2
     assert not (tmp_path / "fail.jsonl").exists()
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+def test_finish_reason_and_reasoning_absence_are_recorded_without_zero_inference(tmp_path: Path, finish_reason: str) -> None:
+    tasks = [
+        {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},
+    ]
+    out_path = tmp_path / f"finish_{finish_reason}.jsonl"
+    cfg = EvalConfig(benchmark="custom_v4", max_retries=0)
+
+    resp = _fake_resp("```python\ndef f():\n    return 1\n```", reasoning_tokens=None)
+    resp["finish_reason"] = finish_reason
+    summary = run_eval(cfg, out_path, tasks=tasks, generate_fn=lambda prompt, **kw: resp)
+
+    row = _read_jsonl(out_path)[0]
+    assert row["finish_reason"] == finish_reason
+    assert row["reasoning_tokens"] is None
+    assert row["reasoning_tokens_reported"] is False
+    assert summary["reasoning_tokens_reported"] == 0
+    assert summary["reasoning_tokens_missing"] == 1
+
+
+@pytest.mark.parametrize("finish_reason", ["abort", "error"])
+def test_finish_reason_abort_error_is_infra_not_model_result(tmp_path: Path, finish_reason: str) -> None:
+    tasks = [
+        {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},
+    ]
+    out_path = tmp_path / f"{finish_reason}.jsonl"
+    cfg = EvalConfig(benchmark="custom_v4", max_retries=0, retry_backoff_s=0.0)
+
+    resp = _fake_resp("```python\ndef f():\n    return 1\n```")
+    resp["finish_reason"] = finish_reason
+    with pytest.raises(InfraError, match="finish_reason"):
+        run_eval(cfg, out_path, tasks=tasks, generate_fn=lambda prompt, **kw: resp)
+    assert _read_jsonl(out_path) == []
+
+
+def test_extra_meta_persists_checks_resume_and_rejects_reserved_overwrite(tmp_path: Path) -> None:
+    tasks = [
+        {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},
+    ]
+    out_path = tmp_path / "meta.jsonl"
+    cfg = EvalConfig(benchmark="custom_v4", max_retries=0)
+    gen = lambda prompt, **kw: _fake_resp("```python\ndef f():\n    return 1\n```")
+    meta = {
+        "host": "PC-01",
+        "gguf_sha256": "a" * 64,
+        "ctx_size": 4096,
+        "gpu_layers": 24,
+        "cache_type_k": "f16",
+        "cache_type_v": "f16",
+        "git_sha": "abc1234",
+        "loops_source": "matrix_server",
+        "kv_mode_source": "matrix_server",
+    }
+
+    first = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=meta)
+    assert first["newly_evaluated"] == 1
+    row = _read_jsonl(out_path)[0]
+    for key, expected in meta.items():
+        assert row[key] == expected
+
+    resumed = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=meta)
+    assert resumed["resumed"] == 1 and resumed["newly_evaluated"] == 0
+    changed = dict(meta, gpu_layers=28)
+    with pytest.raises(ResumeIntegrityError, match="gpu_layers"):
+        run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=changed)
+
+    with pytest.raises(ValueError, match="campos reservados"):
+        run_eval(cfg, tmp_path / "bad_meta.jsonl", tasks=tasks, generate_fn=gen, extra_meta={"loops": 4})
+
+
+def test_cli_restricted_metadata_parser_and_validation(tmp_path: Path) -> None:
+    argv = [
+        "--benchmark", "custom_v4", "--output", str(tmp_path / "out.jsonl"),
+        "--host", "PC-01", "--gguf-sha256", "B" * 64,
+        "--ctx-size", "4096", "--gpu-layers", "24",
+        "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+        "--git-sha", "ABC1234", "--loops-source", "matrix_server",
+        "--kv-mode-source", "matrix_server",
+    ]
+    args = cli.build_parser().parse_args(argv)
+    assert cli._extra_meta_from_args(args) == {
+        "host": "PC-01",
+        "gguf_sha256": "b" * 64,
+        "ctx_size": 4096,
+        "gpu_layers": 24,
+        "cache_type_k": "q8_0",
+        "cache_type_v": "q8_0",
+        "git_sha": "abc1234",
+        "loops_source": "matrix_server",
+        "kv_mode_source": "matrix_server",
+    }
+
+    bad_host = cli.build_parser().parse_args([
+        "--benchmark", "custom_v4", "--output", "x", "--host", "desktop.local",
+    ])
+    with pytest.raises(ValueError, match="alias anonimizado"):
+        cli._extra_meta_from_args(bad_host)
+    bad_hash = cli.build_parser().parse_args([
+        "--benchmark", "custom_v4", "--output", "x", "--gguf-sha256", "xyz",
+    ])
+    with pytest.raises(ValueError, match="64 caracteres"):
+        cli._extra_meta_from_args(bad_hash)

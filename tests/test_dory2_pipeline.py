@@ -1,6 +1,7 @@
 """Contratos entre inventário, matriz, avaliação, TACO e treino."""
 
 from contextlib import nullcontext
+import hashlib
 import json
 from pathlib import Path
 import socket
@@ -61,6 +62,7 @@ def test_matrix_fleet_resume_and_taco_flags(tmp_path, monkeypatch):
     parsed = [build_parser().parse_args(cmd[3:]) for cmd in commands]
     assert [cfg.shard_index for cfg in parsed] == [1, 3]
     assert all(cfg.samples_per_task == 3 and not cfg.thinking for cfg in parsed)
+    assert all("--gguf-sha256" not in cmd and "--loops-source" not in cmd for cmd in commands)
     tasks.write_bytes(b"changed")
     with pytest.raises(ValueError, match="Protocolo"):
         matrix.main(args)
@@ -104,6 +106,10 @@ def test_matrix_kv_cache_defaults_and_suffixes(tmp_path, capsys):
 def test_matrix_kv_cache_manifest_and_resume_guard(tmp_path, monkeypatch):
     weights = tmp_path / "model.gguf"
     weights.write_bytes(b"model")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({
+        "assignments": [{"host": "PC-01", "gpu_index": 0, "shard_index": 0, "num_shards": 1}],
+    }), encoding="utf-8")
     commands = []
     launches = []
 
@@ -116,12 +122,13 @@ def test_matrix_kv_cache_manifest_and_resume_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(matrix.subprocess, "run", lambda cmd, check: commands.append(cmd))
     base_args = [
         "--gguf", str(weights), "--arms", "k2", "--output", str(tmp_path / "run"),
-        "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--run",
+        "--plan", str(plan), "--host", "PC-01", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--run",
     ]
     matrix.main(base_args)
     manifest = json.loads((tmp_path / "run" / "run.json").read_text(encoding="utf-8"))
     assert manifest["cache_type_k"] == "q8_0"
     assert manifest["cache_type_v"] == "q8_0"
+    assert manifest["host"] == "PC-01"
     launch = launches[0]
     assert launch[launch.index("--cache-type-k") + 1] == "q8_0"
     assert launch[launch.index("--cache-type-v") + 1] == "q8_0"
@@ -131,6 +138,61 @@ def test_matrix_kv_cache_manifest_and_resume_guard(tmp_path, monkeypatch):
     changed_args[changed_args.index("q8_0")] = "f16"
     with pytest.raises(ValueError, match="Protocolo diferente"):
         matrix.main(changed_args)
+
+
+def test_matrix_passes_manifest_telemetry_to_eval_commands(tmp_path, capsys):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({
+        "num_shards": 1,
+        "assignments": [{"host": "PC-01", "gpu_index": 0, "shard_index": 0, "num_shards": 1}],
+    }), encoding="utf-8")
+
+    matrix.main([
+        "--gguf", str(weights), "--plan", str(plan), "--host", "PC-01",
+        "--arms", "k2-last", "--output", str(tmp_path / "run"),
+        "--gpu-layers", "24", "--context", "4096", "--cache-type-k", "q8_0",
+        "--cache-type-v", "q8_0",
+    ])
+    out = capsys.readouterr().out
+    digest = hashlib.sha256(b"model").hexdigest()
+    assert f"--gguf-sha256 {digest}" in out
+    assert "--ctx-size 4096" in out
+    assert "--gpu-layers 24" in out
+    assert "--cache-type-k q8_0" in out
+    assert "--cache-type-v q8_0" in out
+    assert "--loops-source matrix_server" in out
+    assert "--kv-mode-source matrix_server" in out
+    eval_lines = [line for line in out.splitlines() if " -m scripts.dory2_eval " in line]
+    assert len(eval_lines) == 1
+    assert "--host PC-01" in eval_lines[0]
+    assert "--git-sha " in eval_lines[0]
+
+    matrix.main(["--gguf", str(weights), "--arms", "k2", "--output", str(tmp_path / "single")])
+    single_out = capsys.readouterr().out
+    single_eval_lines = [line for line in single_out.splitlines() if " -m scripts.dory2_eval " in line]
+    assert len(single_eval_lines) == 1
+    assert " --host " not in single_eval_lines[0]
+    assert "--loops-source matrix_server" in single_eval_lines[0]
+
+    matrix.main([
+        "--gguf", str(weights), "--arms", "k2", "--host", "PC-03",
+        "--output", str(tmp_path / "single_host"),
+    ])
+    host_out = capsys.readouterr().out
+    host_eval_lines = [line for line in host_out.splitlines() if " -m scripts.dory2_eval " in line]
+    assert len(host_eval_lines) == 1
+    assert "--host PC-03" in host_eval_lines[0]
+
+
+def test_matrix_rejects_hostname_instead_of_inventory_alias(tmp_path):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+    with pytest.raises(SystemExit):
+        matrix.main([
+            "--gguf", str(weights), "--host", "desktop.local", "--output", str(tmp_path / "run"),
+        ])
 
 
 def test_matrix_rejects_invalid_kv_cache_type(tmp_path):

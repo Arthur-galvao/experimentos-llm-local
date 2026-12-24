@@ -96,6 +96,8 @@ class TestCliDemoFitEval:
         assert demo.returncode == 0, demo.stderr
         demo_data = json.loads(demo.stdout)
         assert demo_data["mode"] == "demo"
+        assert demo_data["synthetic"] is True
+        assert demo_data["pilot_only"] is True
         assert demo_data["calibration_split"] == "val"
         assert demo_data["eval_split"] == "test"
         assert demo_data["eval"]["auroc"] > 0.75

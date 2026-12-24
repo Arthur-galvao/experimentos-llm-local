@@ -111,6 +111,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     report["encoding_backend"] = enc_backend
+    report["synthetic"] = args.demo_fixture
+    report["pilot_only"] = True
     report["train_rows"] = len(train_rows)
     report["val_rows"] = len(val_rows)
 

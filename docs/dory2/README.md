@@ -28,38 +28,67 @@ Aliases por índice (`PC-01..PC-06`) substituem nomes repetidos; nenhum hostname
 
 ## 2. Roteiro do Zero para 2 Pesquisadores
 
-### Fase 1 — Um PC primeiro (validação ponta a ponta no `PC-03`)
+### Fase 1 — Primeiro piloto real GGUF/`llama.cpp` em um PC (`PC-03`)
 
-Antes de distribuir pela frota, valide o fluxo completo em **1 único PC** (ex.: `PC-03`, RTX 4060, 32 GB RAM):
+Objetivo: validar inferência real do GGUF e telemetria ponta a ponta em **1 único PC** antes de distribuir shards. O caminho mínimo **não** inclui benchmark do cliente sem servidor, preparação/coleta TACO ou exportação LCB; essas frentes continuam documentadas nos guias específicos, mas ficam fora desta sequência.
 
-1. **Setup manual do `llama.cpp` CUDA** ([serve.md](serve.md)):
+1. **Setup do `llama.cpp` CUDA pinado** ([serve.md](serve.md)):
+   - repositório `https://github.com/shan18/llama.cpp.git`, branch `nemotron-academia`, commit `c7a2009584dce855eb7dece379010e89f1ceb521`;
+   - RTX 4060 (`PC-03`/`PC-04`): `--cuda-arch 89`; RTX 5060 Ti (`PC-01`): `--cuda-arch 120`.
    ```bash
-   # Print-only por padrão; revise antes de executar manualmente no PC
-   # RTX 4060 (PC-03/PC-04): --cuda-arch 89 | RTX 5060 Ti (PC-01): --cuda-arch 120
+   # Print-only por padrão; revise e depois execute localmente com --execute
    python -m scripts.dory2_serve --action setup --backend llama --cuda-arch 89
    ```
-2. **Checar servidor local e latência/throughput** ([client.md](client.md)):
+2. **Baixar o GGUF exato, com revisão pinada** (manualmente no PC; nunca commitar pesos):
    ```bash
-   python -m scripts.dory2_client models --base-url http://127.0.0.1:8080/v1
-   python -m scripts.dory2_client benchmark --base-url http://127.0.0.1:8080/v1 --model dory --concurrency 1,2 --requests 8 --max-tokens 256
+   huggingface-cli download \
+     nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF \
+     NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+     --revision a08b6fd522cfca5b2a5d63cb075073da944125c9 \
+     --local-dir weights/dory2-gguf
    ```
-3. **Preparar TACO-verified com deduplicação de holdouts** (`scripts.dory2_prepare`, rodar 1 vez no `PC-06` ou `PC-03` e copiar a pasta `data/dory2_taco` para todos os workers):
+   Use o caminho real `weights/dory2-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf` nos comandos abaixo. `dory2_matrix` calcula `gguf_sha256` e grava o mesmo valor em `run.json` e nos JSONLs.
+3. **Verificar fit em 8 GB com contexto coerente** ([fit.md](fit.md)): use o mesmo contexto do piloto (`4096`) e `per_loop` como caso conservador, porque ele cobre também `last_loop`:
    ```bash
-   python -m scripts.dory2_prepare --out-dir data/dory2_taco --limit 128 --include-lcb
+   python -m scripts.dory2_fit \
+     --model-path weights/dory2-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+     --profile 8gb_rtx4060 --ctx-size 4096 --kv-mode per_loop \
+     --manifest results/dory2_fit_pc03.json
+   # Depois de revisar o plano, rode localmente com --execute para medir picos reais.
    ```
-4. **Rodar matriz local (1 shard) em `custom_v4` (piloto rápido, `n=18`)**:
+   Use o `-ngl` selecionado/validado como `--gpu-layers` da matriz; se ainda não houver medição, `24` é o fallback conservador deste piloto.
+4. **Smoke real com a matrix gerenciando servidor e porta** (`--run`): não suba `dory2_serve` manualmente e não use o cliente como etapa obrigatória. A matrix reserva/verifica a porta, inicia um `llama-server` por braço, espera o alias `dory`, executa os shards eval e encerra o servidor. `--limit 18` é **por shard**; em 1 shard são 18 tarefas:
    ```bash
    python -m scripts.dory2_matrix \
-     --gguf /caminho/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
-     --arms k2 k1 k2-last --benchmark custom_v4 \
-     --gpu-layers 24 --context 4096 --max-tokens 2048 \
-     --output results/dory2_pc03_smoke --run
+     --gguf weights/dory2-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+     --arms k2 k2-last --benchmark custom_v4 --limit 18 \
+     --gpu-layers 24 --context 4096 --max-tokens 2048 --port 8080 \
+     --host PC-03 --output results/dory2_pc03_smoke --run
    ```
-5. **Conferir relatório pareado** ([report.md](report.md)):
+5. **Quick/full reais, ainda piloto por causa do cap local:** depois do smoke, remova `--limit` para `custom_v4` quick (**126 tarefas**) ou use `custom_v4_full` (**504 tarefas**). Mantenha `--max-tokens 2048` somente neste piloto GGUF/8 GB; esse cap não é o protocolo oficial de promoção/gate:
    ```bash
-   python -m scripts.dory2_report --baseline k1 --candidate k2 \
-     results/dory2_pc03_smoke/k1-*.jsonl results/dory2_pc03_smoke/k2-*.jsonl
+   # quick 126
+   python -m scripts.dory2_matrix \
+     --gguf weights/dory2-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+     --arms k2 k2-last --benchmark custom_v4 \
+     --gpu-layers 24 --context 4096 --max-tokens 2048 --port 8080 \
+     --host PC-03 --output results/dory2_pc03_quick126 --run
+
+   # full 504 (mesmo cap 2048 => piloto, não gate oficial)
+   python -m scripts.dory2_matrix \
+     --gguf weights/dory2-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf \
+     --arms k2 k2-last --benchmark custom_v4_full \
+     --gpu-layers 24 --context 4096 --max-tokens 2048 --port 8080 \
+     --host PC-03 --output results/dory2_pc03_full504_cap2048 --run
    ```
+6. **Relatório pareado `k2` baseline vs `k2-last` candidato com nomes exatos** ([report.md](report.md)). Não use `k2-*.jsonl`: esse glob também captura `k2-last-*.jsonl` e mistura os braços. Para 1 shard:
+   ```bash
+   python -m scripts.dory2_report --baseline k2 --candidate k2-last \
+     results/dory2_pc03_smoke/k2-0000-of-0001.jsonl \
+     results/dory2_pc03_smoke/k2-last-0000-of-0001.jsonl
+   ```
+
+Telemetria do piloto: os registros de eval gerados pela matrix trazem `gguf_sha256`, `ctx_size`, `gpu_layers`, `cache_type_k/v`, `git_sha` e `loops_source=matrix_server`/`kv_mode_source=matrix_server`; `host` aparece somente quando um alias anonimizado (`PC-01`, `PC-03`, ...) foi passado por `--host`. Execuções manuais de `scripts.dory2_eval` usam `manual_cli`. Se o servidor não reportar contagem de raciocínio, o JSONL mantém `reasoning_tokens=null` e `reasoning_tokens_reported=false`; nunca converta ausência de telemetria para zero. `finish_reason=abort/error` aborta como falha de infraestrutura e não vira erro do modelo.
 
 ### Fase 2 — Vários PCs (divisão entre 2 pesquisadores)
 
@@ -94,9 +123,19 @@ Com o fluxo validado no `PC-03`, escale para os **3 workers ativos** (`PC-01`, `
    - Copie os arquivos `<arm>-0000-of-0003.jsonl` .. `<arm>-0002-of-0003.jsonl` (e `run.json`) de cada worker para `results/collected/<experimento>/` no `PC-06` via pendrive ou pasta compartilhada.
    - **Checklist de cobertura antes de reportar:**
      1. Todos os `num_shards` arquivos (`0000-of-N` até `(N-1)-of-N`) presentes para **cada braço**.
-     2. Número total de `task_id` únicos igual ao tamanho da suíte (`custom_v4`: 18; `custom_v4_full`: 126; `humaneval+`: 164; `mbpp+`: 378), com **0 duplicatas** e **0 lacunas**.
+     2. Número total de `task_id` únicos igual ao tamanho da suíte (`custom_v4` quick: 126; `custom_v4_full`: 504; `humaneval+`: 164; `mbpp+`: 378), com **0 duplicatas** e **0 lacunas**.
      3. Mesmos `seed`, `temperature` (`1.0`), `top_p` (`0.95`), `max_tokens` e `eval_protocol` entre baseline e candidato (o `dory2_report` e o `dory2_gate` rejeitam mistura de protocolos ou `max_tokens` divergentes).
      4. Conferir **custo por solução** além do `pass@1`: `total_completion_tokens / tarefas_resolvidas` e `total_elapsed_s / tarefas_resolvidas` (em modos 2-fases como `fathom_plan_k2`, incluir também `prompt_tokens` extras do re-prefill).
+   - Exemplo de relatório com nomes exatos em 3 shards (`k2` baseline vs `k2-last` candidato; nunca `k2-*.jsonl`, pois também casa `k2-last`):
+     ```bash
+     python -m scripts.dory2_report --baseline k2 --candidate k2-last \
+       results/collected/dory2_campanha/k2-0000-of-0003.jsonl \
+       results/collected/dory2_campanha/k2-0001-of-0003.jsonl \
+       results/collected/dory2_campanha/k2-0002-of-0003.jsonl \
+       results/collected/dory2_campanha/k2-last-0000-of-0003.jsonl \
+       results/collected/dory2_campanha/k2-last-0001-of-0003.jsonl \
+       results/collected/dory2_campanha/k2-last-0002-of-0003.jsonl
+     ```
 
 ---
 
@@ -120,7 +159,9 @@ Com o fluxo validado no `PC-03`, escale para os **3 workers ativos** (`PC-01`, `
   ```bash
   python -m scripts.dory2_matrix --gguf /caminho/dory2.gguf --arms k4-last --benchmark custom_v4 --output results/kv_f16 --run
   python -m scripts.dory2_matrix --gguf /caminho/dory2.gguf --arms k4-last --benchmark custom_v4 --cache-type-k q8_0 --cache-type-v q8_0 --output results/kv_q8 --run
-  python -m scripts.dory2_report --baseline k4-last --candidate k4-last-kv-q8_0 results/kv_f16/k4-last-*.jsonl results/kv_q8/k4-last-kv-q8_0-*.jsonl
+  python -m scripts.dory2_report --baseline k4-last --candidate k4-last-kv-q8_0 \
+    results/kv_f16/k4-last-0000-of-0001.jsonl \
+    results/kv_q8/k4-last-kv-q8_0-0000-of-0001.jsonl
   ```
   *(Nota: `--cache-type-k/v q8_0` usa quantização genérica de KV do `llama-server`; inspirado por ResidualQuant, mas **não implementa ResidualQuant**.)*
 
@@ -136,10 +177,10 @@ Com o fluxo validado no `PC-03`, escale para os **3 workers ativos** (`PC-01`, `
 - **O que é PROXY (não promove sozinho):**
   - `scripts.dory2_compress` (MSE/atenção cosseno determinística sobre estados sintéticos/hash).
   - NLL teacher-forced de código (como no Exp B v5–v7).
-  - `custom_v4` quick (`n=18`), rodadas com `--limit`, cap abaixo do protocolo da suíte (`4096 < 81920` ou `< 16000`), e `--dry-run` / `--demo` em CPU.
+  - `custom_v4` quick (`n=126`, piloto por desenho), qualquer rodada com `--limit`, cap abaixo do protocolo da suíte (`2048 < 81920` ou `< 16000`), e `--dry-run` / `--demo` em CPU.
   - Todo resultado proxy/piloto sai como `PILOT_ONLY` (código `3` no `dory2_gate`).
 - **Critérios para PROMOÇÃO (`python -m scripts.dory2_gate`, [gate.md](gate.md)):**
-  - Mesmos `(benchmark, task_id, seed)` e mesmo protocolo oficial (`custom_v4_full` `n=126` cap `81920`; `humaneval+` `n=164` e `mbpp+` `n=378` cap `16000` sob `evalplus_base_plus_v1`), com cap observado nos JSONLs brutos.
+  - Mesmos `(benchmark, task_id, seed)` e mesmo protocolo oficial (`custom_v4_full` `n=504` cap `81920`; `humaneval+` `n=164` e `mbpp+` `n=378` cap `16000` sob `evalplus_base_plus_v1`), com cap observado nos JSONLs brutos.
   - Qualidade: `pass@1(candidato) >= pass@1(baseline) - acc_tol` (padrão `0.0`), sem regressão significativa em McNemar (`delta < 0` e `p < 0.05`) e IC pareado dentro de `--max-ci-drop` (`0.05`).
   - Economia: redução `>= 50%` em `completion_tokens` (`--min-token-savings`, ajustável conforme a frente) **e** melhora real no custo por solução.
   - Higiene: `truncated_rate <= 0.05` (e `<= baseline + 0.02`) e `empty_rate <= 0.05`.
@@ -147,6 +188,20 @@ Com o fluxo validado no `PC-03`, escale para os **3 workers ativos** (`PC-01`, `
   - Queda de `pass@1` com IC pareado ou McNemar negativo significativo (ex.: compressão cruzando o piso serial, como Fathom-Code LoRA em Dory 1.0).
   - Truncamento `> 5%` ou `empty-CoT > 5%` atribuíveis ao cap/contexto de 8 GB: ajuste o cap ou pare antes de gastar GPU em suíte completa.
   - Saturação de Pareto (várias iterações sem mover a curva acerto × tokens à esquerda) ou overhead de re-prefill/latência anulando a economia de decode no custo por solução.
+
+### 4.1 Status real versus proxy/piloto por experimento
+
+| Experimento/saída | Quando é evidência real | Status obrigatório na interpretação |
+|---|---|---|
+| Matrix GGUF/`llama.cpp` + eval `custom_v4`/`custom_v4_full` | Inferência real quando `--run` executa o servidor e grava JSONLs | Piloto enquanto usar `--limit` ou cap local `2048`/contexto `4096`; quick=126, full=504 não viram gate só pela cobertura |
+| `humaneval+`/`mbpp+` EvalPlus | Real/gate apenas com suíte completa, protocolo `evalplus_base_plus_v1` e cap oficial observado | Fora do caminho mínimo; com cap 2048 é piloto |
+| LiveCodeBench (`lcb_v6_quick/full`) | Real apenas com exportação/execução completas e cobertura do split | Fora do caminho mínimo; quick/cap local é piloto |
+| TACO rollout + SFT/GRPO | Gerações reais verificadas se houver servidor real | Coleta/treino não é evidência de benchmark; exige eval posterior pareado |
+| Fathom (`baseline_k2`, `fathom_k2`, `fathom_plan_k2`) | Inferência real em servidor quando não usar `--demo` | Piloto até cobertura/cap/protocolo de gate; `--demo` é `synthetic=true` e `pilot_only=true` |
+| Compressão pós-decode (`dory2_compress`) | Nunca é pass@1 real; mede proxy CPU de reconstrução/KV | `pilot_only=true`; modo sem `--input` é `synthetic=true` |
+| Árvore (`dory2_tree`), Think-Guard, fase/Move 37, router | Podem ser inferência real quando conectados ao servidor | Pilotos até promoção em gate; doubles/testes offline não são evidência |
+| Halt, F3, latent e vocab | Protótipos/artefatos CPU estruturais, mesmo quando usam traces/corpus reais | `pilot_only=true`; demos marcam `synthetic=true` |
+| Treino SFT/suffix, mistura e GRPO | Treino real apenas quando pesos/dados reais são executados em hardware adequado | Não promove sem avaliação posterior completa; dry-run/documentação são proxies |
 
 ---
 

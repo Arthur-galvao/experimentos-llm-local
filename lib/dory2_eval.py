@@ -46,6 +46,18 @@ REQUIRED_RESULT_FIELDS = (
     "kv_mode",
 )
 
+# Campos controlados pelo runner/avaliador. `extra_meta` nunca pode substituí-los,
+# pois isso quebraria a auditoria e a comparação estrita de retomada.
+RESERVED_EXTRA_META_KEYS = frozenset({
+    "task_id", "task_sha256", "benchmark", "arm", "seed", "passed",
+    "prompt_tokens", "completion_tokens", "reasoning_tokens", "reasoning_tokens_reported",
+    "elapsed_s", "truncated", "empty", "finish_reason", "model", "loops", "kv_mode",
+    "thinking", "per_request_loops", "max_tokens", "temperature", "top_p",
+    "shard_index", "num_shards", "eval_protocol", "sandbox_timeout_s",
+    "eval_elapsed_s", "timed_out", "memory_exceeded", "error_type", "error_detail",
+    "content", "reasoning", "meta", "tier", "family",
+})
+
 GenerateFn = Callable[..., dict[str, Any]]
 
 _BENCHMARK_ALIASES: dict[str, str] = {
@@ -65,6 +77,26 @@ _BENCHMARK_ALIASES: dict[str, str] = {
     "custom_v4_full": "custom_v4_full",
     "custom_full": "custom_v4_full",
 }
+
+
+def validate_extra_meta(extra_meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Valida metadados extras de topo sem permitir colisão com campos reservados."""
+    if extra_meta is None:
+        return None
+    if not isinstance(extra_meta, dict):
+        raise ValueError("extra_meta deve ser dict ou None")
+    invalid_keys = [key for key in extra_meta if not isinstance(key, str) or not key.strip()]
+    if invalid_keys:
+        raise ValueError(f"extra_meta contém chaves inválidas: {invalid_keys!r}")
+    collisions = sorted(set(extra_meta) & RESERVED_EXTRA_META_KEYS)
+    if collisions:
+        raise ValueError(f"extra_meta não pode sobrescrever campos reservados: {collisions}")
+    try:
+        # Normaliza pela representação JSON persistida para que a checagem de
+        # retomada compare exatamente o que foi gravado no JSONL.
+        return json.loads(json.dumps(extra_meta, ensure_ascii=False, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"extra_meta deve ser serializável em JSON: {exc}") from exc
 
 
 class InfraError(RuntimeError):
@@ -429,6 +461,17 @@ def _validate_generation_response(resp: Any, task_id: str) -> dict[str, Any]:
     if not isinstance(resp["empty"], bool):
         raise InfraError(f"Campo 'empty' inválido para {task_id}: esperado bool")
 
+    finish_reason = resp.get("finish_reason")
+    if finish_reason is not None:
+        if not isinstance(finish_reason, str) or not finish_reason.strip():
+            raise InfraError(f"Campo 'finish_reason' inválido para {task_id}: esperado str não vazio ou None")
+        finish_reason = finish_reason.strip()
+        if finish_reason.lower() in {"abort", "error"}:
+            raise InfraError(
+                f"Geração de {task_id} terminou com finish_reason={finish_reason!r}; "
+                "isso é falha de infraestrutura, não erro do modelo"
+            )
+
     validated = {
         "content": resp["content"],
         "reasoning": resp["reasoning"],
@@ -438,6 +481,7 @@ def _validate_generation_response(resp: Any, task_id: str) -> dict[str, Any]:
         "elapsed_s": float(resp["elapsed_s"]),
         "truncated": bool(resp["truncated"]),
         "empty": bool(resp["empty"]),
+        "finish_reason": finish_reason,
     }
     if "meta" in resp:
         if not isinstance(resp["meta"], dict):
@@ -525,6 +569,7 @@ def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
     prompt_tokens = sum(int(r.get("prompt_tokens", 0)) for r in records)
     completion_tokens = sum(int(r.get("completion_tokens", 0)) for r in records)
     elapsed_s = round(sum(float(r.get("elapsed_s", 0.0)) for r in records), 4)
+    reasoning_reported = sum(1 for r in records if r.get("reasoning_tokens") is not None)
     return {
         "total": total,
         "passed": passed,
@@ -534,6 +579,8 @@ def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
         "total_prompt_tokens": prompt_tokens,
         "total_completion_tokens": completion_tokens,
         "total_elapsed_s": elapsed_s,
+        "reasoning_tokens_reported": reasoning_reported,
+        "reasoning_tokens_missing": total - reasoning_reported,
     }
 
 
@@ -547,6 +594,7 @@ def run_eval(
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Executa avaliação completa ou retomada para o shard configurado."""
+    extra_meta = validate_extra_meta(extra_meta)
     out_path = Path(output_path)
     if tasks is None and tasks_file is None and config.benchmark in ("custom_v4", "custom_v4_full"):
         selected = _custom_tasks(config.benchmark, config.shard_index, config.num_shards, config.limit)
@@ -612,6 +660,8 @@ def run_eval(
             "prompt_tokens": gen["prompt_tokens"],
             "completion_tokens": gen["completion_tokens"],
             "reasoning_tokens": gen["reasoning_tokens"],
+            "reasoning_tokens_reported": gen["reasoning_tokens"] is not None,
+            "finish_reason": gen["finish_reason"],
             "elapsed_s": round(gen["elapsed_s"], 4),
             "truncated": gen["truncated"],
             "empty": gen["empty"],
