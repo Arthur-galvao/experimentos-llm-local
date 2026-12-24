@@ -1388,44 +1388,53 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             cache_root = Path(cfg.cache_dir)
             manifest = read_validated_cache_manifest(cache_root, identity)
             cache_items = list(manifest["entries"])
-            micros_per_update = cfg.micro_batch_size * cfg.grad_accum_steps
-            updates_per_epoch = max(1, math.ceil(len(cache_items) / micros_per_update))
+            epoch_micros = [
+                cache_items[i : i + cfg.micro_batch_size]
+                for i in range(0, len(cache_items), cfg.micro_batch_size)
+            ]
+            epoch_groups = [
+                epoch_micros[i : i + cfg.grad_accum_steps]
+                for i in range(0, len(epoch_micros), cfg.grad_accum_steps)
+            ]
+            updates_per_epoch = len(epoch_groups)
             planned_steps = cfg.epochs * updates_per_epoch
             total_steps = min(cfg.max_steps, planned_steps) if cfg.max_steps is not None else planned_steps
             metrics_path = Path(cfg.output_dir) / "metrics.jsonl"
             metrics_path.parent.mkdir(parents=True, exist_ok=True)
             step = 0
             losses: list[float] = []
-            while step < total_steps:
-                opt.zero_grad(set_to_none=True)
-                update_loss = 0.0
-                for accum in range(cfg.grad_accum_steps):
-                    micro_index = step * cfg.grad_accum_steps + accum
-                    batch_entries = [
-                        load_torch_cache_entry(cache_root, cache_items[(micro_index * cfg.micro_batch_size + j) % len(cache_items)])
-                        for j in range(cfg.micro_batch_size)
-                    ]
-                    batch = collate_suffix_cache_entries(batch_entries, torch_module=torch)
-                    state = batch["state"].to(cfg.device)
-                    labels = batch["labels"].to(cfg.device)
-                    mask = batch["attention_mask"].to(cfg.device)
-                    cond = torch.as_tensor(batch_entries[0]["cond"]).to(cfg.device)
-                    hidden = suffix(state, mask, cond)
-                    raw_loss = torch_chunked_cross_entropy(
-                        hidden, suffix.lm_head.weight, labels, chunk_size=cfg.ce_chunk_size
-                    )
-                    (raw_loss / cfg.grad_accum_steps).backward()
-                    update_loss += float(raw_loss.detach().cpu())
-                    del batch_entries, batch, state, labels, mask, cond, hidden, raw_loss
-                torch.nn.utils.clip_grad_norm_([p for p in suffix.parameters() if p.requires_grad], cfg.max_grad_norm)
-                for group in opt.param_groups:
-                    group["lr"] = cfg.lr * cosine_lr_multiplier(step, total_steps, cfg.warmup_steps, cfg.min_lr / cfg.lr)
-                opt.step()
-                losses.append(update_loss / cfg.grad_accum_steps)
-                rec = {"step": step + 1, "loss": losses[-1], "memory": probe.result()}
-                with metrics_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec) + "\n")
-                step += 1
+            for _epoch in range(cfg.epochs):
+                for group_micros in epoch_groups:
+                    if step >= total_steps:
+                        break
+                    opt.zero_grad(set_to_none=True)
+                    update_loss = 0.0
+                    n_micros = len(group_micros)
+                    for micro_items in group_micros:
+                        batch_entries = [load_torch_cache_entry(cache_root, item) for item in micro_items]
+                        batch = collate_suffix_cache_entries(batch_entries, torch_module=torch)
+                        state = batch["state"].to(cfg.device)
+                        labels = batch["labels"].to(cfg.device)
+                        mask = batch["attention_mask"].to(cfg.device)
+                        cond = torch.as_tensor(batch_entries[0]["cond"]).to(cfg.device)
+                        hidden = suffix(state, mask, cond)
+                        raw_loss = torch_chunked_cross_entropy(
+                            hidden, suffix.lm_head.weight, labels, chunk_size=cfg.ce_chunk_size
+                        )
+                        (raw_loss / n_micros).backward()
+                        update_loss += float(raw_loss.detach().cpu())
+                        del batch_entries, batch, state, labels, mask, cond, hidden, raw_loss
+                    torch.nn.utils.clip_grad_norm_([p for p in suffix.parameters() if p.requires_grad], cfg.max_grad_norm)
+                    for group in opt.param_groups:
+                        group["lr"] = cfg.lr * cosine_lr_multiplier(step, total_steps, cfg.warmup_steps, cfg.min_lr / cfg.lr)
+                    opt.step()
+                    losses.append(update_loss / n_micros)
+                    rec = {"step": step + 1, "loss": losses[-1], "memory": probe.result()}
+                    with metrics_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec) + "\n")
+                    step += 1
+                if step >= total_steps:
+                    break
             adapter = save_torch_suffix_adapter(suffix, Path(cfg.output_dir) / "suffix_lora_adapter.pt", cfg=cfg)
         memory["phase_b"] = probe.result()
         return {"steps": step, "losses": losses, "adapter": str(adapter), "lora_modules": n_lora, "contract": contract}
