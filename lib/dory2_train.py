@@ -312,6 +312,48 @@ class Dory2TrainConfig:
         if not self.revision or not self.revision.strip():
             raise ValueError("revision nao pode ser vazio")
         self.resolved_peft_modules()
+        for target in self.resolved_target_modules():
+            _expand_lora_target_for_estimate(target)
+
+
+LORA_MIXER_PROJECTION_NAMES: tuple[str, ...] = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "z_proj",
+    "out_proj",
+    "a_proj",
+    "b_proj",
+    "up_proj",
+    "down_proj",
+)
+
+
+def _expand_lora_target_for_estimate(target: str) -> tuple[str, ...]:
+    """Expand the wildcard forms that can be budgeted exactly for Dory2's finite projection set."""
+    if target == "*.mixer.*":
+        return tuple(f"mixer.{name}" for name in LORA_MIXER_PROJECTION_NAMES)
+    if target == "*_proj":
+        mixer_targets = tuple(f"mixer.{name}" for name in LORA_MIXER_PROJECTION_NAMES)
+        return mixer_targets + ("up_proj", "down_proj")
+    if "*" not in target:
+        return (target,)
+    if target.count("*") == 1 and target.startswith("*"):
+        candidate = target[1:]
+        if candidate.startswith("."):
+            candidate = candidate[1:]
+        candidate_is_mixer = (
+            candidate.startswith("mixer.") and candidate.removeprefix("mixer.") in LORA_MIXER_PROJECTION_NAMES
+        )
+        candidate_is_plain = candidate in LORA_MIXER_PROJECTION_NAMES
+        candidate_is_loop_adapter = candidate in {"loop_conditioning.up_proj", "loop_conditioning.down_proj"}
+        if candidate_is_mixer or candidate_is_plain or candidate_is_loop_adapter:
+            return (candidate,)
+    raise ValueError(
+        f"target_modules wildcard '{target}' nao possui estimativa estatica segura para Dory2. "
+        "Use sufixos exatos como mixer.up_proj, '*.mixer.*' ou '*_proj'."
+    )
 
 
 def _canonical_lora_target_for_estimate(target: str) -> str:
@@ -324,7 +366,10 @@ def _canonical_lora_target_for_estimate(target: str) -> str:
 def estimate_lora_trainable_params(cfg: Dory2TrainConfig) -> int:
     """Estimate number of trainable LoRA parameters for Dory2.0-4B."""
     raw_targets = tuple(cfg.resolved_target_modules())
-    targets = {_canonical_lora_target_for_estimate(target) for target in raw_targets}
+    expanded_targets = tuple(
+        expanded for target in raw_targets for expanded in _expand_lora_target_for_estimate(target)
+    )
+    targets = {_canonical_lora_target_for_estimate(target) for target in expanded_targets}
     r = cfg.lora_r
     h = DORY2_ARCH["hidden_size"]
     inter = DORY2_ARCH["intermediate_size"]
@@ -340,8 +385,8 @@ def estimate_lora_trainable_params(cfg: Dory2TrainConfig) -> int:
 
     n_loop_conditioned = DORY2_ARCH["num_hidden_layers"] - DORY2_ARCH["n_input_layers"]
     loop_rank = DORY2_ARCH["loop_adapter_rank"]
-    include_loop_up = any(target in {"up_proj", "loop_conditioning.up_proj"} for target in raw_targets)
-    include_loop_down = any(target in {"down_proj", "loop_conditioning.down_proj"} for target in raw_targets)
+    include_loop_up = any(target in {"up_proj", "loop_conditioning.up_proj"} for target in expanded_targets)
+    include_loop_down = any(target in {"down_proj", "loop_conditioning.down_proj"} for target in expanded_targets)
 
     total = 0
     if "q_proj" in targets:
