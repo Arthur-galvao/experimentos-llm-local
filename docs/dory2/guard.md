@@ -16,7 +16,7 @@ Todos os braços usam o **mesmo pipeline** (`/apply-template` → `/tokenize` �
 ### Como funcionam as 2 fases
 
 1. `/apply-template` aplica o chat template oficial (com prompt F3 apenas quando `system_prompt_mode=f3_telegraphic`).
-2. `/tokenize` converte o prompt renderizado em IDs brutos (`prefix_ids`) e resolve o ID único de `</think>` (`close_id`, em cache por servidor).
+2. `/tokenize` converte o prompt renderizado em IDs brutos (`prefix_ids`) com `parse_special: true` explícito, para que `<|im_start|>`, `<|im_end|>`, `<think>` e `</think>` virem seus IDs especiais em vez de texto literal; também resolve o ID único de `</think>` (`close_id`, em cache por servidor).
 3. **Fase 1**: `/completion` recebe `prompt=prefix_ids`, `n_predict=min(min_think_tokens, max_tokens)`, `logit_bias=[[close_id, false]]` e `return_tokens=true`.
 4. Se a Fase 1 encerrar por EOS (`stopped_eos`) ou esgotar `max_tokens`, a Fase 2 é pulada (registrando `eos_in_phase1` ou `truncated=true`).
 5. **Fase 2**: `/completion` continua exatamente de `prefix_ids + phase1_tokens` (IDs brutos, sem re-tokenizar texto), sem `logit_bias` e com `n_predict = max_tokens - len(phase1_tokens)`.
@@ -43,6 +43,10 @@ python -m scripts.dory2_report \
   --inputs results/guard_control_k2.jsonl results/guard16_f3_k2.jsonl \
   --baseline control_k2 --candidate guard16_f3_k2
 ```
+
+### BOS e template no fork pinado
+
+No fork `llama.cpp` pinado em `lib/dory2_serve.py` (`shan18/llama.cpp@c7a2009584dce855eb7dece379010e89f1ceb521`), `/completion` não insere BOS quando `prompt` já é uma lista de IDs; por isso a tokenização explícita do prefixo usa `add_special: true`, reproduzindo o caminho nativo de chat. Esse parâmetro só adiciona BOS se a metadata GGUF `tokenizer.ggml.add_bos_token` for verdadeira. No GGUF oficial pinado do Dory2.0 ela é `false`, o BOS é `<s>` (ID 1; não `<|begin_of_text|>`) e o chat template não emite `bos_token`; portanto o prefixo não recebe BOS duplicado. Se um template renderizar BOS explicitamente, `parse_special: true` o preserva como token especial e `add_special` continua subordinado à metadata do modelo.
 
 ## Limites e premissas
 
