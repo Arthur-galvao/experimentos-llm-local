@@ -1,0 +1,12 @@
+{"task_id":"pt-format-001","arm":"control","response":"{\"status\":\"ok\",\"resumo\":\"feito\",\"extra\":true}","synthetic":true}
+{"task_id":"pt-format-001","arm":"variant","response":"{\"status\":\"ok\",\"resumo\":\"feito\"}","synthetic":true}
+{"task_id":"pt-lista-002","arm":"control","response":"- Separe os arquivos por tema\n- Revise os nomes antes de salvar","synthetic":true}
+{"task_id":"pt-lista-002","arm":"variant","response":"- Separe os arquivos por tema e revise os nomes","synthetic":true}
+{"task_id":"pt-acento-003","arm":"control","response":"O açúcar não foi incluído na lista final.","synthetic":true}
+{"task_id":"pt-acento-003","arm":"variant","response":"O açúcar não foi incluído na lista final.","synthetic":true}
+{"task_id":"en-format-001","arm":"control","response":"{\"answer\":\"done\",\"confidence\":\"high\"}","synthetic":true}
+{"task_id":"en-format-001","arm":"variant","response":"{\"answer\":\"done\"}","synthetic":true}
+{"task_id":"en-list-002","arm":"control","response":"- Clear sensitive items\n- Copy only what is needed\n- Close the clipboard manager","synthetic":true}
+{"task_id":"en-list-002","arm":"variant","response":"- Clear sensitive items\n- Copy only what is needed\n- Close the clipboard manager","synthetic":true}
+{"task_id":"en-constraint-003","arm":"control","response":"The file was kept because it cannot be reconstructed later.","synthetic":true}
+{"task_id":"en-constraint-003","arm":"variant","response":"The file was kept because it is needed later.","synthetic":true}
