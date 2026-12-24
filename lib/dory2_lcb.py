@@ -7,7 +7,11 @@ interfaces for the central Dory 2.0 runner.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import pickle
+import zlib
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -36,6 +40,94 @@ DORY2_OFFICIAL_LCB_V6_SCORES: dict[int, float] = {
 }
 
 
+class _RestrictedLCBUnpickler(pickle.Unpickler):
+    """Pickle reader for plain data only: never resolves classes or globals."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        raise pickle.UnpicklingError(f"global/class loading is forbidden: {module}.{name}")
+
+
+def _restricted_pickle_loads(data: bytes) -> Any:
+    return _RestrictedLCBUnpickler(io.BytesIO(data)).load()
+
+
+def _normalize_lcb_cases(parsed: Any) -> list[dict[str, str]]:
+    if isinstance(parsed, (str, bytes)):
+        parsed = json.loads(parsed)
+    if not isinstance(parsed, list):
+        return []
+    return [
+        {"input": str(tc.get("input", "")), "output": str(tc.get("output", ""))}
+        for tc in parsed
+        if isinstance(tc, dict)
+    ]
+
+
+def _decode_lcb_test_cases_restricted(raw_field: Any) -> list[dict[str, str]]:
+    """Decode official LCB test fields without ever loading pickle globals/classes."""
+    if not raw_field:
+        return []
+    if isinstance(raw_field, list):
+        return _normalize_lcb_cases(raw_field)
+    if not isinstance(raw_field, str):
+        return []
+
+    text = raw_field.strip()
+    if not text:
+        return []
+    try:
+        return _normalize_lcb_cases(json.loads(text))
+    except Exception:
+        pass
+
+    try:
+        decompressed = zlib.decompress(base64.b64decode(text.encode("utf-8")))
+        try:
+            parsed: Any = json.loads(decompressed.decode("utf-8"))
+        except Exception:
+            parsed = _restricted_pickle_loads(decompressed)
+        return _normalize_lcb_cases(parsed)
+    except Exception:
+        return []
+
+
+def _load_lcb_v6_dataset_restricted(version_tag: str = DEFAULT_VERSION_TAG) -> list[dict[str, Any]]:
+    """Load LCB rows through `lib.evals._iter_lcb_rows` using restricted pickle decoding."""
+    items: list[dict[str, Any]] = []
+    for row in _evals._iter_lcb_rows(version_tag):
+        q_id = str(row.get("question_id") or row.get("id") or len(items))
+        all_tests = _decode_lcb_test_cases_restricted(
+            row.get("public_test_cases")
+        ) + _decode_lcb_test_cases_restricted(row.get("private_test_cases"))
+        items.append(
+            {
+                "question_id": q_id,
+                "question_title": str(row.get("question_title", "")),
+                "question_content": str(row.get("question_content", "")),
+                "starter_code": str(row.get("starter_code", "") or ""),
+                "contest_date": str(row.get("contest_date", "") or ""),
+                "difficulty": str(row.get("difficulty", "") or ""),
+                "io_examples": all_tests,
+                "fn_name": _evals._lcb_fn_name(row.get("metadata")),
+                "lcb_schema": LCB_SCHEMA_VERSION,
+            }
+        )
+    return items
+
+
+def _quick_cache_is_current(path: str | Path) -> bool:
+    try:
+        cached = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(cached, list):
+        return False
+    return not any(
+        isinstance(it, dict) and "io_examples" in it and it.get("lcb_schema") != LCB_SCHEMA_VERSION
+        for it in cached
+    )
+
+
 def benchmark_name(split: str) -> str:
     """Return canonical benchmark identifier for `split` (`'quick'` or `'full'`)."""
     if split not in LCB_SPLITS:
@@ -46,9 +138,9 @@ def benchmark_name(split: str) -> str:
 def _extract_io_examples(item: dict[str, Any]) -> list[dict[str, str]]:
     """Return normalized IO test cases from either a preprocessed or raw LCB dict."""
     if "io_examples" in item and item["io_examples"] is not None:
-        return _evals._decode_lcb_test_cases(item["io_examples"])
-    pub = _evals._decode_lcb_test_cases(item.get("public_test_cases"))
-    priv = _evals._decode_lcb_test_cases(item.get("private_test_cases"))
+        return _decode_lcb_test_cases_restricted(item["io_examples"])
+    pub = _decode_lcb_test_cases_restricted(item.get("public_test_cases"))
+    priv = _decode_lcb_test_cases_restricted(item.get("private_test_cases"))
     return pub + priv
 
 
@@ -122,7 +214,7 @@ def iter_tasks(
 
     - `quick`: fixed `n_quick` (default 200) most recent `release_v6` problems sorted by
       `(contest_date, question_id)` descending via `lib.evals.build_lcb_quick_split`.
-    - `full`: complete `release_v6` dataset via `lib.evals.load_lcb_v6_dataset`.
+    - `full`: complete `release_v6` dataset loaded with restricted pickle deserialization.
 
     Each yielded dict follows the common Tasks JSONL interface `{task_id, prompt, ...}`
     and carries all metadata needed by `score(task, content)`.
@@ -134,12 +226,17 @@ def iter_tasks(
         raise ValueError(f"n_quick must be > 0, got {n_quick}")
 
     if split == "quick":
+        items_for_split = preloaded_items
+        if items_for_split is None and (force_rebuild or not _quick_cache_is_current(quick_path)):
+            items_for_split = _load_lcb_v6_dataset_restricted(version_tag=version_tag)
         raw_items = _evals.build_lcb_quick_split(
             output_path=quick_path,
             n_problems=n_quick,
             version_tag=version_tag,
             force=force_rebuild,
-            preloaded_items=preloaded_items,
+            # A valid cache returns before this value is used; otherwise the restricted load above
+            # is supplied. Either way `build_lcb_quick_split` never falls back to its unsafe loader.
+            preloaded_items=items_for_split if items_for_split is not None else [],
         )
         if len(raw_items) > n_quick:
             raw_items = raw_items[:n_quick]
@@ -147,7 +244,7 @@ def iter_tasks(
         raw_items = (
             list(preloaded_items)
             if preloaded_items is not None
-            else _evals.load_lcb_v6_dataset(version_tag=version_tag)
+            else _load_lcb_v6_dataset_restricted(version_tag=version_tag)
         )
 
     diff_filter = difficulty.strip().lower() if difficulty else None
