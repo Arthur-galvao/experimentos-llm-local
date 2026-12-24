@@ -204,7 +204,7 @@ def build_cache_identity(cfg: Dory2SuffixConfig, examples: Sequence[EncodedSFTEx
         "schema": CACHE_SCHEMA_VERSION,
         "model_id": cfg.model_id,
         "model_path": str(Path(cfg.model_path).expanduser()) if cfg.model_path else None,
-        "checkpoint_fingerprint": _local_checkpoint_fingerprint(cfg.model_path),
+        "checkpoint_fingerprint": None if cfg.dry_run else _local_checkpoint_fingerprint(cfg.model_path),
         "revision": cfg.revision,
         "automodel_revision": cfg.automodel_revision,
         "num_loops": cfg.num_loops,
