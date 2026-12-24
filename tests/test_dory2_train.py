@@ -714,6 +714,20 @@ def test_peft_target_exclude_validation_matrix() -> None:
     config_from_args(cli_args).validate()
 
 
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("val_every_steps", "val_every_steps deve ser >= 1"),
+        ("save_every_steps", "save_every_steps deve ser >= 1"),
+    ],
+)
+@pytest.mark.parametrize("value", [0, -1])
+def test_train_config_rejects_nonpositive_step_intervals(field: str, message: str, value: int) -> None:
+    kwargs = {"data_path": "x.jsonl", field: value}
+    with pytest.raises(ValueError, match=message):
+        Dory2TrainConfig(**kwargs).validate()
+
+
 def test_lora_wildcard_and_exact_targets_have_finite_validation() -> None:
     all_mixers = Dory2TrainConfig(
         data_path="x.jsonl",

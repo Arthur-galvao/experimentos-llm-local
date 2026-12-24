@@ -303,6 +303,10 @@ class Dory2TrainConfig:
             raise ValueError("checkpoint_group_size e checkpoint_free_layers devem ser >= 0")
         if not (0.0 <= self.val_ratio < 1.0):
             raise ValueError(f"val_ratio deve estar em [0, 1), recebido {self.val_ratio}")
+        if self.val_every_steps < 1:
+            raise ValueError(f"val_every_steps deve ser >= 1, recebido {self.val_every_steps}")
+        if self.save_every_steps < 1:
+            raise ValueError(f"save_every_steps deve ser >= 1, recebido {self.save_every_steps}")
         if self.backend_attn not in VALID_ATTN_BACKENDS:
             raise ValueError(f"backend_attn invalido '{self.backend_attn}', use {VALID_ATTN_BACKENDS}")
         if self.backend_linear not in VALID_LINEAR_BACKENDS:
