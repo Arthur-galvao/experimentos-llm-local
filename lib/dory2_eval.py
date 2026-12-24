@@ -58,6 +58,12 @@ RESERVED_EXTRA_META_KEYS = frozenset({
     "content", "reasoning", "meta", "tier", "family",
 })
 
+PROVENANCE_EXTRA_META_KEYS = frozenset({
+    "host", "gguf_sha256", "ctx_size", "gpu_layers", "cache_type_k", "cache_type_v",
+    "git_sha", "loops_source", "kv_mode_source",
+})
+LEGACY_MANUAL_SOURCE_KEYS = frozenset({"loops_source", "kv_mode_source"})
+
 GenerateFn = Callable[..., dict[str, Any]]
 
 _BENCHMARK_ALIASES: dict[str, str] = {
@@ -315,8 +321,21 @@ def _validate_existing_record(
     for name in ("temperature", "top_p", "shard_index", "num_shards"):
         if name in obj and obj[name] != getattr(config, name):
             raise ResumeIntegrityError(f"{path}:{lineno}: {name} incompatível na retomada")
-    for key, expected in (extra_meta or {}).items():
+    extra_meta = extra_meta or {}
+    missing_provenance = sorted(
+        key for key in PROVENANCE_EXTRA_META_KEYS
+        if key in obj and key not in extra_meta
+    )
+    if missing_provenance:
+        raise ResumeIntegrityError(
+            f"{path}:{lineno}: metadados de procedência obrigatórios omitidos na retomada: "
+            f"{missing_provenance}"
+        )
+    for key, expected in extra_meta.items():
         if obj.get(key) != expected:
+            if key in LEGACY_MANUAL_SOURCE_KEYS and expected == "manual_cli" and key not in obj:
+                # JSONLs anteriores à telemetria só podiam vir de CLI manual.
+                continue
             raise ResumeIntegrityError(f"{path}:{lineno}: {key} incompatível na retomada")
     return obj
 

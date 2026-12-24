@@ -550,6 +550,11 @@ def test_extra_meta_persists_checks_resume_and_rejects_reserved_overwrite(tmp_pa
     with pytest.raises(ResumeIntegrityError, match="gpu_layers"):
         run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=changed)
 
+    omitted_hash = dict(meta)
+    del omitted_hash["gguf_sha256"]
+    with pytest.raises(ResumeIntegrityError, match="gguf_sha256"):
+        run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=omitted_hash)
+
     with pytest.raises(ValueError, match="campos reservados"):
         run_eval(cfg, tmp_path / "bad_meta.jsonl", tasks=tasks, generate_fn=gen, extra_meta={"loops": 4})
 
@@ -586,3 +591,22 @@ def test_cli_restricted_metadata_parser_and_validation(tmp_path: Path) -> None:
     ])
     with pytest.raises(ValueError, match="64 caracteres"):
         cli._extra_meta_from_args(bad_hash)
+
+
+def test_legacy_manual_jsonl_without_source_fields_can_resume_as_manual_cli(tmp_path: Path) -> None:
+    tasks = [
+        {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},
+    ]
+    out_path = tmp_path / "legacy.jsonl"
+    cfg = EvalConfig(benchmark="custom_v4", max_retries=0)
+    gen = lambda prompt, **kw: _fake_resp("```python\ndef f():\n    return 1\n```")
+
+    first = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen)
+    assert first["newly_evaluated"] == 1
+    manual_meta = {"loops_source": "manual_cli", "kv_mode_source": "manual_cli"}
+    resumed = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=manual_meta)
+    assert resumed["resumed"] == 1 and resumed["newly_evaluated"] == 0
+
+    matrix_meta = {"loops_source": "matrix_server", "kv_mode_source": "matrix_server"}
+    with pytest.raises(ResumeIntegrityError, match="loops_source"):
+        run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=matrix_meta)
