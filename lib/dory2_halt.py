@@ -25,6 +25,7 @@ DORY2_N_REC = 24
 DORY2_N_OUT = 14
 DORY2_VALID_LOOPS = (1, 2, 3, 4)
 VALID_COST_MODELS = ("loop_delta", "probe_wasted")
+VALID_SUPERVISIONS = ("argmax", "gain")
 
 
 def effective_layers(loops: int) -> int:
@@ -78,6 +79,7 @@ class HaltHead:
     k_high: int = 2
     threshold: float = 0.5
     train_pos_rate: float = 0.5
+    supervision: str = "argmax"
 
     def predict_proba(self, features: np.ndarray) -> np.ndarray:
         x = np.asarray(features, dtype=np.float64)
@@ -97,8 +99,24 @@ class HaltHead:
         return cls(**json.loads(Path(path).read_text(encoding="utf-8")))
 
 
-def _valid_label(value: Any) -> bool:
+def _valid_binary(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and value in (0, 1)
+
+
+def _validate_supervision(supervision: str) -> None:
+    if supervision not in VALID_SUPERVISIONS:
+        raise ValueError(f"Unknown supervision={supervision!r}; expected {VALID_SUPERVISIONS}")
+
+
+def gain_halt_label(record: Mapping[str, Any]) -> int:
+    """TaH2 gain target: 0 when scaling fixes a shallow error, otherwise 1 (safe to halt)."""
+    if "correct_low" not in record or "correct_high" not in record:
+        raise ValueError("gain supervision requires correct_low and correct_high")
+    low = record["correct_low"]
+    high = record["correct_high"]
+    if not _valid_binary(low) or not _valid_binary(high):
+        raise ValueError("correct_low and correct_high must be 0 or 1")
+    return 0 if int(low) == 0 and int(high) == 1 else 1
 
 
 def _validate_feature_vector(value: Any, *, where: str) -> list[float]:
@@ -109,7 +127,8 @@ def _validate_feature_vector(value: Any, *, where: str) -> list[float]:
     return [float(v) for v in value]
 
 
-def load_traces_jsonl(path: str | Path) -> list[dict[str, Any]]:
+def load_traces_jsonl(path: str | Path, *, supervision: str = "argmax") -> list[dict[str, Any]]:
+    _validate_supervision(supervision)
     rows: list[dict[str, Any]] = []
     feature_dim: int | None = None
     with Path(path).open("r", encoding="utf-8") as fh:
@@ -119,19 +138,30 @@ def load_traces_jsonl(path: str | Path) -> list[dict[str, Any]]:
                 continue
             obj = json.loads(s)
             where = f"{path}:{line_no}"
-            if "task_id" not in obj or "features" not in obj or "label" not in obj:
-                raise ValueError(f"{where}: require task_id, features, label")
+            required = ("task_id", "features", "label") if supervision == "argmax" else ("task_id", "features")
+            if any(k not in obj for k in required):
+                raise ValueError(f"{where}: require {', '.join(required)}")
             if obj["task_id"] is None or str(obj["task_id"]) == "":
                 raise ValueError(f"{where}: task_id must be non-empty")
-            if not _valid_label(obj["label"]):
-                raise ValueError(f"{where}: label must be 0 or 1")
+            if "label" in obj:
+                if not _valid_binary(obj["label"]):
+                    raise ValueError(f"{where}: label must be 0 or 1")
+                obj["label"] = int(obj["label"])
+            elif supervision == "argmax":
+                raise ValueError(f"{where}: require task_id, features, label")
+            for key in ("correct_low", "correct_high"):
+                if key in obj:
+                    if not _valid_binary(obj[key]):
+                        raise ValueError(f"{where}: {key} must be 0 or 1")
+                    obj[key] = int(obj[key])
+                elif supervision == "gain":
+                    raise ValueError(f"{where}: gain supervision requires correct_low and correct_high")
             features = _validate_feature_vector(obj["features"], where=where)
             if feature_dim is None:
                 feature_dim = len(features)
             elif len(features) != feature_dim:
                 raise ValueError(f"{where}: inconsistent feature dimension")
             obj["features"] = features
-            obj["label"] = int(obj["label"])
             rows.append(obj)
     return rows
 
@@ -173,7 +203,8 @@ def split_by_task(
     }
 
 
-def _to_xy(records: Sequence[Mapping[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
+def _to_xy(records: Sequence[Mapping[str, Any]], *, supervision: str = "argmax") -> tuple[np.ndarray, np.ndarray]:
+    _validate_supervision(supervision)
     if not records:
         raise ValueError("Empty record split")
     try:
@@ -184,9 +215,12 @@ def _to_xy(records: Sequence[Mapping[str, Any]]) -> tuple[np.ndarray, np.ndarray
         raise ValueError(f"Expected 2D non-empty feature matrix, got shape {x.shape}")
     if not np.all(np.isfinite(x)):
         raise ValueError("Features must be finite numbers")
-    labels = [r["label"] for r in records]
-    if any(not _valid_label(v) for v in labels):
-        raise ValueError("Labels must be 0 or 1")
+    if supervision == "gain":
+        labels = [gain_halt_label(r) for r in records]
+    else:
+        labels = [r.get("label") for r in records]
+        if any(not _valid_binary(v) for v in labels):
+            raise ValueError("Labels must be 0 or 1")
     y = np.asarray(labels, dtype=np.float64)
     return x, y
 
@@ -199,9 +233,11 @@ def fit_halt_head(
     lr: float = 0.2,
     l2: float = 1e-2,
     epochs: int = 300,
+    supervision: str = "argmax",
 ) -> HaltHead:
     """Fit L2-regularized logistic halting head on CPU using train split only."""
-    x, y = _to_xy(train_records)
+    _validate_supervision(supervision)
+    x, y = _to_xy(train_records, supervision=supervision)
     mu = x.mean(axis=0)
     sd = x.std(axis=0)
     sd = np.where(sd < 1e-8, 1.0, sd)
@@ -225,6 +261,7 @@ def fit_halt_head(
         k_high=k_high,
         threshold=0.5,
         train_pos_rate=float(y.mean()),
+        supervision=supervision,
     )
 
 
@@ -320,7 +357,7 @@ def select_threshold(
     cost_model: str = "loop_delta",
 ) -> float:
     """Pick threshold on ``val`` maximizing theoretical layer savings under ``min_agreement``."""
-    x, y = _to_xy(val_records)
+    x, y = _to_xy(val_records, supervision=head.supervision)
     probs = head.predict_proba(x).tolist()
     sweep = threshold_sweep(
         probs, y.astype(int).tolist(), k_low=head.k_low, k_high=head.k_high, cost_model=cost_model, n_thresholds=101
@@ -337,7 +374,7 @@ def evaluate_head(
     cost_model: str = "loop_delta",
 ) -> dict[str, Any]:
     """Offline evaluation of ``head`` vs constant-prior control on ``records``."""
-    x, y_f = _to_xy(records)
+    x, y_f = _to_xy(records, supervision=head.supervision)
     y = y_f.astype(int).tolist()
     probs = head.predict_proba(x).tolist()
     prior_probs = [head.train_pos_rate] * len(y)
@@ -347,6 +384,28 @@ def evaluate_head(
     prec = (sum(y[i] for i in exited) / float(len(exited))) if exited else None
     agree = 1.0 if not exited else (1.0 - exit_rate) + exit_rate * float(prec)
     sweep = threshold_sweep(probs, y, k_low=head.k_low, k_high=head.k_high, cost_model=cost_model)
+
+    correctness_metrics: dict[str, Any] = {}
+    if all("correct_low" in r and "correct_high" in r for r in records):
+        raw_correctness = [r["correct_low"] for r in records] + [r["correct_high"] for r in records]
+        if any(not _valid_binary(v) for v in raw_correctness):
+            raise ValueError("correct_low and correct_high must be 0 or 1")
+        lows = [int(r["correct_low"]) for r in records]
+        highs = [int(r["correct_high"]) for r in records]
+        halt_correct = [lows[i] if probs[i] >= head.threshold else highs[i] for i in range(len(y))]
+        gain_cases = [i for i in range(len(y)) if lows[i] == 0 and highs[i] == 1]
+        captured = [i for i in gain_cases if probs[i] < head.threshold]
+        accuracy_low = sum(lows) / float(len(lows))
+        accuracy_high = sum(highs) / float(len(highs))
+        halt_accuracy = sum(halt_correct) / float(len(halt_correct))
+        correctness_metrics = {
+            "accuracy_low": accuracy_low,
+            "accuracy_high": accuracy_high,
+            "halt_accuracy": halt_accuracy,
+            "accuracy_delta_vs_low": halt_accuracy - accuracy_low,
+            "accuracy_delta_vs_high": halt_accuracy - accuracy_high,
+            "gain_capture_rate": (len(captured) / float(len(gain_cases))) if gain_cases else None,
+        }
 
     return {
         "n_tokens": len(y),
@@ -373,6 +432,7 @@ def evaluate_head(
             "layer_savings_probe_wasted": layer_savings_vs_high(exit_rate, head.k_low, head.k_high, "probe_wasted"),
         },
         "sweep": sweep,
+        **correctness_metrics,
     }
 
 
@@ -382,9 +442,11 @@ def make_synthetic_traces(
     tokens_per_task: int = 16,
     dim: int = 8,
     seed: int = 0,
+    include_correctness: bool = False,
 ) -> list[dict[str, Any]]:
     """Generate deterministic synthetic per-token post-output traces for CPU demos/tests."""
     rng = np.random.default_rng(seed)
+    correctness_rng = np.random.default_rng(seed + 1_000_003)
     true_w = rng.normal(0.0, 1.0, size=dim)
     rows: list[dict[str, Any]] = []
     for t in range(n_tasks):
@@ -394,12 +456,15 @@ def make_synthetic_traces(
             logit = float(feat @ true_w) + task_bias + float(rng.normal(0.0, 0.5))
             prob = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, logit))))
             label = int(rng.random() < prob)
-            rows.append(
-                {
-                    "task_id": f"synth_task_{t:03d}",
-                    "token_idx": tok,
-                    "features": [round(float(v), 5) for v in feat],
-                    "label": label,
-                }
-            )
+            row = {
+                "task_id": f"synth_task_{t:03d}",
+                "token_idx": tok,
+                "features": [round(float(v), 5) for v in feat],
+                "label": label,
+            }
+            if include_correctness:
+                correct_high = int(correctness_rng.random() < min(0.95, max(0.05, prob)))
+                row["correct_low"] = int(correct_high and correctness_rng.random() < 0.72)
+                row["correct_high"] = correct_high
+            rows.append(row)
     return rows
