@@ -143,6 +143,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "eval": evaluate_head(eval_split, head, cost_model=args.cost_model),
         }
 
+    payload["synthetic"] = args.mode == "demo"
+    payload["pilot_only"] = True
+
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

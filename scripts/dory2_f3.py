@@ -59,6 +59,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         drop_empty_cot=args.drop_empty_cot,
         min_candidate_freq=args.min_candidate_freq,
         top_k_candidates=args.top_k_candidates,
+        synthetic=args.demo,
+        pilot_only=True,
     )
     audit = build_f3_corpus(
         in_path=in_path,
@@ -68,6 +70,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if not args.quiet:
         summary = {
+            "synthetic": args.demo,
+            "pilot_only": True,
             "tokenizer_mode": audit["tokenizer"]["mode"],
             "paired_examples": audit["counts"]["paired_examples"],
             "paired_control_verified": audit["paired_control_verified"],

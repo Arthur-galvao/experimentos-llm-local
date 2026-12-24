@@ -136,6 +136,7 @@ def test_cli_demo_fixture_and_sft_jsonl(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(demo_out.read_text(encoding="utf-8"))
     assert payload["weights_modified"] is False
+    assert payload["synthetic"] is True and payload["pilot_only"] is True
     assert len(payload["plans"]) == 2
     assert all(p["restricted_logit_parity"]["passed"] for p in payload["plans"])
     assert (tok_dir / "k290" / "tokenizer.json").is_file()

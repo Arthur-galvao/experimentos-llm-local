@@ -93,9 +93,12 @@ def run_demo(args: argparse.Namespace, *, base_generate_fn: Any = None) -> dict[
     for arm in ARMS:
         fcfg = FathomConfig(arm=arm, plan_max_tokens=args.plan_max_tokens)
         gen = make_generate_fn(fcfg, base_generate_fn=base_generate_fn or demo_generate)
-        rows[arm] = run_eval(_eval_config(args, arm), root / f"{arm}.jsonl", tasks=demo_tasks(), generate_fn=gen, extra_meta=_extra_meta(fcfg))
+        demo_meta = {**_extra_meta(fcfg), "synthetic": True, "pilot_only": True}
+        rows[arm] = run_eval(_eval_config(args, arm), root / f"{arm}.jsonl", tasks=demo_tasks(), generate_fn=gen, extra_meta=demo_meta)
     summary = {
         "mode": "demo_synthetic_cpu_doubles",
+        "synthetic": True,
+        "pilot_only": True,
         "warning": "Doubles determinísticos validam integração/contabilização; não são evidência de ganho do modelo real.",
         "output_dir": str(root),
         "arms": {arm: {"pass_rate": r["pass_rate"], "total_prompt_tokens": r["total_prompt_tokens"],

@@ -125,8 +125,11 @@ def test_cli_demo_runs_on_cpu(tmp_path: Path) -> None:
     )
     summary = json.loads(proc.stdout)
     assert summary["paired_examples"] == 3
+    assert summary["synthetic"] is True and summary["pilot_only"] is True
     assert summary["paired_control_verified"] is True
     assert summary["savings_pct"] > 0.0
     assert (out_dir / "f3_train.jsonl").is_file()
     assert (out_dir / "control_train.jsonl").is_file()
     assert (out_dir / "audit.json").is_file()
+    audit_payload = json.loads((out_dir / "audit.json").read_text(encoding="utf-8"))
+    assert audit_payload["synthetic"] is True and audit_payload["pilot_only"] is True

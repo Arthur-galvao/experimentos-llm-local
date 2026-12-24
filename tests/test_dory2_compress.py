@@ -186,3 +186,7 @@ def test_jsonl_empty_reasoning_skip_strict_and_single_seed_validation(tmp_path: 
 
     rep = cli.run_cli(["--input", str(inp), "--seeds", "19", "--ratios", "1:1,2:1"])
     assert rep["seeds"] == [19] and rep["seed"] == 19 and rep["skipped_empty"] == 1
+    assert rep["synthetic"] is False and rep["pilot_only"] is True
+
+    synthetic_rep = cli.run_cli(["--lengths", "8", "--ratios", "1:1"])
+    assert synthetic_rep["synthetic"] is True and synthetic_rep["pilot_only"] is True

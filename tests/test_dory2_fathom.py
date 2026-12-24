@@ -243,10 +243,27 @@ def test_cli_demo_subprocess_exit_zero() -> None:
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["mode"] == "demo_synthetic_cpu_doubles"
+    assert payload["synthetic"] is True
+    assert payload["pilot_only"] is True
     assert set(payload["arms"]) == set(ARMS)
     assert all(v["pass_rate"] == 1.0 for v in payload["arms"].values())
     assert payload["arms"]["fathom_plan_k2"]["total_completion_tokens"] < payload["arms"]["baseline_k2"]["total_completion_tokens"]
     assert "não são evidência" in payload["warning"]
+
+
+def test_demo_records_carry_synthetic_and_pilot_only_top_level(tmp_path: Path) -> None:
+    args = cli.build_parser().parse_args(["--demo", "--output", str(tmp_path)])
+    summary = cli.run_demo(args)
+    root = Path(summary["output_dir"])
+    rows = [
+        json.loads(line)
+        for path in root.glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert rows
+    assert all(row["synthetic"] is True for row in rows)
+    assert all(row["pilot_only"] is True for row in rows)
 
 
 def test_cli_standard_mode_with_injected_double(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

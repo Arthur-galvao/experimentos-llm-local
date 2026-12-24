@@ -56,6 +56,8 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
     report: dict = {
         "mode": args.mode,
         "source": args.states or "synthetic_demo",
+        "synthetic": args.states is None,
+        "pilot_only": True,
         "dory2_ref_hidden_size": DORY2_4B.hidden_size,
         "conditional_gate": "F4/F6 only enter after F1-F3 saturate",
     }

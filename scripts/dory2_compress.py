@@ -108,7 +108,8 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
         source = "synthetic_deterministic_cpu"
     report = evaluate_samples(samples, fractions, seed=active_seed, loops=args.loops)
     report.update({
-        "source": source, "seed": active_seed, "seeds": used_seeds, "lengths": lengths,
+        "source": source, "synthetic": not args.input, "pilot_only": True,
+        "seed": active_seed, "seeds": used_seeds, "lengths": lengths,
         "redundancies": redundancies, "ratios_requested": args.ratios,
         "skipped_empty": load_stats["skipped_empty"], "strict_empty": args.strict_empty,
     })
