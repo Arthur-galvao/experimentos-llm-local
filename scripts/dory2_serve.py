@@ -147,6 +147,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Backend GPU do llama.cpp: cuda (padrao, preservado) ou vulkan (explicito, experimental).",
     )
     llama_grp.add_argument(
+        "--server",
+        default=None,
+        help=(
+            "Executável llama-server customizado (ex.: llama-server.exe precompilado no Windows); "
+            "padrao: binário do build configurado."
+        ),
+    )
+    llama_grp.add_argument(
         "--model-path",
         default=f"./{MODEL_GGUF_FILE}",
         help=f"Caminho local do arquivo GGUF BF16 (padrao: ./{MODEL_GGUF_FILE}).",
@@ -277,6 +285,7 @@ def main(
                 llama_dir=args.llama_dir,
                 build_dir=build_dir,
                 llama_gpu_backend=args.llama_gpu_backend,
+                server=args.server,
                 model_path=args.model_path,
                 n_gpu_layers=args.n_gpu_layers,
                 parallel=args.parallel,

@@ -8,6 +8,11 @@ Suporta os backends vLLM e llama.cpp usados no setup local do model card da NVID
   e self-speculative decoding (loop_draft).
 
 Nao baixa pesos, nao assume AutoModel HF, nao usa nGPT legado e nao inclui cliente HTTP.
+
+Os comandos de build do fork sao gerados para Linux/WSL (Bash/CMake). Windows nativo
+nao e um caminho de build validado aqui: use WSL2 ou informe um `server`
+`llama-server.exe` precompilado que incorpore o suporte draft Dory2. Binarios upstream
+sem esse patch nao servem como caminho Dory2.
 """
 
 from __future__ import annotations
@@ -69,6 +74,28 @@ DEFAULT_CTX_8GB = {"llama": 4096, "vllm": 8192}
 DEFAULT_LLAMA_NGL_8GB = 28
 
 _CUDA_ARCH_RE = re.compile(r"^[0-9]{2,3}(;[0-9]{2,3})*$")
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
+def _executable_path(path: str) -> str:
+    """Acrescenta `.exe` em Windows quando o executável não tem extensão."""
+    if _is_windows() and not Path(path).suffix:
+        return f"{path}.exe"
+    return path
+
+
+def _shared_library_env(bin_dir: str) -> dict[str, str]:
+    """`LD_LIBRARY_PATH` só existe no contrato POSIX usado pelo build Linux/WSL."""
+    if _is_posix():
+        return {"LD_LIBRARY_PATH": bin_dir}
+    return {}
 
 
 def get_pins() -> dict[str, Any]:
@@ -174,6 +201,7 @@ class ServeConfig:
     llama_dir: str = "./llama.cpp-dory"
     build_dir: str = "build-cuda"
     llama_gpu_backend: str = "cuda"
+    server: str | None = None
     model_path: str = f"./{MODEL_GGUF_FILE}"
     n_gpu_layers: int = DEFAULT_LLAMA_NGL_8GB
     parallel: int = 1
@@ -297,6 +325,8 @@ def validate_serve_config(cfg: ServeConfig) -> None:
             raise ValueError(
                 "loop_draft nao e suportado no backend 'llama'; use --backend vllm."
             )
+        if cfg.server is not None and not cfg.server.strip():
+            raise ValueError("server nao pode ser vazio no backend 'llama'")
         if not cfg.model_path or not cfg.model_path.strip():
             raise ValueError("model_path nao pode ser vazio no backend 'llama'")
         if not _is_strict_int(cfg.n_gpu_layers) or not (0 <= cfg.n_gpu_layers <= 999):
@@ -378,6 +408,12 @@ def collect_hardware_warnings(cfg: ServeConfig) -> list[str]:
     ctx_size = cfg.resolved_ctx_size()
 
     if cfg.backend == "llama":
+        if _is_windows():
+            warnings.append(
+                "Windows nativo: o build do fork gerado aqui e Linux/WSL; use WSL2 ou "
+                "server apontando para llama-server.exe precompilado com o patch Dory2. "
+                "Binarios upstream sem o PR draft nao sao caminho Dory2 validado."
+            )
         if cfg.n_gpu_layers > 40:
             warnings.append(
                 f"n_gpu_layers={cfg.n_gpu_layers} pode exceder 8 GB de VRAM com GGUF BF16 (~8 GB totais); "
@@ -452,7 +488,7 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
             build_argv.append(str(cfg.parallel_jobs))
 
         bin_dir = str(Path(cfg.build_dir) / "bin")
-        server_bin = str(Path(".") / cfg.build_dir / "bin" / "llama-server")
+        server_bin = str(Path(".") / cfg.build_dir / "bin" / _executable_path("llama-server"))
         return [
             CommandSpec(
                 argv=[
@@ -463,7 +499,11 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
                     LLAMA_CPP_REPO,
                     cfg.llama_dir,
                 ],
-                description="Clonar fork shan18/llama.cpp com suporte draft a Dory2.0",
+                description=(
+                    "Clonar fork shan18/llama.cpp com suporte draft a Dory2.0 "
+                    "(build gerado para Linux/WSL; Windows nativo requer WSL2 ou "
+                    "llama-server.exe precompilado compatível com o patch)"
+                ),
             ),
             CommandSpec(
                 argv=["git", "checkout", "--detach", LLAMA_CPP_COMMIT],
@@ -483,7 +523,7 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
             ),
             CommandSpec(
                 argv=[server_bin, "--list-devices"],
-                env={"LD_LIBRARY_PATH": bin_dir},
+                env=_shared_library_env(bin_dir),
                 cwd=cfg.llama_dir,
                 description=f"Verificar deteccao de dispositivos {gpu_backend.upper()} pelo llama-server",
             ),
@@ -515,8 +555,12 @@ def build_serve_command(cfg: ServeConfig) -> CommandSpec:
     ctx_size = cfg.resolved_ctx_size()
 
     if cfg.backend == "llama":
-        bin_dir = str(Path(cfg.llama_dir) / cfg.build_dir / "bin")
-        server_bin = str(Path(bin_dir) / "llama-server")
+        if cfg.server:
+            server_bin = _executable_path(cfg.server)
+            bin_dir = os.path.dirname(server_bin) or None
+        else:
+            bin_dir = str(Path(cfg.llama_dir) / cfg.build_dir / "bin")
+            server_bin = str(Path(bin_dir) / _executable_path("llama-server"))
         override_kv = (
             f"dory2.num_loops=int:{cfg.loops},"
             f"dory2.recurrent_kv_cache_mode=str:{cfg.kv_mode}"
@@ -566,7 +610,7 @@ def build_serve_command(cfg: ServeConfig) -> CommandSpec:
         ]
         return CommandSpec(
             argv=argv,
-            env={"LD_LIBRARY_PATH": bin_dir},
+            env=_shared_library_env(bin_dir) if bin_dir else {},
             description=(
                 f"Subir llama-server {cfg.llama_gpu_backend.upper()} Dory2.0 "
                 f"(alias={cfg.alias}, K={cfg.loops}, kv={cfg.kv_mode}, "
@@ -662,8 +706,8 @@ def execute_commands(
         merged_env = dict(env_source)
         for key, val in spec.env.items():
             if key == "LD_LIBRARY_PATH" and merged_env.get("LD_LIBRARY_PATH"):
-                if val not in merged_env["LD_LIBRARY_PATH"].split(":"):
-                    merged_env[key] = f"{val}:{merged_env['LD_LIBRARY_PATH']}"
+                if val not in merged_env["LD_LIBRARY_PATH"].split(os.pathsep):
+                    merged_env[key] = f"{val}{os.pathsep}{merged_env['LD_LIBRARY_PATH']}"
             else:
                 merged_env[key] = val
         result = runner(spec.argv, cwd=spec.cwd, env=merged_env, check=False)
