@@ -1,0 +1,8 @@
+# Exemplo fictício de inventário da lan house para Dory 2.0 (sem dados privados)
+host,gpu_index,gpu_name,vram_total_gb,vram_free_gb,ram_gb,status,empirical_weight,compute_capability,driver_version,notes
+lan-pc-01,0,NVIDIA GeForce RTX 5060 Ti,16.0,15.1,32.0,online,48.0,12.0,575.51,bancada-A-blackwell-16gb
+lan-pc-02,0,NVIDIA GeForce RTX 5060 Ti,8.0,7.4,32.0,online,42.0,12.0,575.51,bancada-A-blackwell-8gb
+lan-pc-03,0,NVIDIA GeForce RTX 4060,8.0,7.3,32.0,online,28.0,8.9,560.35,bancada-B-ada-8gb
+lan-pc-04,0,NVIDIA GeForce RTX 4060,8.0,7.2,32.0,online,27.0,8.9,560.35,bancada-B-ada-8gb
+lan-pc-05,0,NVIDIA GeForce RTX 4060,8.0,3.1,32.0,online,26.0,8.9,560.35,vram-ocupada-outro-processo
+lan-pc-06,0,NVIDIA GeForce RTX 4060,8.0,7.5,32.0,offline,28.0,8.9,560.35,pc-desligado-manutencao
