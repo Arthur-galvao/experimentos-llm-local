@@ -304,7 +304,8 @@ def estimate_memory(
     4096 bytes FP16 por token (K+V), de modo que 4K tokens ocupam ~96 MiB.
     Estados GDP+Conv não crescem com o contexto, mas permanecem por loop.
     """
-    kv_slots = FULL_ATTENTION_SLOTS_LAST_LOOP if kv_mode == "last_loop" else PHYSICAL_LAYERS
+    # 6 camadas full_attention: 1 entrada + 3 recorrentes + 2 saída -> 6 em last_loop, 3 + 3*K em per_loop.
+    kv_slots = FULL_ATTENTION_SLOTS_LAST_LOOP if kv_mode == "last_loop" else 3 + 3 * loops
     kv_mib = kv_slots * KV_BYTES_PER_TOKEN_PER_SLOT_FP16 * ctx_size / 1024**2
     gdp_mib = virtual_gdp_layers(loops) * GDP_CONV_STATE_MIB_PER_LAYER_SEQ * parallel
     gpu_weight_mib = 0.0 if ngl == 0 else FIXED_GPU_RESIDENT_MIB + ngl * LAYER_OFFLOAD_MIB
