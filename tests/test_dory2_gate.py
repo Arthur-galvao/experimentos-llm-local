@@ -530,3 +530,18 @@ def test_custom_v4_full_fake_task_ids_do_not_count_as_canonical_coverage(tmp_pat
     assert bench["checks"]["coverage"] is True
     assert bench["checks"]["canonical_task_identity"] is False
     assert gate["verdict"] != "PROMOTE"
+
+
+
+def test_hyphenated_dry_run_marker_is_not_hidden_by_null_underscore_field(tmp_path: Path) -> None:
+    rows = _make_pair_rows(
+        "humaneval+", 2, cap=16000,
+        base_pass_n=2, cand_pass_n=2, base_tok=1000, cand_tok=400,
+    )
+    rows[0]["dry_run"] = None
+    rows[0]["dry-run"] = True
+    jsonl = _write_jsonl(tmp_path / "dry-run.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=20)
+    gate = evaluate_gate(report, policy=GatePolicy(required_benchmarks=("humaneval+",)), raw_rows=raw_rows)
+    assert gate["verdict"] == "REJECT"
+    assert gate["evidence"]["flag_counts"]["dry_run"] == 1

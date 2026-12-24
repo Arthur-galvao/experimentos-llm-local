@@ -226,7 +226,9 @@ def marker_is_true(value: Any) -> bool:
 
 def evidence_markers_from_row(row: dict[str, Any]) -> dict[str, bool]:
     """Return the non-promotable evidence markers present in a raw JSONL row."""
-    dry_run = row.get("dry_run", row.get("dry-run"))
+    dry_run = row.get("dry_run")
+    if dry_run is None:
+        dry_run = row.get("dry-run")
     return {
         "synthetic": marker_is_true(row.get("synthetic")),
         "pilot_only": marker_is_true(row.get("pilot_only")),
