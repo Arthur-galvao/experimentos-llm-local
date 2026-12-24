@@ -10,7 +10,9 @@ Pipeline de SFT com LoRA para **`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`** 
 - **Revisão fixada:** `revision` é passado explicitamente tanto para `AutoTokenizer.from_pretrained` quanto para `NeMoAutoModelForCausalLM.from_pretrained`.
 - **4-bit não suportado:** confirmado em `nemo_automodel/_transformers/model_init.py` — passar `BitsAndBytesConfig` desativa o loader customizado de `Dory2ForCausalLM` e cai no HF `AutoModel`, que falha. `--quantization 4bit` é rejeitado explicitamente.
 
-## 2. Limites reais de 8 GB VRAM (RTX 4060 / 5060 Ti 8GB + 32 GB RAM)
+## 2. Limites reais de 8 GB VRAM (RTX 4060 32 GB RAM / RTX 5060 Ti 24 GB RAM)
+
+> Para o caminho operacional atual em 1 GPU de 8 GB (SFT **suffix-only LoRA** em 2 fases), veja [`suffix.md`](suffix.md). Para a análise aprofundada de treino completo (`layers[0:52]`: QLoRA NF4, FSDP2 CPU offload single-rank/multi-PC e RL desacoplado), veja [`8gb-training.md`](8gb-training.md).
 
 - Os pesos BF16 em `model.safetensors.index.json` somam **7.67 GiB** (8,232,405,632 bytes) sozinhos.
 - No carregamento single-GPU (`NeMoAutoModelForCausalLM.from_pretrained`), o modelo inteiro é materializado em `cuda:0` na inicialização — **não cabe em 1 GPU de 8 GB VRAM** (~7.3–7.5 GiB utilizáveis). Por isso `load_real_dory2_model_and_tokenizer` executa preflight de VRAM e recusa iniciar antes do OOM.

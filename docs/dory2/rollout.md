@@ -8,6 +8,7 @@ Módulo para coletar rollouts de treino verificados em sandbox sobre problemas T
 - Referência verificada: README e `config.json` no commit `d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be` (`loop_conditioning_max_loops: 4`, amostragem recomendada `temperature=1.0`, `top_p=0.95`, KV cache recorrente `per_loop` ou `last_loop`).
 - Em GPUs de 8 GB VRAM, prefira `--kv-mode last_loop` (mantém a memória do KV cache no tamanho de 1 loop) e `--loops 2` como ponto de partida recomendado pela NVIDIA.
 - A geração usa **import tardio** de `lib.dory2_client.generate(...)` (implementado por outra frente), falando com o servidor local OpenAI-compatível (`llama-server --alias dory` na porta `8080` ou `vllm serve`).
+- Para o contrato de transição em RL/RFT desacoplado na LAN (`rollouts → política geradora → old_logprobs → update`, não-equivalência GGUF/NVFP4 ↔ BF16 e versionamento de política), veja [`8gb.md`](8gb.md) §7 e [`8gb-training.md`](8gb-training.md) §7.3.
 
 ## Uso da CLI
 

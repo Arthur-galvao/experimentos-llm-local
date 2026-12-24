@@ -157,9 +157,9 @@ return self.norm_f(h), ...
    - Usar **`compute_logits=False`** (já existe em `model.py:514,535`) + **cross-entropy em chunks FP32** (implementada por `torch.autograd.Function` em `lib/dory2_suffix.py`), eliminando o pico de `512 MiB–1,0 GiB` do tensor `[B, T, 131072]` em FP32.
    - Com `checkpoint_group_size=1` nas 14 camadas de saída e `micro_batch_size=1`, o pico estimado em VRAM fica em **~3,8–4,8 GiB** (`T=1024–2048`), com **zero tráfego PCIe de pesos por passo** e RSS compatível com **24 GB RAM** (`rtx5060ti-24gb`) e **32 GB RAM** (`rtx4060-32gb`).
 
-3. **Sinergia direta com Dr. GRPO Offline (`lib/dory2_grpo.py`):**
-   - Como `state` depende apenas do prefixo congelado, **o mesmo `state` em cache serve simultaneamente para `pi_ref`, `pi_old` (se `old_logprobs: null`) e múltiplas épocas internas de `pi_theta`** via `suffix_logprobs_interface` em `lib/dory2_suffix.py` (ver `docs/dory2/suffix.md`). O custo do prefixo é pago **1 única vez** por lote de rollouts.
-   - Para exportar/servir o modelo treinado, basta fundir os adaptadores LoRA nos pesos BF16 originais de `layers[38:52]` (checkpoint 100% compatível com o formato Dory2 padrão).
+3. **Sinergia direta com Dr. GRPO Offline (`lib/dory2_grpo.py` — desenho pendente para Gate G3):**
+   - Como `state` depende apenas do prefixo congelado, **o mesmo `state` em cache (`dory2.suffix-cache.v2`) só pode ser reutilizado entre `pi_ref`, `pi_old` e múltiplas épocas internas de `pi_theta` quando todas essas políticas compartilham exatamente o mesmo prefixo congelado (`0:38`) e o mesmo `cache_identity_sha256`**. Qualquer adaptação no prefixo (`0:38`) invalida o cache e proíbe compartilhamento entre políticas com prefixos diferentes.
+   - Para exportar/servir o modelo treinado, é necessário fundir os adaptadores LoRA nos pesos BF16 originais de `layers[38:52]` (ou implementar recarga de LoRA no backend de serving, hoje ausente no fork vLLM e não verificada no fork `llama.cpp`; ver [`8gb-training.md`](8gb-training.md) §7.3).
 
 **Limitação explícita da Opção A:** não modifica representações internas do bloco recorrente (`layers[14:37]`), `loop_seam` nem `state_update`. É excelente para formatação `<think>...</think>`, calibração de saída, destilação de resposta e RL/GRPO de política/concisão; se o objetivo científico exigir alterar a dinâmica recorrente entre loops, evoluir para a Opção B.
 
@@ -170,10 +170,10 @@ Quando for necessário adaptar também `layers[14:37]` (bloco recorrente) em **1
 - Patch mínimo: instanciar `Dory2ForCausalLM` em `meta`/CPU com `backend.linear="torch"`, substituir lineares não-embedding/não-`lm_head` (e mantendo `a_proj`, `b_proj`, `loop_conditioner`, `loop_seam`, `state_update` em BF16) por `bitsandbytes.nn.Linear4bit(..., quant_type="nf4", compute_dtype=torch.bfloat16)` carregando shard por shard da RAM do host (24 GB ou 32 GB) para a GPU.
 - Orçamento estimado: `~1,50 GiB` (`embed_tokens` + `lm_head` BF16) + `~1,70 GiB` (lineares NF4 + aux BF16) = **~3,20 GiB** de pesos em VRAM + `checkpoint_group_size=1` + chunked CE (`compute_logits=False`) + `K=1..2` + `AdamW8bit` -> **~5,2–6,8 GiB** de pico estimado.
 
-### 5.3 Opção C — **LoRA BF16 + FSDP2 `CPUOffloadPolicy(pin_memory=True)`** (`[Disponível agora]` no NeMo, `[Depende de patch]` no `lib/dory2_train.py`)
+### 5.3 Opção C — **LoRA BF16 + FSDP2 `CPUOffloadPolicy(pin_memory=True)`** (`[Depende de patch]` — single-rank no Automodel e wiring em `lib/dory2_train.py`)
 
-- Não requer quantização, mas precisa inicializar `torch.distributed` (`WORLD_SIZE=1`) + `DeviceMesh` + `meta` init + `CPUOffloadPolicy(pin_memory=True)` **antes** da carga dos pesos e **remover `fsdp_root_layers: 14-37`** (exigido apenas quando `dp > 1` com `loop_schedule`, ver `parallelization.py`).
-- **Gargalo:** transfere ~7,7 GiB ida + volta pelo PCIe por passo (~1,2–2,5 s só de PCIe em Gen4 x8 por micro-step) e exige **~14–18 GiB de RAM host** (apertado em **24 GB** na 5060 Ti; preferir **4060 32 GB RAM** se adotado). Útil como fallback sem quantização para validar gradientes no bloco recorrente, mas muito mais lento que Opção A (sufixo) e Opção B (NF4).
+- Não requer quantização, mas o parallelizer upstream do NeMo AutoModel desativa `fully_shard` em `world_size=1` (`fsdp2_sharding_enabled` retorna `False`; ver [`8gb-training.md`](8gb-training.md) §3.2). Portanto, em 1 PC exige patch para forçar `fully_shard` single-rank (ou offload manual) com `meta` init + `CPUOffloadPolicy(pin_memory=True)` **antes** da carga dos pesos e **sem `fsdp_root_layers: 14-37`** (exigido apenas quando `dp > 1` com `loop_schedule`, ver `parallelization.py`).
+- **Gargalo:** transfere ~15,3–23,0 GiB H2D pelo PCIe por microbatch e exige **~9–12 GiB de RAM host pinada** em BF16 (~14–18 GiB com margem operacional/runtime — **apertado em 24 GB** na 5060 Ti e bloqueado no teto padrão de 50% do WSL2 sem `.wslconfig`; preferir **4060 32 GB RAM** se adotado). Útil como fallback sem quantização para validar gradientes no bloco recorrente, mas muito mais lento que Opção A (sufixo) e Opção B (NF4).
 
 ### 5.4 Pontos de extensão no repositório
 
@@ -208,9 +208,9 @@ Quando for necessário adaptar também `layers[14:37]` (bloco recorrente) em **1
 
 ---
 
-## 7. Rota Incremental, Gates Medíveis e Medição Local de Viabilidade
+## 7. Rota Incremental, Gates Medíveis e Contrato `produz → feedback → melhora`
 
-Comandos compatíveis com o repositório atual (execução real fica a cargo da equipe local nas máquinas da lan house):
+**Comandos reais disponíveis na `main`** (execução real fica a cargo da equipe local nas máquinas da lan house; nenhum destes comandos executa G3/GRPO completo automaticamente):
 
 ```bash
 # Triagem analítica offline de VRAM/RAM (ver docs/dory2/budget.md)
@@ -240,6 +240,17 @@ python -m scripts.dory2_matrix \
   --max-tokens 2048 --output results/dory2_matrix --run
 ```
 
+> **Escopo real vs. G3 pendente:** os comandos acima cobrem triagem (`dory2_budget`), fit `llama.cpp` (`dory2_fit`), coleta/verificação de rollouts (`dory2_rollout`), montagem de lotes GRPO (`dory2_grpo build-batch`) e SFT suffix-only (`dory2_suffix`). O **Gate G3 (loop completo Dr. GRPO offline sobre o modelo 4B + publicação/recarga de política em serving)** permanece como **desenho pendente** (`[Depende de patch]`), não como comando executável hoje.
+
+### Contrato de transição (`rollouts → política geradora → old_logprobs → update`)
+
+Para fechar o ciclo `produz → feedback → melhora` sem viés silencioso (detalhamento completo em [`8gb-training.md`](8gb-training.md) §7.3):
+
+1. **Identidade dos rollouts e não-equivalência GGUF/NVFP4 ↔ BF16:** cada linha de rollout deve registrar `policy_version`, hash do checkpoint/adapter gerador, `loops`, `kv_mode`, `seed` e backend (`llama.cpp` GGUF vs. `vLLM` NVFP4/BF16). **Não assumir equivalência numérica entre GGUF/NVFP4 de serving e BF16 de treino**: diferenças de quantização, packing e kernels alteram logits e logprobs por token.
+2. **Política geradora (`pi_behavior`) e `old_logprobs`:** `old_logprobs` devem vir do próprio backend gerador da versão `v` ou de uma passada explícita sobre o checkpoint exato `v` no mesmo formato (nunca inventados nem atribuídos a outra versão sem `weight_version_lag` explícito). Iniciar com `KL=0`; só ativar `KL>0` depois de medir o custo adicional de `ref_logprobs`.
+3. **Cache de prefixo e `update`:** o cache `dory2.suffix-cache.v2` só pode ser compartilhado entre `pi_ref`, `pi_old` e múltiplas épocas de `pi_theta` quando o **prefixo congelado (`0:38`) é bit-a-bit idêntico** (mesmo `cache_identity_sha256`). Políticas com prefixos diferentes exigem caches independentes.
+4. **Limites de escala na LAN:** não assumir escalabilidade linear em `N` PCs — o sharding de rollouts/evals escala a coleta por máquina, mas o treino sincronizado (FSDP2 em LAN 1 Gbps) sofre gargalo severo de rede e a transição `A_v -> A_{v+1}` exige drenar a fila, publicar artifact imutável (ou merge de pesos) e recarregar servidores antes de abrir nova rodada.
+
 ### Gates de aprovação
 
 | Gate | Escopo | Critério medível de aprovação | Medição local obrigatória |
@@ -247,9 +258,9 @@ python -m scripts.dory2_matrix \
 | **G0 — Inferência NVFP4 8 GB** | 1x RTX 4060 (`sm_89`, 32 GB RAM) e 1x RTX 5060 Ti (`sm_120`, 24 GB RAM) | Carrega `NVFP4` (`3,26 GiB`) 100% GPU sem OOM em `T=4096` e `T=16384`, `K=2`, `last_loop`; saída coerente `<think>...</think>` | `nvidia-smi` pico `< 7,2 GiB`, `tok/s` decode, `TTFT`, taxa de truncamento/vazio |
 | **G1 — Rollouts desacoplados na LAN** | 2–4 PCs via `dory2_fleet` + `dory2_rollout` | Coleta `G=4` seeds/tarefa em JSONL válido sem OOM em 100 tarefas | Throughput agregado (`rollouts/min`), 0 falhas de schema em `dory2_grpo build-batch` |
 | **G2 — Sufixo-Only LoRA (SFT) em 1x 8 GB** | `scripts.dory2_suffix` (`rtx5060ti-24gb` e `rtx4060-32gb`) | Fase A extrai `state` em `< 7,2 GiB` VRAM; Fase B roda 50 passos (`T=1024`, `K=2`, `r=16`, chunked CE) com `max_memory_allocated() < 6,0 GiB`, RSS `< 20 GiB` (5060 Ti) e loss decrescente | `metrics.jsonl` (`torch.cuda.max_memory_allocated()`, RSS máximo), `s/step`, paridade numérica `loss(chunked) == loss(full)` (`atol=1e-4`), tamanho do cache em SSD |
-| **G3 — Dr. GRPO Offline sobre Sufixo em 1x 8 GB** | `suffix_logprobs_interface` + `lib/dory2_grpo.py` | 1 iteração completa (`rollout -> build-batch -> state cache -> old_logprobs -> update -> merge -> eval`) cabe em `< 6,5 GiB` VRAM e `< 20 GiB` RAM | `pass@1` e `completion_tokens_per_pass` pareados via `scripts.dory2_report` (`len_alpha=0.1` vs `0.0`) |
+| **G3 — Dr. GRPO Offline sobre Sufixo em 1x 8 GB** *(desenho pendente — `[Depende de patch]`)* | `suffix_logprobs_interface` + `lib/dory2_grpo.py` + recarga/merge de política | 1 iteração completa (`rollout -> build-batch -> state cache -> old_logprobs -> update -> merge -> eval`) cabe em `< 6,5 GiB` VRAM e `< 20 GiB` RAM, respeitando o contrato de transição acima | `pass@1` e `completion_tokens_per_pass` pareados via `scripts.dory2_report` (`len_alpha=0.1` vs `0.0`) |
 | **G4 — Full-Model QLoRA NF4 (condicional)** | Patch Opção B (somente se G2/G3 saturarem por falta de adaptação em `14..37`) | 20 passos com `K=2`, `T=1024`, `checkpoint_group_size=1` em `< 7,2 GiB` VRAM sem NaN em GDP | Comparar ganho real em `val_loss`/`pass@1` vs. Opção A (Sufixo-LoRA) para justificar a complexidade |
 
 ---
 
-> **Nota de continuidade:** o detalhamento complementar de treino/pós-treino/RL (`docs/dory2/8gb-training.md`) será integrado assim que publicado pela frente paralela.
+> **Complemento de treino, pós-treino e RL:** veja a análise aprofundada de modelo completo (`layers[0:52]`), FSDP2 `CPUOffloadPolicy`, QLoRA NF4, NeMo RL e tráfego LAN 1 Gbps em [`docs/dory2/8gb-training.md`](8gb-training.md).
