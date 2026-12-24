@@ -1433,7 +1433,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                         break
                     opt.zero_grad(set_to_none=True)
                     update_loss = 0.0
-                    n_micros = len(group_micros)
+                    total_group_examples = sum(len(m) for m in group_micros)
                     for micro_items in group_micros:
                         batch_entries = [load_torch_cache_entry(cache_root, item) for item in micro_items]
                         batch = collate_suffix_cache_entries(batch_entries, torch_module=torch)
@@ -1445,14 +1445,15 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                         raw_loss = torch_chunked_cross_entropy(
                             hidden, suffix.lm_head.weight, labels, chunk_size=cfg.ce_chunk_size
                         )
-                        (raw_loss / n_micros).backward()
-                        update_loss += float(raw_loss.detach().cpu())
+                        weight = len(micro_items) / total_group_examples
+                        (raw_loss * weight).backward()
+                        update_loss += float(raw_loss.detach().cpu()) * weight
                         del batch_entries, batch, state, labels, mask, cond, hidden, raw_loss
                     torch.nn.utils.clip_grad_norm_([p for p in suffix.parameters() if p.requires_grad], cfg.max_grad_norm)
                     for group in opt.param_groups:
                         group["lr"] = cfg.lr * cosine_lr_multiplier(step, total_steps, cfg.warmup_steps, cfg.min_lr / cfg.lr)
                     opt.step()
-                    losses.append(update_loss / n_micros)
+                    losses.append(update_loss)
                     rec = {"step": step + 1, "loss": losses[-1], "memory": probe.result()}
                     with metrics_path.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(rec) + "\n")
