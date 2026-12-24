@@ -1,7 +1,7 @@
 # Dory2.0 — Protótipos CPU de Feedback Latente (F4 Coconut) e Alinhamento/Evolução Ortogonal (F6)
 
-**Status:** protótipo CPU (0 GPU / 0 pesos baixados), **condicional após F1–F3 saturarem**.  
-Módulos: `lib/dory2_latent.py`, `scripts/dory2_latent.py`, `tests/test_dory2_latent.py`.  
+**Status:** protótipo CPU (0 GPU / 0 pesos baixados), **condicional após F1–F3 saturarem**.
+Módulos: `lib/dory2_latent.py`, `scripts/dory2_latent.py`, `tests/test_dory2_latent.py`.
 Specs base reaproveitadas e adaptadas: `docs/f4/F4_SPHERICAL_COCONUT_SPEC.md` e `docs/f6_evolution/SPHERICAL_EVOLUTION_PLATONIC_SPEC.md`.
 
 ## 1. Adaptação explícita para a geometria Dory2.0 (sem nGPT)
