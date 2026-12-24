@@ -1322,14 +1322,16 @@ def run_bilingual_extension_experiment(
         max_token_bytes=max_token_bytes,
     )
     max_budget = max(clean_budgets)
-    selection_pt = cap_documents_by_chars(pt_split["validation"], max_selection_chars)
-    selection_en = cap_documents_by_chars(en_split["validation"], max_selection_chars)
+    greedy_selection_pt = cap_documents_by_chars(pt_split["validation"], max_selection_chars)
+    greedy_selection_en = cap_documents_by_chars(en_split["validation"], max_selection_chars)
+    validation_pt = list(pt_split["validation"])
+    validation_en = list(en_split["validation"])
     selections = {
         strategy: select_extension_sequence(
             base_tokenizer,
             candidates,
-            selection_pt,
-            selection_en,
+            greedy_selection_pt,
+            greedy_selection_en,
             strategy=strategy,
             max_budget=max_budget,
             en_regression_tolerance=en_regression_tolerance,
@@ -1348,7 +1350,7 @@ def run_bilingual_extension_experiment(
             if not tokens:
                 continue
             extended = ExtendedTokenizerAdapter(base_tokenizer, tokens)
-            metrics = _metric_pair_report(base_tokenizer, extended, selection_pt, selection_en)
+            metrics = _metric_pair_report(base_tokenizer, extended, validation_pt, validation_en)
             integrity = validate_extension_integrity(base_tokenizer, extended)
             pt_cmp = metrics["ptbr"]["comparison"]
             en_cmp = metrics["en"]["comparison"]
@@ -1558,7 +1560,8 @@ def run_bilingual_extension_experiment(
             "max_candidates": max_candidates,
         },
         "selection": {
-            "validation_characters": {"ptbr": sum(len(x) for x in selection_pt), "en": sum(len(x) for x in selection_en)},
+            "validation_characters": {"ptbr": sum(len(x) for x in validation_pt), "en": sum(len(x) for x in validation_en)},
+            "greedy_validation_characters": {"ptbr": sum(len(x) for x in greedy_selection_pt), "en": sum(len(x) for x in greedy_selection_en)},
             "max_selection_chars": max_selection_chars,
             "strategies": {
                 name: {

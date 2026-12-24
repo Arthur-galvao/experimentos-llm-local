@@ -94,7 +94,7 @@ Há duas estratégias comparadas:
 - `frequency`: ordena por frequência no discovery, mas mede a economia real ao inserir cada candidato;
 - `marginal`: reavalia greedy, a cada passo, a economia marginal real de tokens PT-BR em validation dentro de um pool contido.
 
-Ambas rejeitam candidato cuja inserção faça a regressão **cumulativa** de EN em validation exceder a tolerância (`0` por padrão) ou cujo ganho marginal PT-BR seja menor que o mínimo. A tolerância não é renovada a cada token: ela vale contra o baseline inalterado. Budgets são pequenos e explícitos (default `32,64,128`) porque cada token adicionado aumenta embedding/head e exige treino.
+`--max-selection-chars` limita somente a busca greedy, para conter custo. O gate de cada budget/finalista e a escolha do campeão usam a validation completa de PT-BR e EN antes do holdout, de modo que regressões tardias fora do recorte greedy não passem. Ambas rejeitam candidato cuja inserção faça a regressão **cumulativa** de EN exceder a tolerância (`0` por padrão) ou cujo ganho marginal PT-BR seja menor que o mínimo. A tolerância não é renovada a cada token: ela vale contra o baseline inalterado. Budgets são pequenos e explícitos (default `32,64,128`) porque cada token adicionado aumenta embedding/head e exige treino.
 
 ### Métricas
 
@@ -156,8 +156,9 @@ Parâmetros importantes:
 
 Interpretação dos campos principais do JSON:
 
-- `validation.entries[]`: comparação dos budgets/estratégias na validation;
+- `validation.entries[]`: comparação dos budgets/estratégias na validation completa;
 - `validation.winner`: campeão escolhido sem ver holdout;
+- `selection.greedy_validation_characters`: recorte usado apenas na busca greedy, contrastado com `validation_characters` completo;
 - `holdout.baseline_metrics`: controle inalterado em PT-BR e EN;
 - `holdout.entries[]`: braços pré-selecionados comparados em holdout;
 - `holdout.champion_gate_pass`: gate confirmatório;

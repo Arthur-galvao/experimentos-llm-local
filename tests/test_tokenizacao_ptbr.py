@@ -494,6 +494,59 @@ def test_bilingual_experiment_reports_holdout_pt_en_and_post_training_candidate(
     assert any("embeddings/saída incompatíveis" in reason for reason in incompatible_report["recommendation"]["blocked_reasons"])
 
 
+def test_validation_gate_uses_full_en_after_capped_greedy_selection() -> None:
+    class PhraseTokenizer(ByteTokenizerAdapter):
+        @property
+        def next_token_id(self) -> int:
+            return 301
+
+        def encode(self, text: str) -> list[int]:
+            ids: list[int] = []
+            parts = text.split("abcdef")
+            for idx, part in enumerate(parts):
+                ids.extend(super().encode(part))
+                if idx + 1 < len(parts):
+                    ids.append(300)
+            return ids
+
+        def decode(self, ids) -> str:
+            output: list[str] = []
+            buffer: list[int] = []
+            for token_id in ids:
+                if token_id == 300:
+                    if buffer:
+                        output.append(super().decode(buffer))
+                        buffer.clear()
+                    output.append("abcdef")
+                else:
+                    buffer.append(token_id)
+            if buffer:
+                output.append(super().decode(buffer))
+            return "".join(output)
+
+    filler = "filler " * 30
+    pt = [f"abcabcabcabc abcabcabcabc pt{idx}" for idx in range(9)]
+    en = [filler + "abcdef abcdef " + f"en{idx}" for idx in range(9)]
+    report = run_bilingual_extension_experiment(
+        pt,
+        en,
+        base_tokenizer=PhraseTokenizer(),
+        budgets=(1,),
+        candidate_min_frequency=3,
+        max_candidates=8,
+        marginal_pool_size=4,
+        max_token_bytes=3,
+        max_selection_chars=120,
+    )
+    assert report["selection"]["strategies"]["frequency"]["tokens"] == ["abc"]
+    assert report["selection"]["greedy_validation_characters"]["en"] == 120
+    assert report["selection"]["validation_characters"]["en"] > 120
+    assert report["validation"]["entries"]
+    assert all(not entry["validation_gate_pass"] for entry in report["validation"]["entries"])
+    assert all(entry["metrics"]["en"]["comparison"]["token_delta"] > 0 for entry in report["validation"]["entries"])
+    assert report["validation"]["winner"] is None
+
+
 def test_bilingual_experiment_conservatively_keeps_base_without_candidates() -> None:
     pt = [f"documento único {idx} com palavras variadas" for idx in range(8)]
     en = [f"unique document {idx} with varied words" for idx in range(8)]
