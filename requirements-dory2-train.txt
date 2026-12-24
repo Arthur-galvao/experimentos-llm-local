@@ -1,0 +1,18 @@
+# Dependencias dedicadas para fine-tuning SFT LoRA do Dory2.0-4B via NVIDIA NeMo AutoModel.
+# Verificado em NVIDIA-NeMo/Automodel @ 5ce6040c0b56a48999b97042c4f4cc0f5de63b41 (pyproject.toml).
+#
+# NOTAS IMPORTANTES:
+# 1. O dry-run em CPU e os testes pytest rodam em Python >= 3.10 apenas com pyyaml (+ pytest).
+# 2. O treino real em GPU com NeMo AutoModel exige Python >= 3.11 + CUDA + Linux.
+# 3. `flash-linear-attention` (fla) acelera o kernel Gated Delta Product (GDP) em CUDA BF16;
+#    sem `fla`, use `--backend-gdp torch` (loop de referencia FP32, bem mais lento).
+
+pyyaml>=6.0
+safetensors>=0.4.5
+torch>=2.10.0
+transformers==5.22.2
+torchao>=0.16.0
+datasets>=4.0.0
+torchdata>=0.11.0
+flash-linear-attention>=0.2.0
+nemo-automodel @ git+https://github.com/NVIDIA-NeMo/Automodel.git@5ce6040c0b56a48999b97042c4f4cc0f5de63b41
