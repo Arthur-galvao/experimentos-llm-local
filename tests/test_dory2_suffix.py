@@ -21,6 +21,7 @@ from lib.dory2_suffix import (
     build_cache_identity,
     build_dry_run_plan,
     encode_suffix_dataset,
+    estimate_chunked_ce_memory_bytes,
     estimate_suffix_lora_params,
     is_suffix_checkpoint_key,
     load_prefix_cache_npz,
@@ -30,7 +31,9 @@ from lib.dory2_suffix import (
     restore_numpy_lora_adapter,
     run_two_phase_pipeline,
     save_numpy_lora_adapter,
+    suffix_logprobs_interface,
     suffix_preflight,
+    torch_chunked_cross_entropy,
     write_prefix_cache_npz,
 )
 from lib.dory2_train import (
@@ -146,6 +149,138 @@ def test_assistant_only_mask_shift_and_padding_contract() -> None:
     np.testing.assert_allclose(chunked_grad, full_grad, atol=1e-12)
     # Posições padding fora do shift supervisionado não recebem gradiente.
     assert np.allclose(chunked_grad[1, 4:, :], 0.0)
+
+
+def test_torch_chunked_cross_entropy_matches_f_cross_entropy_loss_and_gradients() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    torch.manual_seed(17)
+    batch, seq_len, hidden_size, vocab = 2, 6, 5, 13
+    labels = torch.tensor(
+        [[IGNORE_INDEX, IGNORE_INDEX, 3, 4, 5, 6], [IGNORE_INDEX, IGNORE_INDEX, 2, 7, 8, IGNORE_INDEX]],
+        dtype=torch.long,
+    )
+    hidden_base = torch.randn(batch, seq_len, hidden_size, dtype=torch.float32)
+    weight_base = torch.randn(vocab, hidden_size, dtype=torch.float32)
+
+    for chunk_size in (1, 2, 3, 99):
+        hidden = hidden_base.clone().requires_grad_()
+        weight = weight_base.clone().requires_grad_()
+        actual = torch_chunked_cross_entropy(hidden, weight, labels, chunk_size=chunk_size)
+
+        hidden_ref = hidden_base.clone().requires_grad_()
+        weight_ref = weight_base.clone().requires_grad_()
+        logits_ref = torch.matmul(hidden_ref, weight_ref.t())
+        expected = F.cross_entropy(
+            logits_ref[:, :-1, :].reshape(-1, vocab),
+            labels[:, 1:].reshape(-1),
+            ignore_index=IGNORE_INDEX,
+        )
+
+        assert torch.allclose(actual, expected, rtol=2e-5, atol=2e-6)
+        actual.backward()
+        expected.backward()
+        assert torch.allclose(hidden.grad, hidden_ref.grad, rtol=3e-4, atol=3e-5)
+        assert torch.allclose(weight.grad, weight_ref.grad, rtol=3e-4, atol=3e-5)
+        assert torch.allclose(hidden.grad[:, -1, :], torch.zeros_like(hidden.grad[:, -1, :]))
+
+    no_supervision = torch.full_like(labels, IGNORE_INDEX)
+    with pytest.raises(ValueError, match="nenhum label supervisionado"):
+        torch_chunked_cross_entropy(hidden_base, weight_base, no_supervision, chunk_size=2)
+
+
+def test_suffix_logprobs_interface_matches_torch_reference_and_keeps_api() -> None:
+    torch = pytest.importorskip("torch")
+
+    torch.manual_seed(19)
+    batch, seq_len, hidden_size, vocab = 2, 6, 5, 13
+    labels = torch.tensor(
+        [[IGNORE_INDEX, IGNORE_INDEX, 3, 4, 5, 6], [IGNORE_INDEX, IGNORE_INDEX, 2, 7, 8, IGNORE_INDEX]],
+        dtype=torch.long,
+    )
+    hidden_base = torch.randn(batch, seq_len, hidden_size, dtype=torch.float32)
+    weight_base = torch.randn(vocab, hidden_size, dtype=torch.float32)
+
+    class FixedSuffix:
+        def __init__(self, hidden, weight):
+            self.hidden = hidden
+            self.lm_head = type("Head", (), {"weight": weight})()
+
+        def __call__(self, state_batch, attention_mask, cond):
+            return self.hidden
+
+    def run_pair(chunk_size: int):
+        hidden = hidden_base.clone().requires_grad_()
+        weight = weight_base.clone().requires_grad_()
+        module = FixedSuffix(hidden, weight)
+        actual = suffix_logprobs_interface(
+            torch.zeros(batch, seq_len, hidden_size),
+            torch.ones(batch, seq_len, dtype=torch.long),
+            None,
+            module,
+            labels,
+            chunk_size=chunk_size,
+        )
+
+        hidden_ref = hidden_base.clone().requires_grad_()
+        weight_ref = weight_base.clone().requires_grad_()
+        logits = torch.matmul(hidden_ref, weight_ref.t())[:, :-1, :]
+        shifted = labels[:, 1:]
+        chosen = torch.log_softmax(logits, dim=-1).gather(2, shifted.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+        expected = torch.zeros_like(chosen)
+        expected[shifted != IGNORE_INDEX] = chosen[shifted != IGNORE_INDEX]
+        assert actual.shape == expected.shape == (batch, seq_len - 1)
+        assert torch.allclose(actual, expected, rtol=2e-5, atol=2e-6)
+
+        actual.sum().backward()
+        expected.sum().backward()
+        assert torch.allclose(hidden.grad, hidden_ref.grad, rtol=3e-4, atol=3e-5)
+        assert torch.allclose(weight.grad, weight_ref.grad, rtol=3e-4, atol=3e-5)
+
+    run_pair(2)
+    run_pair(99)
+
+
+def test_chunked_ce_preflight_counts_two_vocab_matrices_not_stale_third() -> None:
+    mem = estimate_chunked_ce_memory_bytes(batch_tokens=3328, chunk_size=3328)
+    vocab_matrix = mem["vocab_matrix_fp32_bytes"]
+    assert mem["effective_chunk"] == 3328
+    assert vocab_matrix / (1024**3) == pytest.approx(1.625)
+    assert mem["logits_plus_probs_fp32_bytes"] == 2 * vocab_matrix
+    assert mem["transient_bytes"] < 3 * vocab_matrix
+    assert mem["total_bytes"] == (
+        mem["transient_bytes"]
+        + mem["retained_supervised_hidden_bytes"]
+        + mem["grad_supervised_hidden_bytes"]
+        + mem["output_gradient_hidden_bytes"]
+        + mem["retained_indices_bytes"]
+    )
+
+
+def test_suffix_dataset_rejects_structurally_truncated_completion_with_reason(tmp_path: Path) -> None:
+    data = tmp_path / "train.jsonl"
+    data.write_text(
+        json.dumps({"task_id": "bad", "prompt": "pergunta", "completion": "<think>rascunho"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = _cfg(tmp_path, data, split="all")
+    with pytest.raises(SuffixValidationError) as exc_info:
+        encode_suffix_dataset(cfg, tokenizer=SimpleHashTokenizer())
+    message = str(exc_info.value)
+    assert "invalid_completion=1" in message
+    assert "truncated_unclosed_think:1" in message
+
+
+def test_suffix_dataset_fully_discarded_fails_with_breakdown(tmp_path: Path) -> None:
+    data = _write_train_jsonl(tmp_path / "train.jsonl", n=1)
+    tok = SimpleHashTokenizer()
+    rec = SFTTrainingRecord("task-0", "pergunta 0", "<think>r0</think>resposta 0")
+    full = encode_sft_example(rec, tok, max_seq_len=512)
+    cfg = _cfg(tmp_path, data, max_seq_len=full.prompt_tokens + 2, split="all")
+    with pytest.raises(SuffixValidationError, match="todo o dataset/split foi descartado"):
+        encode_suffix_dataset(cfg, tokenizer=tok)
 
 
 def test_cache_identity_strict_reuse_invalidation_and_corruption(tmp_path: Path) -> None:

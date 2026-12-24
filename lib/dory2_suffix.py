@@ -49,6 +49,7 @@ from lib.dory2_train import (
     build_epoch_order,
     cosine_lr_multiplier,
     encode_dataset,
+    encoding_discard_message,
     extract_lora_adapter_state,
     load_training_jsonl,
     split_train_val,
@@ -507,6 +508,9 @@ def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *
                 y = sup_y[start : start + chunk]
                 logits = fp32_lm_logits_chunk(hc, weight)
                 loss_sum = loss_sum + F.cross_entropy(logits, y, reduction="sum")
+                # Não deixar o logits FP32 do chunk anterior vivo enquanto o próximo
+                # chunk é materializado; esse transitório não cabe no orçamento de 8 GB.
+                del logits
             ctx.save_for_backward(weight, sup_h, sup_y, valid_idx)
             ctx.hidden_shape = tuple(hidden_in.shape)
             ctx.chunk = chunk
@@ -534,13 +538,19 @@ def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *
                 grad_rows_fp32 = torch.zeros(
                     (probs.shape[0], weight.shape[1]), dtype=torch.float32, device=weight.device
                 )
+                matmul_workspace = torch.empty_like(grad_rows_fp32)
                 vocab_chunk = 4096
                 for vstart in range(0, weight.shape[0], vocab_chunk):
                     vend = min(vstart + vocab_chunk, weight.shape[0])
-                    grad_rows_fp32 += torch.matmul(probs[:, vstart:vend], weight[vstart:vend].float())
+                    torch.matmul(probs[:, vstart:vend], weight[vstart:vend].float(), out=matmul_workspace)
+                    grad_rows_fp32 += matmul_workspace
                 grad_sup[start : start + ctx.chunk] = (grad_rows_fp32 * grad_output.float()).to(grad_sup.dtype)
                 if grad_weight is not None:
                     grad_weight += torch.matmul(probs.t().to(hc.dtype), hc).to(grad_weight.dtype)
+                # Liberar explicitamente antes da recomputação do próximo chunk. Sem isto,
+                # `probs` do chunk anterior permanecia referenciado durante o novo softmax,
+                # adicionando um terceiro transitório FP32 [chunk, vocab] fora do preflight.
+                del probs, grad_rows_fp32, matmul_workspace
             grad_flat = torch.zeros(flat_shape, dtype=grad_sup.dtype, device=grad_sup.device)
             grad_flat.index_copy_(0, valid_idx, grad_sup)
             grad_shift = grad_flat.reshape(hidden_shape[0], hidden_shape[1] - 1, hidden_shape[-1])
@@ -1451,6 +1461,61 @@ def estimate_suffix_lora_params(cfg: Dory2SuffixConfig) -> int:
     return total
 
 
+def estimate_chunked_ce_memory_bytes(
+    *,
+    batch_tokens: int,
+    chunk_size: int,
+    activation_bytes_per_weight: int = 2,
+    vocab_size: int = DORY2_ARCH["vocab_size"],
+    hidden_size: int = DORY2_ARCH["hidden_size"],
+    vocab_slice: int = 4096,
+) -> dict[str, int]:
+    """Orçamento conservador do pico da CE/logprobs chunked após limpeza explícita de lifetimes.
+
+    O pico principal é de **duas** matrizes FP32 `[chunk, vocab]` (`logits` materializados e
+    saída de softmax/log-softmax), não três: os loops de forward/backward liberam cada chunk
+    antes de recomputar o próximo. Também inclui a conversão FP32 da fatia de vocabulário do
+    `lm_head`, dois workspaces FP32 `[chunk, hidden]` do backward, os hidden supervisionados
+    retidos para recomputação (`sup_h`) e as cópias de gradiente/saída em dtype de ativação.
+    """
+    if batch_tokens < 0 or chunk_size < 1:
+        raise SuffixValidationError("batch_tokens deve ser >= 0 e chunk_size >= 1")
+    effective_chunk = min(chunk_size, batch_tokens) if batch_tokens else 0
+    vocab_matrix_bytes = effective_chunk * vocab_size * 4
+    hidden_matrix_bytes = effective_chunk * hidden_size * 4
+    vocab_slice_conversion_bytes = vocab_slice * hidden_size * 4 if effective_chunk else 0
+    activation_hidden_copy_bytes = batch_tokens * hidden_size * activation_bytes_per_weight
+    retained_supervised_hidden_bytes = activation_hidden_copy_bytes
+    grad_supervised_hidden_bytes = activation_hidden_copy_bytes
+    output_gradient_hidden_bytes = 2 * activation_hidden_copy_bytes
+    retained_indices_bytes = batch_tokens * 16
+    transient_bytes = (
+        2 * vocab_matrix_bytes
+        + vocab_slice_conversion_bytes
+        + 2 * hidden_matrix_bytes
+    )
+    total_bytes = (
+        transient_bytes
+        + retained_supervised_hidden_bytes
+        + grad_supervised_hidden_bytes
+        + output_gradient_hidden_bytes
+        + retained_indices_bytes
+    )
+    return {
+        "effective_chunk": effective_chunk,
+        "vocab_matrix_fp32_bytes": vocab_matrix_bytes,
+        "logits_plus_probs_fp32_bytes": 2 * vocab_matrix_bytes,
+        "vocab_slice_conversion_bytes": vocab_slice_conversion_bytes,
+        "hidden_workspaces_fp32_bytes": 2 * hidden_matrix_bytes,
+        "retained_supervised_hidden_bytes": retained_supervised_hidden_bytes,
+        "grad_supervised_hidden_bytes": grad_supervised_hidden_bytes,
+        "output_gradient_hidden_bytes": output_gradient_hidden_bytes,
+        "retained_indices_bytes": retained_indices_bytes,
+        "transient_bytes": transient_bytes,
+        "total_bytes": total_bytes,
+    }
+
+
 def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str = "all") -> dict[str, Any]:
     """Orçamento explícito para os alvos de 8 GB VRAM com 24/32 GB RAM."""
     if mode not in {"all", "phase_a", "phase_b"}:
@@ -1486,9 +1551,13 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     # Multiplicador estático conservador: cobre projeções/estados intermediários do mixer
     # e temporários de backward por camada recomputada, sem pretender modelar workspaces de driver.
     recompute_working_bytes = effective_group * batch_tokens * DORY2_ARCH["hidden_size"] * 24
-    vocab_slice_conversion_bytes = 4096 * DORY2_ARCH["hidden_size"] * 4
-    effective_ce_chunk = min(cfg.ce_chunk_size, batch_tokens)
-    ce_chunk_bytes = effective_ce_chunk * DORY2_ARCH["vocab_size"] * 8 + vocab_slice_conversion_bytes + effective_ce_chunk * DORY2_ARCH["hidden_size"] * 4
+    ce_memory = estimate_chunked_ce_memory_bytes(
+        batch_tokens=batch_tokens,
+        chunk_size=cfg.ce_chunk_size,
+        activation_bytes_per_weight=bytes_per_weight,
+    )
+    effective_ce_chunk = ce_memory["effective_chunk"]
+    ce_chunk_bytes = ce_memory["total_bytes"]
     if cfg.backend_gdp == "torch":
         group_size_for_gdp = effective_group
         max_gdp_in_group = 0
@@ -1580,6 +1649,12 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
         "activation_estimated_gib": round(activation_gib, 3),
         "lora_params_estimate": lora_params_est,
         "ce_chunk_estimated_gib": round(ce_chunk_bytes / (1024**3), 3),
+        "ce_chunk_memory_breakdown_gib": {
+            key: round(value / (1024**3), 6)
+            for key, value in ce_memory.items()
+            if key.endswith("_bytes")
+        },
+        "ce_effective_chunk_tokens": effective_ce_chunk,
         "checkpoint_input_estimated_gib": round(checkpoint_inputs_bytes / (1024**3), 3),
         "recompute_working_estimated_gib": round(recompute_working_bytes / (1024**3), 3),
         "torch_gdp_state_estimated_gib": round(torch_gdp_state_bytes / (1024**3), 3),
@@ -1616,6 +1691,12 @@ def encode_suffix_dataset(cfg: Dory2SuffixConfig, tokenizer: Any | None = None) 
         system_prompt=cfg.system_prompt,
         normalize_missing_think=cfg.normalize_missing_think,
     )
+    if chosen and not examples:
+        raise SuffixValidationError(
+            "todo o dataset/split foi descartado por sequência supervisionada incompleta ("
+            + encoding_discard_message(enc_summary)
+            + "); aumente max_seq_len ou corrija os dados"
+        )
     return examples, {"records": stats, "encoding": enc_summary, "train": len(train), "val": len(val)}
 
 
@@ -1696,6 +1777,7 @@ def suffix_logprobs_interface(state_batch: Any, attention_mask: Any, cond: Any, 
                 logits = fp32_lm_logits_chunk(hc, weight)
                 chosen = logits.gather(1, y.unsqueeze(1)).squeeze(1)
                 out_valid[start : start + chunk] = chosen - torch.logsumexp(logits, dim=-1)
+                del logits
             out_flat = torch.zeros_like(flat_y, dtype=torch.float32)
             out_flat.index_copy_(0, valid_idx, out_valid)
             ctx.save_for_backward(weight, sup_h, sup_y, valid_idx)
@@ -1715,21 +1797,25 @@ def suffix_logprobs_interface(state_batch: Any, attention_mask: Any, cond: Any, 
                 y = sup_y[start : start + ctx.chunk]
                 upstream = flat_upstream[start : start + ctx.chunk].unsqueeze(1)
                 logits = fp32_lm_logits_chunk(hc, weight)
-                probs = torch.softmax(logits, dim=-1)
-                dlogits = -probs
+                dlogits = torch.softmax(logits, dim=-1)
+                del logits
+                dlogits *= -1.0
                 rows = torch.arange(y.numel(), device=y.device)
                 dlogits[rows, y] += 1.0
                 dlogits *= upstream
                 grad_rows_fp32 = torch.zeros(
                     (dlogits.shape[0], weight.shape[1]), dtype=torch.float32, device=weight.device
                 )
+                matmul_workspace = torch.empty_like(grad_rows_fp32)
                 vocab_chunk = 4096
                 for vstart in range(0, weight.shape[0], vocab_chunk):
                     vend = min(vstart + vocab_chunk, weight.shape[0])
-                    grad_rows_fp32 += torch.matmul(dlogits[:, vstart:vend], weight[vstart:vend].float())
+                    torch.matmul(dlogits[:, vstart:vend], weight[vstart:vend].float(), out=matmul_workspace)
+                    grad_rows_fp32 += matmul_workspace
                 grad_sup[start : start + ctx.chunk] = grad_rows_fp32.to(grad_sup.dtype)
                 if grad_weight is not None:
                     grad_weight += torch.matmul(dlogits.t().to(hc.dtype), hc).to(grad_weight.dtype)
+                del dlogits, grad_rows_fp32, matmul_workspace
             flat_shape = (hidden_shape[0] * (hidden_shape[1] - 1), hidden_shape[-1])
             grad_flat = torch.zeros(flat_shape, dtype=grad_sup.dtype, device=grad_sup.device)
             grad_flat.index_copy_(0, valid_idx, grad_sup)
