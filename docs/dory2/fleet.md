@@ -32,6 +32,8 @@ python -m scripts.dory2_fleet \
 
 Junte as linhas CSV dos PCs em um único arquivo de inventário (ex.: `inventario_lan.csv`), usando `--host-alias` para evitar expor hostnames reais.
 
+No Windows, a RAM total é lida por `GlobalMemoryStatusEx` (com fallback POSIX/Linux quando aplicável). Se a RAM não puder ser medida, o diagnóstico JSON registra `ram_detection_error` e a exportação CSV omite as linhas em vez de gravar `ram_gb=0`, que seria rejeitado pela própria validação.
+
 ## 2. Validar inventário e gerar plano determinístico de shards
 
 ```bash

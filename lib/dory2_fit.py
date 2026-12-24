@@ -43,6 +43,7 @@ from lib.dory2_serve import (
     MODEL_GGUF_FILE,
     MODEL_GGUF_REV,
     MODEL_BF16_REV,
+    VALID_LLAMA_GPU_BACKENDS,
     CommandSpec,
     ServeConfig,
     build_serve_command,
@@ -153,6 +154,19 @@ PROFILES: dict[str, FitProfile] = {
         ),
         ngl_ladder=(28, 24, 20, 16, 12, 8, 0),
     ),
+    "8gb_rtx2060s": FitProfile(
+        name="8gb_rtx2060s",
+        description=(
+            "RTX 2060 SUPER sm_75, 8 GB VRAM e orçamento conservador de 8 GB RAM; "
+            "somente GGUF/llama.cpp CUDA com offload parcial, sem vLLM NVFP4/BF16 e sem fallback CPU-only."
+        ),
+        budget=HardwareBudget(
+            ram_total_mib=8 * 1024,
+            gpu_label="RTX 2060 SUPER",
+            compute_capability="sm_75",
+        ),
+        ngl_ladder=(20, 16, 12, 8),
+    ),
     "8gb_rtx5060ti": FitProfile(
         name="8gb_rtx5060ti",
         description="RTX 5060 Ti sm_120, 8 GB VRAM e 24 GB RAM.",
@@ -192,6 +206,7 @@ class FitConfig:
     alias: str = DEFAULT_ALIAS
     llama_dir: str = "./llama.cpp-dory"
     build_dir: str = "build-cuda"
+    llama_gpu_backend: str = "cuda"
     probe_prompt: str = DEFAULT_PROBE_PROMPT
     startup_timeout: float = 120.0
     request_timeout: float = 120.0
@@ -276,6 +291,9 @@ def validate_fit_config(config: FitConfig) -> tuple[int, ...]:
         raise ValueError("loops deve ser 1, 2, 3 ou 4")
     if config.kv_mode not in ("per_loop", "last_loop"):
         raise ValueError("kv_mode deve ser per_loop ou last_loop")
+    if config.llama_gpu_backend not in VALID_LLAMA_GPU_BACKENDS:
+        valid = ", ".join(VALID_LLAMA_GPU_BACKENDS)
+        raise ValueError(f"llama_gpu_backend deve ser um de: {valid}")
     if isinstance(config.parallel, bool) or config.parallel != 1:
         raise ValueError("O caminho de fit em 8 GB exige parallel=1")
     if isinstance(config.port, bool) or not 1 <= config.port <= 65535:
@@ -415,6 +433,7 @@ def make_attempt_command(config: FitConfig, ngl: int) -> CommandSpec:
         parallel=config.parallel,
         llama_dir=config.llama_dir,
         build_dir=config.build_dir,
+        llama_gpu_backend=config.llama_gpu_backend,
     )
     spec = build_serve_command(serve_cfg)
     argv = list(spec.argv)
@@ -432,7 +451,11 @@ def make_attempt_command(config: FitConfig, ngl: int) -> CommandSpec:
                 env["LD_LIBRARY_PATH"] = str(Path(config.server).resolve().parent)
             else:
                 env.pop("LD_LIBRARY_PATH", None)
-    env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_index)
+    if config.llama_gpu_backend == "cuda":
+        env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_index)
+    else:
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        env["GGML_VK_VISIBLE_DEVICES"] = str(config.gpu_index)
     return CommandSpec(
         argv=argv,
         env=env,
@@ -464,6 +487,7 @@ def build_fit_plan(config: FitConfig) -> dict[str, Any]:
         )
     protocol = {
         "model_path": config.model_path,
+        "llama_gpu_backend": config.llama_gpu_backend,
         "loops": config.loops,
         "kv_mode": config.kv_mode,
         "ctx_size": config.ctx_size,
@@ -521,14 +545,33 @@ def read_git_sha(repo_root: Path | None = None) -> str | None:
     return None
 
 
-def static_limitations(print_only: bool) -> list[str]:
+def static_limitations(
+    print_only: bool,
+    llama_gpu_backend: str = "cuda",
+    compute_capability: str | None = None,
+) -> list[str]:
     """Limitações inerentes ao caminho suportado."""
+    if compute_capability in {"sm_75", "7.5"}:
+        nvfp4_limit = (
+            "vLLM NVFP4 não é caminho suportado em Turing sm_75: o checkpoint usa ativações BF16 e exige SM80+; use GGUF/llama.cpp com offload parcial."
+        )
+    else:
+        nvfp4_limit = (
+            "vLLM NVFP4 Marlin não é caminho suportado aqui: não está comprovado em RTX 4060 sm_89."
+        )
     limitations = [
-        "vLLM NVFP4 Marlin não é caminho suportado aqui: não está comprovado em RTX 4060 sm_89.",
+        nvfp4_limit,
         "As estimativas estáticas de VRAM/RAM são planejamento conservador, não prova de cabimento.",
         "GGUF BF16 de 7,68 GiB exige offload parcial; cpu_only é contrato/validação, não meta de desempenho.",
-        "O binário llama.cpp CUDA precisa já existir com suporte a sm_89/sm_120; esta ferramenta não compila o backend.",
     ]
+    if llama_gpu_backend == "cuda":
+        limitations.append(
+            "O binário llama.cpp CUDA precisa já existir com suporte à arquitetura alvo; esta ferramenta não compila o backend."
+        )
+    else:
+        limitations.append(
+            "O caminho Vulkan é explícito e experimental: o suporte Dory2 no fork llama.cpp ainda é draft/pendente, sem promessa de suporte nativo validado."
+        )
     if print_only:
         limitations.append("Modo print-only: nenhum binário foi executado e nenhum pico real foi medido.")
     return limitations
@@ -555,7 +598,11 @@ def base_manifest(config: FitConfig, *, print_only: bool) -> dict[str, Any]:
         "plan": build_fit_plan(config),
         "attempts": [],
         "selected": None,
-        "limitations": static_limitations(print_only),
+        "limitations": static_limitations(
+            print_only,
+            config.llama_gpu_backend,
+            profile.budget.compute_capability,
+        ),
     }
 
 
@@ -628,12 +675,23 @@ def _resolve_executable(argv0: str) -> str | None:
     return shutil.which(argv0)
 
 
-def _child_env(spec: CommandSpec, gpu_index: int) -> dict[str, str]:
+def _child_env(
+    spec: CommandSpec,
+    gpu_index: int,
+    llama_gpu_backend: str = "cuda",
+) -> dict[str, str]:
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+    if llama_gpu_backend == "cuda":
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+    else:
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        env["GGML_VK_VISIBLE_DEVICES"] = str(gpu_index)
     for key, value in spec.env.items():
-        if key != "LD_LIBRARY_PATH":
-            env[key] = value
+        if key == "LD_LIBRARY_PATH":
+            continue
+        if llama_gpu_backend == "vulkan" and key == "CUDA_VISIBLE_DEVICES":
+            continue
+        env[key] = value
     ld_parts: list[str] = []
     executable = _resolve_executable(spec.argv[0])
     if executable and os.name == "posix":
@@ -875,6 +933,7 @@ def run_attempt(
         list_models_fn = list_models
     if generate_fn is None:
         generate_fn = generate
+    using_default_gpu_sampler = gpu_sampler_factory is None
     if gpu_sampler_factory is None:
         gpu_sampler_factory = default_gpu_sampler_factory
     if ram_sampler_factory is None:
@@ -907,7 +966,7 @@ def run_attempt(
     probe_elapsed_s: float | None = None
 
     try:
-        env = _child_env(command, config.gpu_index)
+        env = _child_env(command, config.gpu_index, config.llama_gpu_backend)
         process = popen_factory(
             command.argv,
             stdout=subprocess.DEVNULL,
@@ -916,7 +975,13 @@ def run_attempt(
             cwd=command.cwd,
         )
         pid = int(getattr(process, "pid", 0) or 0)
-        gpu_sampler, gpu_limits = gpu_sampler_factory(config.gpu_index, pid)
+        if config.llama_gpu_backend == "vulkan" and using_default_gpu_sampler:
+            gpu_sampler = None
+            gpu_limits = [
+                "Backend Vulkan explícito: sonda NVIDIA/nvidia-smi desativada; gpu_peak_mib será null."
+            ]
+        else:
+            gpu_sampler, gpu_limits = gpu_sampler_factory(config.gpu_index, pid)
         ram_sampler, ram_limits = ram_sampler_factory(config.gpu_index, pid)
         limitations.extend(gpu_limits)
         limitations.extend(ram_limits)
@@ -1100,7 +1165,11 @@ def execute_fit(
             if limitation not in dynamic_limitations:
                 dynamic_limitations.append(limitation)
         if record["status"] == "success":
-            if record["ngl"] > 0 and record["gpu_peak_mib"] is None:
+            if (
+                config.llama_gpu_backend == "cuda"
+                and record["ngl"] > 0
+                and record["gpu_peak_mib"] is None
+            ):
                 note = (
                     "nvidia-smi não retornou amostra de VRAM por PID nesta tentativa "
                     "(ex.: WDDM/WSL2 ou sonda curta): gpu_peak_mib ficou null."

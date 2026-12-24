@@ -1,0 +1,68 @@
+"""Utilidades pequenas para separar raciocínio `<think>` da resposta final."""
+
+from __future__ import annotations
+
+import re
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+_FENCE_OPEN_RE = re.compile(r"^\s*```([a-zA-Z0-9_+-]*)\s*$")
+_FENCE_CLOSE_RE = re.compile(r"^\s*```\s*$")
+
+
+def _positions_outside_fenced_code(text: str, needle: str) -> list[int]:
+    """Encontra posições de ``needle`` fora de blocos cercados Markdown.
+
+    A análise de cercas é deliberadamente simples e linha-a-linha, igual ao
+    extrator de código do sandbox. É uma proteção de melhor esforço para não
+    tratar ``</think>`` dentro de código final cercado como delimitador real.
+    """
+    positions: list[int] = []
+    in_fence = False
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_body = line.rstrip("\r\n")
+        opens_fence = in_fence is False and _FENCE_OPEN_RE.match(line_body) is not None
+        closes_fence = in_fence is True and _FENCE_CLOSE_RE.match(line_body) is not None
+
+        if not in_fence:
+            start = 0
+            while True:
+                found = line.find(needle, start)
+                if found < 0:
+                    break
+                positions.append(offset + found)
+                start = found + len(needle)
+
+        if opens_fence:
+            in_fence = True
+        elif closes_fence:
+            in_fence = False
+        offset += len(line)
+    return positions
+
+
+def split_thinking_final(text: str) -> tuple[str, str, bool]:
+    """Separa `(final, raciocínio, fechou)` usando o último fechamento real.
+
+    Usar o último ``</think>`` fora de blocos de código reproduz a semântica
+    anti-vazamento do LCB quando a CoT menciona o próprio delimitador. Se só
+    houver abertura, a resposta final é vazia porque o raciocínio foi truncado.
+    Sem nenhuma tag, o texto permanece inalterado.
+    """
+    if not text:
+        return "", "", False
+
+    close_positions = _positions_outside_fenced_code(text, _THINK_CLOSE)
+    if close_positions:
+        close_at = close_positions[-1]
+        head = text[:close_at]
+        final = text[close_at + len(_THINK_CLOSE) :]
+        open_at = head.find(_THINK_OPEN)
+        reasoning = head[open_at + len(_THINK_OPEN) :] if open_at >= 0 else head
+        return final, reasoning, True
+
+    open_at = text.find(_THINK_OPEN)
+    if open_at >= 0:
+        return "", text[open_at + len(_THINK_OPEN) :], False
+    return text, "", False

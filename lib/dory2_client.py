@@ -10,18 +10,17 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
-import re
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
+from lib.thinking import split_thinking_final
+
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 DEFAULT_MODEL = "dory"
 DEFAULT_TEMPERATURE = 1.0
 DEFAULT_TOP_P = 0.95
-
-_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
 
 class Dory2ClientError(RuntimeError):
@@ -70,22 +69,8 @@ def split_reasoning_and_content(
     if reasoning_field is not None and reasoning_field != "":
         return raw_content, str(reasoning_field)
 
-    if "<think>" in raw_content:
-        matches = _THINK_BLOCK_RE.findall(raw_content)
-        if matches:
-            reasoning = "\n".join(m.strip() for m in matches if m.strip())
-            final = _THINK_BLOCK_RE.sub("", raw_content).strip()
-            return final, reasoning
-        # Truncated before closing </think>
-        before, after = raw_content.split("<think>", 1)
-        return before.strip(), after.strip()
-
-    if "</think>" in raw_content:
-        # Chat template injected opening <think> in prompt
-        before, after = raw_content.split("</think>", 1)
-        return after.strip(), before.strip()
-
-    return raw_content, ""
+    final, reasoning, _closed = split_thinking_final(raw_content)
+    return final.strip(), reasoning.strip()
 
 
 def format_raw_completion(reasoning: str, content: str) -> str:
@@ -255,22 +240,40 @@ def generate(
     if not isinstance(choices, list) or not choices:
         raise Dory2ClientError("Server response missing non-empty 'choices' list")
     choice = choices[0] if isinstance(choices[0], dict) else {}
+    finish_reason = choice.get("finish_reason")
+    if finish_reason not in ("stop", "length"):
+        raise Dory2ClientError(
+            f"Invalid or missing finish_reason in real completion: {finish_reason!r}"
+        )
     message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
     if not any(key in message for key in ("content", "reasoning", "reasoning_content")):
         raise Dory2ClientError("Missing assistant message in completion")
     for key in ("content", "reasoning", "reasoning_content"):
         if message.get(key) is not None and not isinstance(message[key], str):
             raise Dory2ClientError(f"Invalid assistant message field: {key}")
-    finish_reason = choice.get("finish_reason")
 
     reasoning_field = message.get("reasoning_content")
     if reasoning_field is None:
         reasoning_field = message.get("reasoning")
 
+    raw_content = message.get("content") or ""
     content, reasoning = split_reasoning_and_content(
-        message.get("content"),
+        raw_content,
         reasoning_field=reasoning_field,
     )
+    if (
+        thinking
+        and finish_reason == "length"
+        and not reasoning
+        and content
+        and "<think>" not in raw_content
+        and "</think>" not in raw_content
+    ):
+        # O template pode injetar `<think>` no prompt; nesse modo o servidor pode
+        # devolver só o rascunho até max_tokens, sem tag alguma. Nunca tratar esse
+        # rascunho como resposta final.
+        reasoning = content
+        content = ""
 
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}

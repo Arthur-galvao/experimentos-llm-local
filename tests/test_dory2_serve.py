@@ -80,6 +80,48 @@ def test_setup_llama_cuda_commands() -> None:
     assert "LD_LIBRARY_PATH" in cmds[4].env
 
 
+def test_setup_llama_vulkan_commands_do_not_enable_cuda() -> None:
+    cmds = build_setup_commands(
+        SetupConfig(
+            backend="llama",
+            llama_dir="./llama.cpp-dory",
+            build_dir="build-vulkan",
+            llama_gpu_backend="vulkan",
+        )
+    )
+    assert len(cmds) == 5
+    configure = cmds[2].argv
+    assert "-DGGML_VULKAN=ON" in configure
+    assert "-DGGML_CUDA=OFF" in configure
+    assert "-DGGML_CUDA=ON" not in configure
+    assert "-DGGML_CUDA_GRAPHS=ON" not in configure
+    assert not any(arg.startswith("-DCMAKE_CUDA_ARCHITECTURES=") for arg in configure)
+    assert cmds[2].cwd == "./llama.cpp-dory"
+    assert "VULKAN" in cmds[3].description
+    assert "NVIDIA" not in cmds[4].description
+
+    with pytest.raises(ValueError, match="cuda_arch"):
+        validate_setup_config(
+            SetupConfig(backend="llama", llama_gpu_backend="vulkan", cuda_arch="89")
+        )
+
+
+def test_serve_llama_vulkan_uses_explicit_build_dir() -> None:
+    spec = build_serve_command(
+        ServeConfig(
+            backend="llama",
+            build_dir="build-vulkan",
+            llama_gpu_backend="vulkan",
+        )
+    )
+    assert spec.argv[0].endswith("build-vulkan/bin/llama-server")
+    assert spec.env["LD_LIBRARY_PATH"].endswith("build-vulkan/bin")
+    assert "VULKAN" in spec.description
+
+    with pytest.raises(ValueError, match="llama_gpu_backend"):
+        validate_serve_config(ServeConfig(backend="llama", llama_gpu_backend="metal"))
+
+
 def test_setup_vllm_pinned_and_branch() -> None:
     pinned = build_setup_commands(SetupConfig(backend="vllm", pin_vllm_commit=True))
     assert len(pinned) == 1
@@ -336,6 +378,39 @@ def test_cli_print_only_vs_execute_and_json(capsys: pytest.CaptureFixture[str]) 
     assert payload["execute"] is True
     assert len(payload["commands"]) == 1
     assert "--speculative-config" in payload["commands"][0]["argv"]
+
+
+def test_cli_vulkan_defaults_to_build_vulkan(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(
+        [
+            "--backend",
+            "llama",
+            "--llama-gpu-backend",
+            "vulkan",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    argv = payload["commands"][0]["argv"]
+    assert argv[0].endswith("build-vulkan/bin/llama-server")
+
+    rc_setup = cli.main(
+        [
+            "--action",
+            "setup",
+            "--backend",
+            "llama",
+            "--llama-gpu-backend",
+            "vulkan",
+            "--json",
+        ]
+    )
+    assert rc_setup == 0
+    setup_payload = json.loads(capsys.readouterr().out)
+    configure_argv = setup_payload["commands"][2]["argv"]
+    assert "-DGGML_VULKAN=ON" in configure_argv
+    assert "build-vulkan" in configure_argv
 
 
 def test_cli_pins_and_validation_error(capsys: pytest.CaptureFixture[str]) -> None:

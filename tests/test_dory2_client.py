@@ -245,6 +245,63 @@ class FakeDoryServer:
                     )
                     return
 
+                protocol_modes: dict[str, tuple[dict[str, Any], str | None]] = {
+                    "finish_abort": (
+                        {"role": "assistant", "content": "partial"},
+                        "abort",
+                    ),
+                    "finish_error": (
+                        {"role": "assistant", "content": "partial"},
+                        "error",
+                    ),
+                    "finish_missing": (
+                        {"role": "assistant", "content": "partial"},
+                        None,
+                    ),
+                    "implicit_length_no_tags": (
+                        {
+                            "role": "assistant",
+                            "content": "draft reasoning stopped at the token budget",
+                        },
+                        "length",
+                    ),
+                    "multiple_close_think": (
+                        {
+                            "role": "assistant",
+                            "content": (
+                                "<think>first draft</think> leaked middle</think>\n"
+                                "```python\nprint(1)\n```"
+                            ),
+                        },
+                        "stop",
+                    ),
+                    "fenced_literal_close": (
+                        {
+                            "role": "assistant",
+                            "content": (
+                                "<think>short reasoning</think>\n"
+                                "```python\nx = \"</think>\"\nprint(x)\n```"
+                            ),
+                        },
+                        "stop",
+                    ),
+                }
+                if parent.mode in protocol_modes:
+                    msg, finish_reason = protocol_modes[parent.mode]
+                    choice: dict[str, Any] = {"index": 0, "message": msg}
+                    if finish_reason is not None:
+                        choice["finish_reason"] = finish_reason
+                    self._send_json(
+                        200,
+                        {
+                            "id": f"chatcmpl-{parent.mode}",
+                            "model": model,
+                            "choices": [choice],
+                            "usage": {"prompt_tokens": 6, "completion_tokens": 12},
+                        },
+                    )
+                    return
+
                 self._send_json(400, {"error": f"unknown mode {parent.mode}"})
 
         self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -425,6 +482,38 @@ def test_generate_retries_and_errors(fake_server: FakeDoryServer) -> None:
         )
 
 
+def test_generate_rejects_invalid_or_missing_finish_reason(fake_server: FakeDoryServer) -> None:
+    for mode in ("finish_abort", "finish_error", "finish_missing"):
+        fake_server.mode = mode
+        with pytest.raises(Dory2ClientError, match="finish_reason"):
+            generate("p", base_url=fake_server.base_url, model="dory", max_tokens=32, seed=1)
+
+
+def test_generate_length_without_reasoning_or_tags_is_truncated_draft(fake_server: FakeDoryServer) -> None:
+    fake_server.mode = "implicit_length_no_tags"
+    res = generate("p", base_url=fake_server.base_url, model="dory", max_tokens=32, seed=1)
+    assert res["finish_reason"] == "length"
+    assert res["truncated"] is True
+    assert res["empty"] is True
+    assert res["content"] == ""
+    assert res["reasoning"] == "draft reasoning stopped at the token budget"
+
+
+def test_generate_multiple_close_uses_final_close_and_preserves_fenced_literal(
+    fake_server: FakeDoryServer,
+) -> None:
+    fake_server.mode = "multiple_close_think"
+    res = generate("p", base_url=fake_server.base_url, model="dory", max_tokens=32, seed=1)
+    assert res["content"] == "```python\nprint(1)\n```"
+    assert "leaked middle" in res["reasoning"]
+    assert "leaked middle" not in res["content"]
+
+    fake_server.mode = "fenced_literal_close"
+    res2 = generate("p", base_url=fake_server.base_url, model="dory", max_tokens=32, seed=1)
+    assert res2["content"] == '```python\nx = "</think>"\nprint(x)\n```'
+    assert res2["reasoning"] == "short reasoning"
+
+
 def test_list_models_and_percentile(fake_server: FakeDoryServer) -> None:
     assert list_models(fake_server.base_url) == ["dory"]
     assert percentile([], 50.0) == 0.0
@@ -532,6 +621,30 @@ def test_cli_subcommands_and_jsonl(
     saved = json.loads(out_json.read_text(encoding="utf-8"))
     assert [r["concurrency"] for r in saved["reports"]] == [1, 2]
     assert all(r["succeeded"] == 4 for r in saved["reports"])
+
+
+def test_cli_benchmark_all_failed_returns_nonzero(
+    fake_server: FakeDoryServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_server.mode = "error_500"
+    rc = cli_main(
+        [
+            "benchmark",
+            "--base-url",
+            fake_server.base_url,
+            "--model",
+            "dory",
+            "--concurrency",
+            "1",
+            "--requests",
+            "3",
+            "--max-tokens",
+            "16",
+        ]
+    )
+    assert rc == 1
+    assert "0/3" in capsys.readouterr().out
 
 
 def test_cli_module_invocation(fake_server: FakeDoryServer) -> None:

@@ -2,7 +2,9 @@
 
 `dory2_fit` planeja e, opcionalmente, verifica a menor configuração de offload
 `-ngl` que executa Dory2.0-4B localmente em uma GPU de 8 GB. O caminho suportado
-é **llama.cpp CUDA oficial + GGUF BF16 local**, sem depender de vLLM/NVFP4.
+é **llama.cpp CUDA + GGUF BF16 local**, sem depender de vLLM/NVFP4. Vulkan é um
+caminho explícito/experimental via `--llama-gpu-backend vulkan`, pendente de
+validação no fork draft de Dory2.
 
 O modo padrão é **print-only**: ele somente imprime o plano e os comandos. Nada
 é executado sem a opção explícita `--execute`.
@@ -42,6 +44,7 @@ Use `python -m scripts.dory2_budget` (`docs/dory2/budget.md`) para triagem anal�
 | `8gb_balanced` | GPU 8 GB com pelo menos 24 GB RAM | `28,24,20,16,12,8,0` |
 | `8gb_safe` | maior margem de VRAM | `20,16,12,8,0` |
 | `8gb_rtx4060` | RTX 4060 `sm_89`, 8 GB VRAM (presumida), **32 GB RAM** (`rtx4060-32gb`) | `28,24,20,16,12,8,0` |
+| `8gb_rtx2060s` | RTX 2060 SUPER `sm_75` (Turing), 8 GB VRAM, orçamento conservador de **8 GB RAM**; somente GGUF/CUDA com offload parcial, sem fallback CPU-only | `20,16,12,8` |
 | `8gb_rtx5060ti` | RTX 5060 Ti `sm_120`, 8 GB VRAM (presumida), **24 GB RAM** (`rtx5060ti-24gb`) | `32,28,24,20,16,12,8,0` |
 | `cpu_only` | validação de contrato sem usar VRAM | `0` |
 
@@ -95,6 +98,23 @@ python3 -m scripts.dory2_fit \
   --manifest fit-manifest.json
 ```
 
+RTX 2060 SUPER em laboratório (`sm_75`), somente GGUF/llama.cpp CUDA com offload parcial:
+
+```bash
+python3 -m scripts.dory2_fit \
+  --profile 8gb_rtx2060s \
+  --model-path ./NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
+```
+
+Caminho Vulkan explícito/experimental (ex.: AMD RX 7600), print-only:
+
+```bash
+python3 -m scripts.dory2_fit \
+  --profile 8gb_safe \
+  --llama-gpu-backend vulkan \
+  --model-path ./NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf
+```
+
 Execução local explícita:
 
 ```bash
@@ -116,7 +136,7 @@ python3 -m scripts.dory2_fit --server /caminho/llama-server --execute
 ```
 
 Em `--execute`, cada candidato é isolado em um processo filho criado pela
-tentativa. A ferramenta testa a disponibilidade da porta por probe, define `CUDA_VISIBLE_DEVICES`,
+tentativa. A ferramenta testa a disponibilidade da porta por probe, define `CUDA_VISIBLE_DEVICES` no caminho CUDA ou `GGML_VK_VISIBLE_DEVICES` no caminho Vulkan (sem variável CUDA nem sonda NVIDIA padrão em Vulkan),
 ajusta `LD_LIBRARY_PATH`, aguarda o alias `dory` em `/v1/models`, faz uma única
 requisição válida e então encerra somente esse filho com `terminate -> wait ->
 kill` se necessário. Processos externos não são inspecionados nem encerrados.
@@ -133,12 +153,16 @@ O JSON contém:
 
 ## Limitações
 
-- vLLM NVFP4 Marlin **não** é caminho suportado aqui; ele não está comprovado
-  em RTX 4060 `sm_89`.
-- O binário llama.cpp CUDA precisa já existir e ter sido compilado com suporte
-  à arquitetura alvo (`sm_89` ou `sm_120`); `dory2_fit` não compila o backend.
-- Pico de GPU depende de `nvidia-smi`; sem ele, `gpu_peak_mib` fica `null` e a
-  limitação é registrada.
+- vLLM NVFP4 **não** é caminho suportado em Turing `sm_75` (ex.: RTX 2060 SUPER):
+  o checkpoint Dory2 usa ativações BF16 e o caminho operacional exige SM80+; no
+  laboratório use GGUF/llama.cpp CUDA com offload parcial.
+- O binário llama.cpp precisa já existir e ter sido compilado com o backend
+  selecionado e suporte à arquitetura alvo; `dory2_fit` não compila o backend.
+- Vulkan permanece explícito/experimental porque o suporte Dory2 do fork ainda é
+  draft/pendente; não há promessa de suporte Vulkan nativo validado.
+- Pico de GPU em CUDA depende de `nvidia-smi`; sem ele, `gpu_peak_mib` fica
+  `null` e a limitação é registrada. Em Vulkan a sonda NVIDIA padrão é desligada
+  de propósito, então `gpu_peak_mib` também fica `null` salvo sampler customizado.
 - Pico de RAM usa `/proc/<pid>/status` (`VmHWM`, com fallback para `VmRSS`);
   fora de Linux/proc, `ram_peak_mib` fica `null`.
 - A sondagem usa uma requisição curta. Ela confirma contrato e cabimento básico,
