@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 from types import SimpleNamespace
 
@@ -127,18 +128,35 @@ def test_preview_uses_backend_env_and_build_dir(
     assert build_dir in first
 
 
-def test_manifest_pins_vulkan_without_changing_default_cuda_schema(tmp_path) -> None:
-    cuda_args = _args(tmp_path / "cuda", "cuda")
-    matrix.pin_run(cuda_args, [(0, 1)])
-    cuda_manifest = json.loads((cuda_args.output / "run.json").read_text(encoding="utf-8"))
+def test_manifest_pins_vulkan_without_changing_default_cuda_schema(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"gguf")
+    monkeypatch.setattr(matrix, "server", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(matrix.subprocess, "check_output", lambda *args, **kwargs: "test")
+    monkeypatch.setattr(matrix.subprocess, "run", lambda cmd, check: None)
+
+    def run_matrix(backend: str, output) -> None:
+        matrix.main([
+            "--gguf", str(gguf),
+            "--output", str(output),
+            "--llama-gpu-backend", backend,
+            "--arms", "k2",
+            "--run",
+        ])
+
+    cuda_output = tmp_path / "cuda-out"
+    run_matrix("cuda", cuda_output)
+    cuda_manifest = json.loads((cuda_output / "run.json").read_text(encoding="utf-8"))
     assert "llama_gpu_backend" not in cuda_manifest
 
-    vulkan_args = _args(tmp_path / "vulkan", "vulkan")
-    matrix.pin_run(vulkan_args, [(0, 1)])
-    vulkan_manifest = json.loads((vulkan_args.output / "run.json").read_text(encoding="utf-8"))
+    vulkan_output = tmp_path / "vulkan-out"
+    run_matrix("vulkan", vulkan_output)
+    vulkan_manifest = json.loads((vulkan_output / "run.json").read_text(encoding="utf-8"))
     assert vulkan_manifest["llama_gpu_backend"] == "vulkan"
-    matrix.pin_run(vulkan_args, [(0, 1)])
+    run_matrix("vulkan", vulkan_output)
 
-    cuda_resume = SimpleNamespace(**{**vars(vulkan_args), "llama_gpu_backend": "cuda"})
     with pytest.raises(ValueError, match="Protocolo diferente"):
-        matrix.pin_run(cuda_resume, [(0, 1)])
+        run_matrix("cuda", vulkan_output)
