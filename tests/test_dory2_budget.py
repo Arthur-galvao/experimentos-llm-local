@@ -45,7 +45,7 @@ def test_cache_slot_scaling_for_full_attention_and_gdp():
     assert full_attention_slots(4, "per_loop") == 15
     assert full_attention_slots(4, "last_loop") == 6
     assert gdp_state_slots(4, "per_loop") == GDP_INPUT + GDP_OUTPUT + 4 * GDP_RECURRENT
-    assert gdp_state_slots(4, "last_loop") == GDP_INPUT + GDP_OUTPUT + GDP_RECURRENT
+    assert gdp_state_slots(4, "last_loop") == GDP_INPUT + GDP_OUTPUT + 4 * GDP_RECURRENT
     assert set(VALID_KV_MODES) == {"per_loop", "last_loop"}
 
 

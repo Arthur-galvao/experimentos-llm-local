@@ -289,8 +289,9 @@ def gdp_state_slots(num_loops: int, kv_mode: str) -> int:
         raise ValueError(f"num_loops deve estar em {VALID_LOOPS}")
     if kv_mode not in VALID_KV_MODES:
         raise ValueError(f"kv_mode deve ser per_loop ou last_loop, recebido {kv_mode!r}")
-    recurrent_multiplier = num_loops if kv_mode == "per_loop" else 1
-    return GDP_INPUT + GDP_OUTPUT + GDP_RECURRENT * recurrent_multiplier
+    # Em llama.cpp (src/models/dory2.cpp:75), apenas o KV de atenção completa é compartilhado
+    # em last_loop; estados GDP e histórico de convolução permanecem por loop em ambos os modos.
+    return GDP_INPUT + GDP_OUTPUT + GDP_RECURRENT * num_loops
 
 
 def cache_slot_placement(num_loops: int, kv_mode: str, n_gpu_layers: int) -> dict[str, int]:
@@ -306,7 +307,7 @@ def cache_slot_placement(num_loops: int, kv_mode: str, n_gpu_layers: int) -> dic
         raise ValueError(f"kv_mode deve ser per_loop ou last_loop, recebido {kv_mode!r}")
     if not 0 <= n_gpu_layers <= NUM_HIDDEN_LAYERS:
         raise ValueError("n_gpu_layers deve estar em 0..52")
-    recurrent_multiplier = num_loops if kv_mode == "per_loop" else 1
+    attn_recurrent_multiplier = num_loops if kv_mode == "per_loop" else 1
     result = {
         "full_attention_gpu": 0,
         "full_attention_host": 0,
@@ -318,7 +319,10 @@ def cache_slot_placement(num_loops: int, kv_mode: str, n_gpu_layers: int) -> dic
         if layer_type == "mlp":
             continue
         is_recurrent = N_INPUT_LAYERS <= index < N_INPUT_LAYERS + N_RECURRENT_LAYERS
-        count = recurrent_multiplier if is_recurrent else 1
+        if layer_type == "full_attention":
+            count = attn_recurrent_multiplier if is_recurrent else 1
+        else:
+            count = num_loops if is_recurrent else 1
         location = "gpu" if index >= first_gpu_layer else "host"
         key = f"{'full_attention' if layer_type == 'full_attention' else 'gdp'}_{location}"
         result[key] += count
