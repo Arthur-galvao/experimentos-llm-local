@@ -17,6 +17,7 @@ from lib.dory2_phase import (
     compare_phase_vs_control,
     compute_phase_cost,
     control_arm_name,
+    make_two_phase_generate_fn,
     phase_arm_name,
     run_control_eval,
     run_phase_eval,
@@ -124,7 +125,7 @@ def test_arm_names_and_phase_config_validation() -> None:
 def test_handoff_messages_and_dory2_layer_cost() -> None:
     msgs = build_handoff_messages("Solve X", "step 1", system_prompt="sys")
     assert [m["role"] for m in msgs] == ["system", "user", "assistant"]
-    assert msgs[-1]["content"] == "<think>\nstep 1\n</think>\n"
+    assert msgs[-1] == {"role": "assistant", "content": "", "reasoning_content": "step 1"}
 
     # Dory2.0: K=1 => 52 layers (1.0x), K=2 => 76 layers (76/52 = 1.461538x)
     cost = compute_phase_cost(
@@ -142,6 +143,33 @@ def test_handoff_messages_and_dory2_layer_cost() -> None:
     assert cost["phase2_prefill_l1_eq"] == pytest.approx(160 * (76 / 52), rel=1e-3)
     assert cost["phase2_decode_l1_eq"] == pytest.approx(40 * (76 / 52), rel=1e-3)
     assert 0.0 < cost["prefill_share"] < 1.0
+
+
+def test_phase2_handoff_payload_matches_llama_continuation_contract() -> None:
+    double = _FakeTwoEndpoints()
+    gen = make_two_phase_generate_fn(PhaseConfig(), client_fn=double)
+    gen(
+        "Write add(a, b) returning a + b.",
+        base_url="unused",
+        model="unused",
+        max_tokens=512,
+        seed=3,
+        thinking=True,
+        temperature=0.0,
+        top_p=1.0,
+    )
+
+    p2 = next(c for c in double.calls if "8082" in c["base_url"])
+    extra = p2["extra_body"]
+    assert extra["add_generation_prompt"] is False
+    assert extra["continue_final_message"] == "content"
+    assert extra["chat_template_kwargs"] == {"enable_thinking": True}
+
+    final = extra["messages"][-1]
+    assert final["role"] == "assistant"
+    assert final["content"] == ""
+    assert final["reasoning_content"].startswith("Plan for Write add")
+    assert "<think>" not in final["content"] and "</think>" not in final["content"]
 
 
 def test_two_phase_routing_budget_and_compare_vs_control(tmp_path: Path) -> None:
@@ -190,8 +218,8 @@ def test_two_phase_routing_budget_and_compare_vs_control(tmp_path: Path) -> None
     assert p1_calls[0]["max_tokens"] == 512 - 128
     assert p1_calls[0]["extra_body"]["stop"] == ["</think>"]
     assert p2_calls[0]["max_tokens"] == 512 - 120
-    assert p2_calls[0]["thinking"] is False
-    assert "<think>" in p2_calls[0]["extra_body"]["messages"][-1]["content"]
+    assert p2_calls[0]["thinking"] is True
+    assert p2_calls[0]["extra_body"]["messages"][-1]["reasoning_content"].startswith("Plan for")
 
     # Compare paired JSONLs + phase trace
     cmp = compare_phase_vs_control(phase_out, ctrl_out, phase_log_path=phase_log)

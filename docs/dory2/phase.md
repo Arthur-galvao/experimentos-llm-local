@@ -14,11 +14,21 @@ Para comparação pareada íntegra no mesmo `(benchmark, task_id, seed)` (compat
 - **Tratamento (Move 37):** `move37_l{think_loops}_to_l{code_loops}_{kv_mode}` (padrão `move37_l1_to_l2_per_loop`).
 - **Controle (fase única):** `control_l{loops}_{kv_mode}` (padrão `control_l2_per_loop` e opcionalmente `control_l1_per_loop`).
 
+## Compatibilidade verificada do handoff
+
+Fontes pinadas inspecionadas por raw GitHub/Hugging Face, sem compilação nem pesos: fork `shan18/llama.cpp@c7a2009584dce855eb7dece379010e89f1ceb521` (`tools/server/server-common.cpp:1260-1265,1512-1517,1599-1649`, `common/chat.cpp:749-765,1619-1636`, `common/chat-auto-parser-generator.cpp:45-61`) e template `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16@d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be` (`chat_template.jinja:99-106,189-194`; neste revision o `tokenizer_config.json` não embute o template, que fica no arquivo separado).
+
+- `continue_final_message` é um campo **top-level** de `/v1/chat/completions`, não uma chave de `chat_template_kwargs`; valores válidos: booleano, `"content"` ou `"reasoning_content"`. Como `add_generation_prompt` default é `true` e a combinação é rejeitada, o handoff precisa enviar `add_generation_prompt=false`.
+- Booleano/`AUTO` não basta: com `reasoning_content` preenchido e `content` vazio ele vira continuação de **reasoning**. A Fase 2 usa explicitamente `continue_final_message="content"` para fechar o raciocínio e continuar a resposta final.
+- A mensagem final precisa ter a chave `content` (mesmo vazia, pois o parser exige `content` ou `tool_calls`) e o CoT em `reasoning_content`; não se deve embutir `<think>...</think>` em `content`. O template Dory2 renderiza esse par como `<think>\n{reasoning_content}</think>{content}`.
+- `chat_template_kwargs.enable_thinking` aceita booleano (`true`/`false`); string é rejeitada. Apesar de `false` produzir normalmente `<think></think>`, no commit pinado a reconstrução de continuação procura o marcador completo `<think>\n` do prompt de geração. Com `false`, esse marcador não existe e o prefixo pode ser duplicado/malformado; por isso o handoff mantém `enable_thinking=true`. A continuação `"content"` já injeta `</think>`, portanto a geração ainda começa como conteúdo final.
+- `stop` como string ou array é aceito tanto em `/v1/chat/completions` quanto em `/v1/completions`, mas `/v1/completions` é prompt cru e não implementa continuação de `assistant`/chat template. O handoff exige `/v1/chat/completions` com `--jinja`.
+
 ## Arquitetura de execução e orçamento
 
 1. **Fase 1 (`think_base_url`, `dory2.num_loops=int:1`):** gera CoT com `thinking=True`, `stop=["</think>"]` e teto `p1_budget = min(max_tokens, think_max_tokens ou max_tokens - min_code_tokens)`.
 2. **Guarda de truncamento:** se a Fase 1 truncar (`finish_reason == "length"`) sem fechar `</think>` ou esgotar `max_tokens`, a Fase 2 é **pulada** (`p2_skipped=True`, `truncated=True`, `empty=True`) para não gastar prefill em vão.
-3. **Fase 2 (`code_base_url`, `dory2.num_loops=int:2`):** envia `messages` com o prefixo `assistant: "<think>\n{reasoning}\n</think>\n"`, `enable_thinking=False`, `continue_final_message=True`, orçamento restante `max_tokens - p1_completion_tokens`, sem compartilhar KV cache com a Fase 1.
+3. **Fase 2 (`code_base_url`, `dory2.num_loops=int:2`):** envia `messages` terminando em `assistant` com `content=""` e `reasoning_content` com o CoT cru, mais `add_generation_prompt=false`, `continue_final_message="content"`, `chat_template_kwargs={"enable_thinking": true}` e orçamento restante `max_tokens - p1_completion_tokens`, sem compartilhar KV cache com a Fase 1.
 
 ## Métricas registradas
 
@@ -55,5 +65,5 @@ python -m scripts.dory2_phase compare \
 
 - **Sem reuso de KV entre loops:** a Fase 2 re-prefilla `prompt + CoT` do zero no endpoint `L=2`; para CoTs muito longas, o custo de prefill (`76/52 = 1.462x` por token) pode superar a economia do decode em `L=1`.
 - **Dois servidores simultâneos:** em GPUs de 8 GB VRAM (RTX 4060 / 5060 Ti), não tente rodar `8081` e `8082` na mesma GPU; distribua os endpoints em dois PCs da lan house ou rode os shards sequencialmente trocando o servidor.
-- **Template de continuação de assistente:** requer `llama-server` com `--jinja --reasoning on` suportando continuação da última mensagem de `assistant` (`continue_final_message`).
+- **Template de continuação de assistente:** requer `/v1/chat/completions` com `--jinja` no fork pinado (ou implementação com o mesmo contrato); `/v1/completions` não serve para este handoff.
 - **Equivalência aproximada:** como o re-prefill recalcula KV da CoT em `K=2`, a distribuição pós-`</think>` difere levemente de um Move 37 por token com KV compartilhado.

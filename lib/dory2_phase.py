@@ -59,9 +59,7 @@ class PhaseConfig:
 def build_handoff_messages(prompt: str, reasoning: str, system_prompt: str | None = None) -> list[dict[str, str]]:
     msgs: list[dict[str, str]] = [{"role": "system", "content": system_prompt}] if system_prompt else []
     msgs.append({"role": "user", "content": prompt})
-    body = reasoning.strip()
-    prefix = f"<think>\n{body}\n{THINK_CLOSE}\n" if body else f"<think>\n{THINK_CLOSE}\n"
-    msgs.append({"role": "assistant", "content": prefix})
+    msgs.append({"role": "assistant", "content": "", "reasoning_content": reasoning.strip()})
     return msgs
 
 
@@ -152,12 +150,15 @@ def make_two_phase_generate_fn(
                 model=phase_cfg.code_model,
                 max_tokens=rem,
                 seed=seed,
-                thinking=False,
+                thinking=True,
                 temperature=temperature,
                 top_p=top_p,
                 extra_body={
                     "messages": build_handoff_messages(prompt, reasoning, system_prompt=system_prompt),
-                    "chat_template_kwargs": {"enable_thinking": False, "continue_final_message": True},
+                    "add_generation_prompt": False,
+                    "continue_final_message": "content",
+                    # The pinned continuation implementation requires the true-shaped generation prompt.
+                    "chat_template_kwargs": {"enable_thinking": True},
                 },
                 **sys_kw,
             )
