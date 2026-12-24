@@ -906,6 +906,7 @@ def run_attempt(
                         model=config.alias,
                         max_tokens=config.max_tokens,
                         seed=config.seed,
+                        thinking=False,
                         timeout=remaining,
                         num_loops=config.loops,
                     )
@@ -921,8 +922,11 @@ def run_attempt(
                 else:
                     probe_elapsed_s = monotonic_fn() - probe_started
                     content = response.get("content") if isinstance(response, dict) else None
+                    reasoning = response.get("reasoning") if isinstance(response, dict) else None
                     explicit_error = response.get("error") if isinstance(response, dict) else "resposta não é objeto"
                     empty_flag = bool(response.get("empty")) if isinstance(response, dict) else True
+                    has_content = isinstance(content, str) and bool(content.strip()) and not empty_flag
+                    has_reasoning = isinstance(reasoning, str) and bool(reasoning.strip())
                     if explicit_error:
                         stderr_now = _read_stderr_file(stderr_file) or _process_stderr_fallback(process)
                         detail = f"Resposta de verificação contém erro: {explicit_error}"
@@ -931,7 +935,7 @@ def run_attempt(
                             classify_failure_text(str(explicit_error), stderr_now),
                             detail + " " + stderr_now,
                         )
-                    elif not isinstance(content, str) or not content.strip() or empty_flag:
+                    elif not (has_content or has_reasoning):
                         failure = (
                             "failed",
                             ERROR_CONTRACT,
