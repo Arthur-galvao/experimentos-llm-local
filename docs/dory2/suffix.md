@@ -161,6 +161,7 @@ python -m scripts.dory2_suffix \
   --mode phase_b --execute \
   --data /lan/data/train.jsonl \
   --model-path /lan/models/Dory2-BF16 \
+  --output-dir outputs/dory2_suffix/run01 \
   --resume-adapter outputs/dory2_suffix/run01/checkpoint_latest.pt
 ```
 
@@ -181,8 +182,10 @@ Contrato previsto:
 
 A implementação usa autograd customizado por chunk e recomputa logits no backward em vez de reter todos os chunks `[N,vocab]`. Isso reduz retenção de memória da cabeça de linguagem, mas não checkpointa todo o sufixo nem valida ainda um loop GRPO completo, amostragem, vantagens ou KL.
 
-## Limitações atuais
+## Limitações atuais e ambiente Windows/WSL2
 
+- **CLI vs. treino real (`--execute`):** o modo dry-run/planejamento (`python -m scripts.dory2_suffix` sem `--execute`) é multiplataforma (funciona em Windows nativo; sem `/proc/self/status` nem `resource`, `MemoryProbe` reporta `ram_measured: false` sem fabricar medidas). Já o **treino real (`--execute`)** requer **Linux ou WSL2 com CUDA + Triton + `fla-core >= 0.5.2`** (não suporta execução de treino FLA no Windows nativo).
+- **Limite de RAM padrão no WSL2 (50% da RAM do Windows):** por padrão, o WSL2 expõe apenas ~50% da RAM física do host (~12 GiB em PCs de 24 GB como RTX 5060 Ti e ~16 GiB em PCs de 32 GB como RTX 4060). Como `phase_a`/`all` exigem ~15,8 GiB de RAM efetiva (incluindo pico de carregamento de shard `safetensors`), o preflight em `--execute` respeita a RAM efetivamente visível em `/proc/meminfo` e bloqueará execuções subdimensionadas. Ajuste `%UserProfile%\.wslconfig` antes de rodar `--execute` no WSL2 (ex.: `memory=18GB`–`20GB` em PCs de 24 GB RAM; `memory=24GB`–`28GB` em PCs de 32 GB RAM).
 - O caminho Torch real é implementação estática revisada contra o upstream, mas não foi validado nesta sessão com GPU, pesos reais ou dependências CUDA.
 - A compatibilidade confirmada estaticamente é a interface upstream (`gated_delta_product="fla"`, `fla-core >= 0.5.2`, CUDA/BF16). Suporte operacional específico de Triton/FLA às arquiteturas RTX 4060 e RTX 5060 Ti só pode ser comprovado no primeiro run real.
 - Os doubles offline NumPy cobrem o contrato matemático de separação prefixo/sufixo, shift causal, padding, CE chunked e gradientes LoRA em modelo minúsculo; eles não substituem validação no hardware final.

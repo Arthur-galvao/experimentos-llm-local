@@ -21,13 +21,17 @@ import hashlib
 import json
 import math
 import os
-import resource
 import shutil
 import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
+
+try:
+    import resource
+except ImportError:  # Windows nativo não possui o módulo POSIX `resource`.
+    resource = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -256,8 +260,8 @@ def identity_digest(identity: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def current_rss_bytes() -> int:
-    """RSS atual em Linux; fallback para pico de `resource` quando /proc não existe."""
+def current_rss_bytes() -> int | None:
+    """RSS atual em Linux/WSL2; fallback POSIX via `resource`, ou `None` sem telemetria (ex.: Windows nativo)."""
     try:
         with open("/proc/self/status", "r", encoding="utf-8") as fh:
             for line in fh:
@@ -265,12 +269,34 @@ def current_rss_bytes() -> int:
                     return int(line.split()[1]) * 1024
     except OSError:
         pass
-    # ru_maxrss é KiB em Linux e bytes em alguns BSDs; este ambiente alvo é Linux.
+    if resource is None:
+        return None
+    # ru_maxrss é KiB em Linux e bytes em alguns BSDs; este ambiente alvo é Linux/WSL2.
     return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
 
 
+def detect_visible_ram_gib() -> float | None:
+    """Lê MemTotal visível em `/proc/meminfo` (Linux/WSL2); retorna `None` fora de Linux."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024.0**2)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def is_wsl2() -> bool:
+    """Detecta ambiente WSL/WSL2 via `/proc/version` sem executar subprocessos."""
+    try:
+        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+
+
 class MemoryProbe:
-    """Mede pico RSS por polling leve e pico CUDA real quando torch/CUDA existem."""
+    """Mede pico RSS por polling leve e pico CUDA real quando disponíveis (sem inventar medidas)."""
 
     def __init__(self, phase: str, device: str = "cpu", interval_s: float = 0.02) -> None:
         self.phase = phase
@@ -278,19 +304,26 @@ class MemoryProbe:
         self.interval_s = interval_s
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._ram_peak = 0
-        self._ram_start = 0
+        self._ram_peak: int | None = None
+        self._ram_start: int | None = None
+        self._ram_measured = False
         self._torch: Any = None
         self._cuda = False
 
     def _poll(self) -> None:
         while not self._stop.is_set():
-            self._ram_peak = max(self._ram_peak, current_rss_bytes())
+            sample = current_rss_bytes()
+            if sample is not None:
+                self._ram_measured = True
+                self._ram_peak = sample if self._ram_peak is None else max(self._ram_peak, sample)
             time.sleep(self.interval_s)
 
     def __enter__(self) -> "MemoryProbe":
-        self._ram_start = current_rss_bytes()
-        self._ram_peak = self._ram_start
+        start = current_rss_bytes()
+        if start is not None:
+            self._ram_measured = True
+            self._ram_start = start
+            self._ram_peak = start
         try:
             import torch  # type: ignore
 
@@ -301,25 +334,37 @@ class MemoryProbe:
         except Exception:
             self._torch = None
             self._cuda = False
-        self._thread = threading.Thread(target=self._poll, daemon=True)
-        self._thread.start()
+        if self._ram_measured:
+            self._thread = threading.Thread(target=self._poll, daemon=True)
+            self._thread.start()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self._ram_peak = max(self._ram_peak, current_rss_bytes())
+        sample = current_rss_bytes()
+        if sample is not None:
+            self._ram_measured = True
+            self._ram_peak = sample if self._ram_peak is None else max(self._ram_peak, sample)
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=0.2)
 
     def result(self) -> dict[str, Any]:
-        out = {
+        ram_delta = (
+            max(0, self._ram_peak - self._ram_start)
+            if self._ram_measured and self._ram_peak is not None and self._ram_start is not None
+            else None
+        )
+        out: dict[str, Any] = {
             "phase": self.phase,
-            "ram_start_bytes": self._ram_start,
-            "ram_peak_bytes": self._ram_peak,
-            "ram_delta_bytes": max(0, self._ram_peak - self._ram_start),
-            "vram_peak_bytes": 0,
+            "ram_start_bytes": self._ram_start if self._ram_measured else None,
+            "ram_peak_bytes": self._ram_peak if self._ram_measured else None,
+            "ram_delta_bytes": ram_delta,
+            "ram_measured": self._ram_measured,
+            "vram_peak_bytes": 0 if self._cuda else None,
             "cuda_measured": self._cuda,
         }
+        if not self._ram_measured:
+            out["ram_unavailable_reason"] = "telemetria RSS indisponível neste SO (sem /proc/self/status nem módulo POSIX resource)"
         if self._cuda and self._torch is not None:
             out["vram_peak_bytes"] = int(self._torch.cuda.max_memory_allocated(self._torch.device(self.device)))
         return out
@@ -1412,10 +1457,10 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
         raise SuffixValidationError(f"mode inválido no preflight: {mode}")
     bytes_per_weight = 2 if cfg.dtype == "bfloat16" else 4
     scale = bytes_per_weight / 2
+    cuda_overhead_gib = 0.55
     prefix_resident_gib = (0.75 + 1.63 + 2.81) * scale
     suffix_weights_gib = (1.72 + 0.75) * scale
-    streaming_prefix_peak_gib = max(0.75 + 1.63, 2.81) * scale + 0.15
-    phase_a_peak_gib = streaming_prefix_peak_gib if cfg.prefix_streaming else prefix_resident_gib + 0.7
+    streaming_prefix_weights_gib = max(0.75 + 1.63, 2.81) * scale
     state_bytes_per_token = DORY2_ARCH["hidden_size"] * bytes_per_weight
     cache_gib = num_examples * cfg.max_seq_len * state_bytes_per_token / (1024**3)
     cache_resident_gib = cfg.micro_batch_size * cfg.max_seq_len * state_bytes_per_token / (1024**3)
@@ -1424,6 +1469,24 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     num_suffix_layers = len(SUFFIX_LAYER_TYPES)
     effective_group = min(cfg.checkpoint_group_size or num_suffix_layers, num_suffix_layers)
     batch_tokens = cfg.micro_batch_size * cfg.max_seq_len
+    torch_gdp_bytes_per_layer = (
+        batch_tokens
+        * 4
+        * (DORY2_ARCH["linear_num_householder"] + 1)
+        * DORY2_ARCH["linear_num_value_heads"]
+        * DORY2_ARCH["linear_key_head_dim"]
+        * DORY2_ARCH["linear_value_head_dim"]
+    )
+    # Fase A sob torch.no_grad(): ativações forward do microbatch + estado temporário de 1 camada
+    # GDP quando backend_gdp=torch + overhead CUDA, somados aos pesos do estágio ativo.
+    phase_a_activation_bytes = batch_tokens * DORY2_ARCH["hidden_size"] * bytes_per_weight * 8
+    phase_a_torch_gdp_bytes = torch_gdp_bytes_per_layer if cfg.backend_gdp == "torch" else 0
+    phase_a_weights_gib = streaming_prefix_weights_gib if cfg.prefix_streaming else prefix_resident_gib
+    phase_a_peak_gib = (
+        phase_a_weights_gib
+        + (phase_a_activation_bytes + phase_a_torch_gdp_bytes) / (1024**3)
+        + cuda_overhead_gib
+    )
     checkpoint_inputs_bytes = math.ceil(num_suffix_layers / effective_group) * batch_tokens * DORY2_ARCH["hidden_size"] * bytes_per_weight
     # Multiplicador estático conservador: cobre projeções/estados intermediários do mixer
     # e temporários de backward por camada recomputada, sem pretender modelar workspaces de driver.
@@ -1439,20 +1502,12 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
                 max_gdp_in_group,
                 sum(1 for kind in SUFFIX_LAYER_TYPES[start : start + group_size_for_gdp] if kind == "linear_attention"),
             )
-        torch_gdp_state_bytes = (
-            max_gdp_in_group
-            * batch_tokens
-            * 4
-            * (DORY2_ARCH["linear_num_householder"] + 1)
-            * DORY2_ARCH["linear_num_value_heads"]
-            * DORY2_ARCH["linear_key_head_dim"]
-            * DORY2_ARCH["linear_value_head_dim"]
-        )
+        torch_gdp_state_bytes = max_gdp_in_group * torch_gdp_bytes_per_layer
     else:
         torch_gdp_state_bytes = 0
     activation_bytes = checkpoint_inputs_bytes + recompute_working_bytes + ce_chunk_bytes + torch_gdp_state_bytes
     activation_gib = activation_bytes / (1024**3)
-    phase_b_peak_gib = suffix_weights_gib + optim_gib + activation_gib + 0.55
+    phase_b_peak_gib = suffix_weights_gib + optim_gib + activation_gib + cuda_overhead_gib
     ram_model_gib = DORY2_BF16_WEIGHT_GIB * scale
     fits_a = phase_a_peak_gib < cfg.vram_gb - 0.45
     fits_b = phase_b_peak_gib < cfg.vram_gb - 0.45
@@ -1460,7 +1515,16 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     # Nos modos que carregam o prefixo (all/phase_a), load_file de um shard safetensors soma ~4,1 GiB temporários.
     shard_load_peak_gib = 4.1 if mode != "phase_b" else 0.0
     required_ram_gib = ram_model_gib + cache_resident_gib + 4.0 + shard_load_peak_gib
-    fits_ram = required_ram_gib < cfg.ram_gb
+    visible_ram_gib = detect_visible_ram_gib()
+    wsl2_detected = is_wsl2()
+    # Em execução real (--execute), respeitar o teto de RAM efetivamente visível no SO/WSL2
+    # (o WSL2 limita por padrão a ~50% da RAM do Windows se .wslconfig não for ajustado).
+    effective_ram_gb = (
+        min(cfg.ram_gb, visible_ram_gib)
+        if (not cfg.dry_run and visible_ram_gib is not None)
+        else cfg.ram_gb
+    )
+    fits_ram = required_ram_gib < effective_ram_gb
     check_a = mode in {"all", "phase_a"}
     check_b = mode in {"all", "phase_b"}
     fits_vram_mode = (fits_a if check_a else True) and (fits_b if check_b else True)
@@ -1481,7 +1545,14 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     if check_b and not fits_b:
         warnings.append(f"Fase B estimada em {phase_b_peak_gib:.2f} GiB; reduza max_seq_len/rank/checkpoint_group_size")
     if not fits_ram:
-        warnings.append(f"RAM/cache estimada alta ({required_ram_gib:.2f} GiB); use cache em SSD e streaming por microbatch")
+        if not cfg.dry_run and visible_ram_gib is not None and visible_ram_gib < cfg.ram_gb:
+            wsl_hint = " (WSL2 limita por padrão a 50% da RAM do Windows; aumente memory= em .wslconfig)" if wsl2_detected else ""
+            warnings.append(
+                f"RAM/cache estimada ({required_ram_gib:.2f} GiB) excede a RAM efetivamente visível "
+                f"({effective_ram_gb:.2f} GiB vs {cfg.ram_gb:.1f} GiB configurados){wsl_hint}"
+            )
+        else:
+            warnings.append(f"RAM/cache estimada alta ({required_ram_gib:.2f} GiB); use cache em SSD e streaming por microbatch")
     fits_full_bf16, full_bf16_msg = check_vram_fits_initialization(cfg.vram_gb, cfg.dtype)
     fits_mode = (fits_a or not check_a) and (fits_b or not check_b) and fits_ram
     result = {
@@ -1491,6 +1562,8 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
         "fits_phase_b": fits_b,
         "fits_ram_cache": fits_ram,
         "phase_a_estimated_vram_gib": round(phase_a_peak_gib, 3),
+        "phase_a_activation_estimated_gib": round(phase_a_activation_bytes / (1024**3), 3),
+        "phase_a_torch_gdp_state_estimated_gib": round(phase_a_torch_gdp_bytes / (1024**3), 3),
         "phase_b_estimated_vram_gib": round(phase_b_peak_gib, 3),
         "activation_estimated_gib": round(activation_gib, 3),
         "lora_params_estimate": lora_params_est,
@@ -1503,6 +1576,9 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
         "cache_ram_microbatch_estimated_gib": round(cache_resident_gib, 3),
         "cpu_resident_model_gib": round(ram_model_gib, 3),
         "required_ram_estimate_gib": round(required_ram_gib, 3),
+        "effective_ram_limit_gib": round(effective_ram_gb, 3),
+        "visible_ram_gib": round(visible_ram_gib, 3) if visible_ram_gib is not None else None,
+        "wsl2_detected": wsl2_detected,
         "hardware_profile": cfg.hardware_profile,
         "configured_memory_gb": {"vram": cfg.vram_gb, "ram": cfg.ram_gb},
         "backend_gdp": cfg.backend_gdp,
@@ -1554,9 +1630,9 @@ def build_dry_run_plan(cfg: Dory2SuffixConfig, *, mode: str = "all") -> dict[str
         "preflight": suffix_preflight(cfg, num_examples=len(examples), mode=mode) if examples else None,
         "data_summary": data_summary,
         "real_lan_commands": {
-            "phase_a": "python -m scripts.dory2_suffix --mode phase_a --execute --data <train.jsonl> --model-path /lan/models/Dory2-BF16",
+            "phase_a": "python -m scripts.dory2_suffix --mode phase_a --execute --prefix-streaming --data <train.jsonl> --model-path /lan/models/Dory2-BF16",
             "phase_b": "python -m scripts.dory2_suffix --mode phase_b --execute --data <train.jsonl> --model-path /lan/models/Dory2-BF16",
-            "all": "python -m scripts.dory2_suffix --mode all --execute --data <train.jsonl> --model-path /lan/models/Dory2-BF16",
+            "all": "python -m scripts.dory2_suffix --mode all --execute --prefix-streaming --data <train.jsonl> --model-path /lan/models/Dory2-BF16",
         },
     }
 
@@ -1658,7 +1734,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
     """Pipeline real LAN. É propositalmente explícito e falha cedo sem dependências/pesos locais."""
     cfg.validate()
     if cfg.dry_run:
-        return build_dry_run_plan(cfg)
+        return build_dry_run_plan(cfg, mode=mode)
     torch = _require_torch()
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
