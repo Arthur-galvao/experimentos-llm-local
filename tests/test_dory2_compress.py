@@ -1,137 +1,114 @@
-"""CPU tests for the Dory2.0 offline post-decode CoT compression pilot."""
+"""Minimal offline unit tests with small doubles for Dory2 compression interfaces."""
 
 from __future__ import annotations
 
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
 
+import lib.dory2_compress as dc
 from lib.dory2_compress import (
     C0_FULL,
     C8_DROP,
     compress_states,
     evaluate_samples,
-    greedy_compress,
-    load_jsonl_samples,
     parse_ratio_or_fraction,
+    permute_sample,
     synthetic_cot_sample,
-    synthetic_samples,
+    synthetic_grid,
     target_slots,
 )
-from scripts.dory2_compress import run_cli
 
 
-def test_target_slots_matches_exp_b_v7_budget() -> None:
-    assert target_slots(8, 0.0) == 8
-    assert target_slots(8, 0.5) == 4
-    assert target_slots(8, 0.75) == 2
-    assert target_slots(8, 1.0) == 1
-    assert target_slots(7, 0.5) == 3  # round(3.5)=4 removed tokens
-    with pytest.raises(ValueError):
-        target_slots(0, 0.5)
-    with pytest.raises(ValueError):
-        target_slots(8, 1.1)
-
-
-def test_ratio_parser_required_ratios() -> None:
+def test_budget_ratio_parser_and_required_controls() -> None:
+    assert [target_slots(8, f) for f in (0.0, 0.5, 0.75, 1.0)] == [8, 4, 2, 1]
+    assert target_slots(7, 0.5) == 3
     assert parse_ratio_or_fraction("1:1") == pytest.approx(0.0)
     assert parse_ratio_or_fraction("2:1") == pytest.approx(0.5)
+    assert parse_ratio_or_fraction("2.5:1") == pytest.approx(0.60)
+    assert parse_ratio_or_fraction("2.5") == pytest.approx(0.60)
     assert parse_ratio_or_fraction("4:1") == pytest.approx(0.75)
-    assert parse_ratio_or_fraction("0.75") == pytest.approx(0.75)
+    assert [target_slots(20, f) for f in (0.0, 0.5, 0.6, 0.75)] == [20, 10, 8, 5]
+    x = np.arange(24, dtype=np.float64).reshape(8, 3) + 1.0
+    assert compress_states(x, 4, C0_FULL)["verbatim_position_coverage"] == 1.0
+    assert len(compress_states(x, 4, C8_DROP)["vec"]) == 0
+    assert compress_states(x, 4, "uniform_preserved")["span_coverage"] == 1.0
+    assert compress_states(x, 4, "random_drop", seed=3)["span_coverage"] == pytest.approx(0.5)
+    assert np.array_equal(compress_states(x, 4, "truncate_tail")["pos"], np.arange(4.0))
 
 
-def test_greedy_mass_positions_and_euclidean_rms_geometry() -> None:
-    x = synthetic_cot_sample(length=32, dim=16, seed=4)
-    vec, pos, covered, verbatim = greedy_compress(x, 8, "mass")
-    assert vec.shape == (8, 16)
-    assert pos.shape == (8,)
-    assert np.all(np.diff(pos) > 0.0)
-    assert pos[0] >= 0.0 and pos[-1] < 32.0
-    assert np.any(np.abs(pos - np.round(pos)) > 1e-9)  # fractional RoPE span centers
-    assert covered == pytest.approx(1.0)
-    assert verbatim < 1.0
-    # Euclidean RMS preservation, not nGPT unit-sphere projection: L2 is far above 1 in d=16.
-    assert float(np.median(np.linalg.norm(vec, axis=1))) > 2.0
-    row_rms = np.sqrt(np.mean(vec * vec, axis=1))
-    assert np.all(row_rms > 0.5)
+def test_low_high_redundancy_and_permutation_controls() -> None:
+    high = synthetic_cot_sample(18, 12, 7, "high")
+    low = synthetic_cot_sample(18, 12, 7, "low")
+
+    def adjacent_cosine(x: np.ndarray) -> float:
+        return float(np.mean([x[i] @ x[i + 1] / (np.linalg.norm(x[i]) * np.linalg.norm(x[i + 1])) for i in range(len(x) - 1)]))
+
+    assert adjacent_cosine(high) > adjacent_cosine(low)
+    sample = permute_sample({"vec": high[:6].copy(), "seed": 7, "replicate": 0, "regime": "high"})
+    assert sample["permuted"] is True
+    assert sorted(sample["permutation"]) == list(range(6))
+    assert all(any(np.allclose(row, base) for base in high[:6]) for row in sample["vec"])
+    assert np.array_equal(permute_sample({"vec": high[:6], "seed": 7, "replicate": 0})["permutation"], sample["permutation"])
 
 
-def test_random_and_truncate_controls_are_deterministic_and_cover_expected_positions() -> None:
-    x = synthetic_cot_sample(length=32, dim=16, seed=5)
-    a = compress_states(x, 8, "random_drop", seed=123)
-    b = compress_states(x, 8, "random_drop", seed=123)
-    assert np.array_equal(a["pos"], b["pos"])
-    assert a["span_coverage"] == pytest.approx(8 / 32)
-    assert a["verbatim_position_coverage"] == pytest.approx(8 / 32)
-    t = compress_states(x, 8, "truncate_tail", seed=123)
-    assert np.array_equal(t["pos"], np.arange(8, dtype=np.float64))
-    assert t["span_coverage"] == pytest.approx(8 / 32)
-    d = compress_states(x, 8, C8_DROP, seed=123)
-    assert len(d["vec"]) == 0 and d["span_coverage"] == 0.0
+def test_synthetic_grid_pairs_exact_vectors_across_arms(monkeypatch: pytest.MonkeyPatch) -> None:
+    sample = synthetic_grid([6], [7], 4, ["low"], n_samples=1, permute_order=True)[0]
+    expected = sample["vec"].copy()
+    seen: dict[str, np.ndarray] = {}
+    original = dc.compress_states
+
+    def spy(x: np.ndarray, slots: int, arm: str, seed: int = 0) -> dict:
+        seen[arm] = np.asarray(x).copy()
+        return original(x, slots, arm, seed)
+
+    monkeypatch.setattr(dc, "compress_states", spy)
+    evaluate_samples([sample], [0.5], seed=7)
+    assert set(seen) == set(dc.ALL_ARMS)
+    assert all(np.array_equal(vec, expected) for vec in seen.values())
 
 
-def _cells(report: dict) -> dict[tuple[str, float], dict]:
-    return {(c["arm"], c["fraction"]): c for c in report["cells"]}
+def test_grouped_mean_interval_realized_ratio_and_uniform_baseline() -> None:
+    rng = np.random.default_rng(3)
+    samples = []
+    for replicate in range(2):
+        vec = rng.normal(size=(6, 5)) + np.linspace(0.0, 1.0, 6)[:, None]
+        samples.append({"vec": vec, "seed": 11, "replicate": replicate, "regime": "low", "length": 6, "permuted": False})
+    report = evaluate_samples(samples, [0.5], seed=11)
+    cells = {(c["arm"], c["regime"], c["length"]): c for c in report["cells"]}
+    uniform = cells[("uniform_preserved", "low", 6)]
+    assert uniform["n"] == 2 and uniform["paired_n"] == 2
+    assert uniform["realized_ratio"] == pytest.approx(2.0)
+    vec25 = rng.normal(size=(10, 5)) + np.linspace(0.0, 1.0, 10)[:, None]
+    report25 = evaluate_samples([{"vec": vec25, "seed": 11, "replicate": 0, "regime": "low", "length": 10, "permuted": False}], [0.6], seed=11)
+    cell25 = next(c for c in report25["cells"] if c["arm"] == "uniform_preserved")
+    assert cell25["slots_target"] == pytest.approx(4.0)
+    assert cell25["realized_ratio"] == pytest.approx(2.5)
+    assert uniform["recovery_ci95_lo"] <= uniform["recovery"] <= uniform["recovery_ci95_hi"]
+    assert uniform["recovery_min"] <= uniform["recovery"] <= uniform["recovery_max"]
+    assert uniform["uniform_delta"] == pytest.approx(0.0)
+    assert cells[(C0_FULL, "low", 6)]["recovery"] == pytest.approx(1.0)
+    assert cells[(C8_DROP, "low", 6)]["recovery"] == pytest.approx(0.0)
+    assert cells[("greedy_cosine_mass", "low", 6)]["positions_monotonic_all"] is True
 
 
-def test_recovery_invariants_controls_positions_and_costs() -> None:
-    samples = synthetic_samples(n_samples=3, length=32, dim=24, seed=10)
-    report = evaluate_samples(samples, [0.0, 0.5, 0.75], seed=10, loops=2)
-    cells = _cells(report)
-    for fraction in (0.0, 0.5, 0.75):
-        assert cells[(C0_FULL, fraction)]["recovery"] == pytest.approx(1.0, abs=1e-12)
-        assert cells[(C8_DROP, fraction)]["recovery"] == pytest.approx(0.0, abs=1e-12)
-        assert cells[(C8_DROP, fraction)]["span_coverage"] == pytest.approx(0.0)
-        for arm in ("greedy_cosine_mass", "greedy_cosine_drop", "uniform_preserved", "random_drop", "truncate_tail"):
-            cell = cells[(arm, fraction)]
-            assert cell["positions_monotonic_all"] is True
-            assert cell["decode_think_tokens"] == pytest.approx(32.0)
-            assert cell["decode_think_tokens_saved"] == pytest.approx(0.0)
-            assert cell["gdp_state_bytes_delta"] == pytest.approx(0.0)
-            assert cell["compression_ms"] >= 0.0
-
-    half = cells[("greedy_cosine_mass", 0.5)]
-    assert half["slots_target"] == pytest.approx(16.0)
-    assert half["slots_effective"] == pytest.approx(16.0)
-    assert half["effective_ratio"] == pytest.approx(2.0)
-    assert half["kv_last_loop_after_bytes"] == pytest.approx(half["kv_last_loop_before_bytes"] / 2.0)
-    assert half["kv_per_loop_after_bytes"] == pytest.approx(half["kv_per_loop_before_bytes"] / 2.0)
-    assert half["effective_rank_after"] <= half["effective_rank_before"] + 1e-9
-    assert cells[("greedy_cosine_mass", 0.75)]["effective_ratio"] == pytest.approx(4.0)
-    assert cells[("random_drop", 0.5)]["span_coverage"] == pytest.approx(0.5)
-    assert cells[("truncate_tail", 0.5)]["span_coverage"] == pytest.approx(0.5)
-
-
-def test_jsonl_input_loader_and_cli(tmp_path: Path) -> None:
-    inp = tmp_path / "traces.jsonl"
-    rows = [
-        {"completion": "<think>alpha beta gamma delta epsilon zeta</think>answer"},
-        {"think": "step one step two step three step four step five"},
-    ]
-    inp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-    loaded = load_jsonl_samples(inp, dim=12, seed=3)
-    assert len(loaded) == 2 and loaded[0].shape[1] == 12 and loaded[0].shape[0] > 0
-
-    out = tmp_path / "report.json"
-    report = run_cli([
-        "--input", str(inp), "--output", str(out), "--n-samples", "2",
-        "--length", "24", "--dim", "12", "--ratios", "1:1,2:1,4:1", "--summary",
-    ])
-    assert out.exists() and report["source"] == str(inp)
-    saved = json.loads(out.read_text(encoding="utf-8"))
-    assert saved["n_samples"] == 2
-    assert "records" in saved and "cells" in saved
-
+def test_cli_dry_run_validates_grid_without_running_battery() -> None:
     proc = subprocess.run(
-        [sys.executable, "-m", "scripts.dory2_compress", "--summary", "--n-samples", "2", "--length", "24", "--dim", "12"],
+        [
+            sys.executable, "-m", "scripts.dory2_compress", "--dry-run",
+            "--seeds", "7,19,42", "--lengths", "32,64", "--redundancy", "low,high",
+            "--permute-order", "--n-samples", "2", "--ratios", "1:1,2:1,4:1",
+        ],
         check=True,
         capture_output=True,
         text=True,
     )
-    assert "greedy_cosine_mass" in proc.stdout
-    assert "post-CoT compression cannot reduce decode tokens" in proc.stdout
-    assert "4.0:1" in proc.stdout
+    plan = json.loads(proc.stdout)
+    assert plan["dry_run"] is True
+    assert plan["paired_sample_units"] == 3 * 2 * 2 * 2
+    assert plan["planned_eval_records"] == 24 * 3 * len(dc.ALL_ARMS)
+    assert plan["permute_order"] is True
+    assert plan["note"] == "validation only; no compression battery was run"

@@ -1,9 +1,4 @@
-"""CLI for the offline CPU Dory2.0 post-decode CoT compression pilot.
-
-Examples:
-  python -m scripts.dory2_compress --summary
-  python -m scripts.dory2_compress --ratios 1:1,2:1,4:1 --input traces.jsonl --output report.json
-"""
+"""CLI for offline CPU Dory2.0 post-decode CoT compression pilots."""
 
 from __future__ import annotations
 
@@ -13,54 +8,78 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from lib.dory2_compress import evaluate_samples, load_jsonl_samples, parse_ratio_or_fraction, synthetic_samples
+from lib.dory2_compress import ALL_ARMS, REDUNDANCIES, evaluate_samples, load_jsonl_samples, parse_ratio_or_fraction, synthetic_grid
+
+
+def _csv(text: str, cast=str) -> list: return [cast(x.strip()) for x in str(text).split(",") if x.strip()]
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m scripts.dory2_compress",
-        description="Offline CPU proxy measurement of post-decode Dory2.0 CoT state compression (no weights, no network).",
+        description="Offline CPU proxy interface for post-decode Dory2.0 CoT compression (no weights, no network).",
     )
-    p.add_argument("--ratios", default="1:1,2:1,4:1", help="Comma list as ratios (1:1,2:1,4:1) or removal fractions (0,0.5,0.75).")
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--n-samples", type=int, default=8)
-    p.add_argument("--length", type=int, default=48, help="Synthetic CoT length L.")
+    p.add_argument("--ratios", default="1:1,2:1,4:1", help="Ratios (1:1,2:1,4:1) or removal fractions (0,0.5,0.75).")
+    p.add_argument("--seed", type=int, default=0, help="Base seed used when --seeds is omitted.")
+    p.add_argument("--seeds", default=None, help="Comma-separated exact seeds, e.g. 7,19,42.")
+    p.add_argument("--n-samples", type=int, default=1, help="Replicates per seed/length/redundancy cell.")
+    p.add_argument("--lengths", "--length", dest="lengths", default="48", help="Comma-separated synthetic CoT lengths.")
+    p.add_argument("--redundancy", default="high", help="Comma-separated regimes: low,high.")
+    p.add_argument("--permute-order", action="store_true", help="Apply deterministic row-order permutation control before paired evaluation.")
     p.add_argument("--dim", type=int, default=64, help="Synthetic/proxy state dimension.")
     p.add_argument("--loops", type=int, default=2, choices=(1, 2, 3, 4), help="Loop count only for KV accounting.")
     p.add_argument("--input", type=str, default=None, help="Optional light JSONL with completion containing <think>, or think/cot text.")
     p.add_argument("--output", type=str, default=None, help="Optional complete JSON report path.")
     p.add_argument("--summary", action="store_true", help="Print a compact human-readable aggregate table.")
+    p.add_argument("--dry-run", action="store_true", help="Validate and print the planned grid without running any experimental battery.")
     return p
 
 
 def _print_summary(report: dict) -> None:
     print(f"proxy={report['proxy']}  samples={report['n_samples']}  loops={report['loops']}")
-    print("arm                  f     ratio  recovery  loss    cov%  erankΔ  KVKB(last)  ms")
+    print("regime  L   perm  arm                  f     realized  rec[ci95]        unifΔ   cov%  KVKB  ms")
     for c in report["cells"]:
-        kv_after = c["kv_last_loop_after_bytes"] / 1024.0
-        erank_delta = c["effective_rank_before"] - c["effective_rank_after"]
-        print(
-            f"{c['arm']:<22} {c['fraction']:.2f}  {c['nominal_ratio']:>5.1f}:1  "
-            f"{c['recovery']:>8.3f}  {c['loss']:.4f}  {100*c['span_coverage']:>4.0f}  "
-            f"{erank_delta:>6.2f}  {kv_after:>9.1f}  {c['compression_ms']:.3f}"
-        )
+        print(f"{c['regime']:<7} {c['length']:<3} {str(c['permuted']):<5} {c['arm']:<22} {c['fraction']:.2f}  "
+              f"{c['realized_ratio']:>7.2f}  {c['recovery']:.3f}[{c['recovery_ci95_lo']:.3f},{c['recovery_ci95_hi']:.3f}]  "
+              f"{c['uniform_delta']:+.3f}  {100*c['span_coverage']:>4.0f}  {c['kv_last_loop_after_bytes']/1024.0:>6.1f}  {c['compression_ms']:.3f}")
     print(report["decode_note"])
     print(report["gdp_note"])
 
 
 def run_cli(argv: Sequence[str] | None = None) -> dict:
     args = build_parser().parse_args(argv)
-    fractions = [parse_ratio_or_fraction(x) for x in args.ratios.split(",") if x.strip()]
-    if not fractions:
-        raise ValueError("--ratios must contain at least one value")
+    fractions = [parse_ratio_or_fraction(x) for x in _csv(args.ratios)]
+    seeds = _csv(args.seeds, int) if args.seeds else [args.seed]
+    lengths = _csv(args.lengths, int)
+    redundancies = _csv(args.redundancy, str)
+    if not fractions or not seeds or not lengths or not redundancies:
+        raise ValueError("ratios, seeds, lengths and redundancy must each contain at least one value")
+    bad = sorted(set(redundancies) - set(REDUNDANCIES))
+    if bad:
+        raise ValueError(f"unsupported redundancy regimes: {bad}; use low,high")
+    if args.n_samples < 1 or args.dim < 1 or any(x < 1 for x in lengths) or any(not 0.0 <= f <= 1.0 for f in fractions):
+        raise ValueError("n-samples/dim/lengths must be positive and ratios must map to fractions in [0,1]")
+    if args.dry_run:
+        input_units = None
+        if args.input:
+            input_units = min(args.n_samples, sum(1 for line in Path(args.input).open(encoding="utf-8") if line.strip()))
+        units = input_units if input_units is not None else len(seeds) * len(lengths) * len(redundancies) * args.n_samples
+        plan = {
+            "dry_run": True, "input": args.input, "seeds": seeds, "lengths": lengths, "redundancies": redundancies,
+            "permute_order": args.permute_order, "fractions": fractions, "paired_sample_units": units,
+            "arms": list(ALL_ARMS), "planned_eval_records": units * len(fractions) * len(ALL_ARMS), "note": "validation only; no compression battery was run",
+        }
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return plan
+
     if args.input:
-        samples = load_jsonl_samples(args.input, args.dim, args.seed, args.n_samples)
+        samples = load_jsonl_samples(args.input, args.dim, args.seed, args.n_samples, args.permute_order)
         source = str(args.input)
     else:
-        samples = synthetic_samples(args.n_samples, args.length, args.dim, args.seed)
+        samples = synthetic_grid(lengths, seeds, args.dim, redundancies, args.n_samples, args.permute_order)
         source = "synthetic_deterministic_cpu"
     report = evaluate_samples(samples, fractions, seed=args.seed, loops=args.loops)
-    report.update({"source": source, "seed": args.seed, "ratios_requested": args.ratios})
+    report.update({"source": source, "seed": args.seed, "seeds": seeds, "lengths": lengths, "redundancies": redundancies, "ratios_requested": args.ratios})
     if args.output:
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -68,14 +87,11 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
     if args.summary:
         _print_summary(report)
     else:
-        slim = {k: v for k, v in report.items() if k != "records"}
-        print(json.dumps(slim, indent=2, sort_keys=True))
+        print(json.dumps({k: v for k, v in report.items() if k != "records"}, indent=2, sort_keys=True))
     return report
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    run_cli(argv)
-    return 0
+def main(argv: Sequence[str] | None = None) -> int: run_cli(argv); return 0
 
 
 if __name__ == "__main__":
