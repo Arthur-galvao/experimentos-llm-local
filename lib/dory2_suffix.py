@@ -1320,6 +1320,9 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                 move_prefix_to_device(model, cfg.device)
             root = Path(cfg.cache_dir)
             root.mkdir(parents=True, exist_ok=True)
+            run_subdir = f"entries_{time.time_ns()}"
+            entries_dir = root / run_subdir
+            entries_dir.mkdir(parents=True, exist_ok=True)
             entries_meta = []
             for start in range(0, len(examples), cfg.micro_batch_size):
                 group = list(examples[start : start + cfg.micro_batch_size])
@@ -1331,6 +1334,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                     n = len(ex.input_ids)
                     idx = start + row
                     fname = _safe_entry_name(ex.task_id, idx) + ".pt"
+                    rel_path = f"{run_subdir}/{fname}"
                     payload = {
                         "state": state[row, :n].cpu(),
                         "cond": cond.cpu(),
@@ -1339,9 +1343,9 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                         "input_ids": torch.as_tensor(ex.input_ids, dtype=torch.long),
                         "task_id": ex.task_id,
                     }
-                    torch.save(payload, root / fname)
+                    torch.save(payload, entries_dir / fname)
                     digest = torch_tensor_digest(payload["state"])
-                    entries_meta.append({"task_id": ex.task_id, "file": fname, "shape": list(payload["state"].shape), "state_sha256": digest})
+                    entries_meta.append({"task_id": ex.task_id, "file": rel_path, "shape": list(payload["state"].shape), "state_sha256": digest})
             manifest = {
                 "schema": CACHE_SCHEMA_VERSION,
                 "identity": identity,
@@ -1349,7 +1353,9 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
                 "format": "torch-pt",
                 "entries": entries_meta,
             }
-            (root / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp_manifest = root / f".manifest.{time.time_ns()}.tmp"
+            tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp_manifest.replace(root / "manifest.json")
         memory["phase_a"] = probe.result()
         return {"examples": len(examples), "cache_dir": str(root)}
 
