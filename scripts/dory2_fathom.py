@@ -97,6 +97,8 @@ def main(argv: Sequence[str] | None = None, *, base_generate_fn: Any = None, tas
         return 0
     if not args.benchmark or not args.output:
         raise SystemExit("--benchmark e --output são obrigatórios fora do modo --demo")
+    if args.phase_log and Path(args.output).resolve() == Path(args.phase_log).resolve():
+        raise SystemExit("--phase-log não pode apontar para o mesmo arquivo que --output")
     fcfg = FathomConfig(arm=args.arm, plan_max_tokens=args.plan_max_tokens)
     phase_log: list[dict[str, Any]] = []
     gen = make_generate_fn(fcfg, base_generate_fn=base_generate_fn, phase_log=phase_log,
