@@ -362,9 +362,11 @@ def make_attempt_command(config: FitConfig, ngl: int) -> CommandSpec:
         # Mesma convenção de scripts/dory2_matrix.py: --server substitui apenas
         # o executável; todos os flags e metadados gerados pelo builder permanecem.
         argv = [config.server, *argv[1:]]
+    env = dict(spec.env)
+    env["CUDA_VISIBLE_DEVICES"] = str(config.gpu_index)
     return CommandSpec(
         argv=argv,
-        env=dict(spec.env),
+        env=env,
         cwd=spec.cwd,
         description=spec.description,
     )
@@ -1002,6 +1004,7 @@ def execute_fit(
             selected = {
                 "ngl": record["ngl"],
                 "argv": list(item["argv"]),
+                "env": dict(item.get("env", {})),
                 "shell": item["shell"],
                 "memory_estimate": dict(item["memory_estimate"]),
                 "gpu_peak_mib": record["gpu_peak_mib"],
