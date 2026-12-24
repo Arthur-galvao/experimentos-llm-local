@@ -38,7 +38,7 @@ def _positions_outside_fenced_code(text: str, needle: str) -> list[int]:
                     if close_before_open >= 0:
                         between = line_body[close_before_open + len(needle) : inline_open.start()]
                         prefix = line_body[:close_before_open]
-                        if not between.strip() and prefix.count("```") % 2 == 0:
+                        if not between.strip() and not prefix.rstrip().endswith("```"):
                             # Aceitar `</think>```python` na mesma linha sem confundir
                             # as crases finais de uma citação inline ```</think>``` com cerca.
                             opens_fence = True
