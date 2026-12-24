@@ -122,7 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         cfg = config_from_args(args)
         if not args.execute:
-            result = build_dry_run_plan(cfg)
+            result = build_dry_run_plan(cfg, mode=args.mode)
         else:
             result = run_real_suffix_pipeline(cfg, mode=args.mode)
             result["requested_mode"] = args.mode

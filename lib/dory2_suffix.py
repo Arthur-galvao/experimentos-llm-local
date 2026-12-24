@@ -1527,8 +1527,10 @@ def encode_suffix_dataset(cfg: Dory2SuffixConfig, tokenizer: Any | None = None) 
     return examples, {"records": stats, "encoding": enc_summary, "train": len(train), "val": len(val)}
 
 
-def build_dry_run_plan(cfg: Dory2SuffixConfig) -> dict[str, Any]:
+def build_dry_run_plan(cfg: Dory2SuffixConfig, *, mode: str = "all") -> dict[str, Any]:
     cfg.validate()
+    if mode not in {"all", "phase_a", "phase_b"}:
+        raise SuffixValidationError(f"mode inválido no dry-run: {mode}")
     examples: list[EncodedSFTExample] = []
     data_summary: dict[str, Any] = {}
     if cfg.data_path and Path(cfg.data_path).exists():
@@ -1536,6 +1538,7 @@ def build_dry_run_plan(cfg: Dory2SuffixConfig) -> dict[str, Any]:
     identity = build_cache_identity(cfg, examples) if examples else None
     return {
         "mode": "dry_run",
+        "requested_mode": mode,
         "architecture_contract": {
             "prefix": "embed_tokens + layers[0:38] + loop_conditioner/loop_seam/state_update sob no_grad",
             "suffix": "layers[38:52] + norm_f + lm_head; LoRA FP32 somente em projeções mixer.* de layers[38:52]",
@@ -1544,7 +1547,7 @@ def build_dry_run_plan(cfg: Dory2SuffixConfig) -> dict[str, Any]:
             "position_ids": "não usado pelo Dory2 (sem RoPE); alinhamento por attention_mask/document_ids/stream",
         },
         "cache_identity_sha256": identity_digest(identity) if identity else None,
-        "preflight": suffix_preflight(cfg, num_examples=len(examples)) if examples else None,
+        "preflight": suffix_preflight(cfg, num_examples=len(examples), mode=mode) if examples else None,
         "data_summary": data_summary,
         "real_lan_commands": {
             "phase_a": "python -m scripts.dory2_suffix --mode phase_a --execute --data <train.jsonl> --model-path /lan/models/Dory2-BF16",
