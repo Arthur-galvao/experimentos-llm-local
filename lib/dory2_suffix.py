@@ -1307,6 +1307,8 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
     torch = _require_torch()
     tokenizer = load_real_tokenizer(cfg)
     examples, data_summary = encode_suffix_dataset(cfg, tokenizer=tokenizer)
+    if not examples:
+        raise SuffixValidationError(f"nenhum exemplo selecionado para split={cfg.split!r}")
     identity = build_cache_identity(cfg, examples)
     preflight = suffix_preflight(cfg, num_examples=len(examples))
     model = load_dory2_cpu_model(cfg)
@@ -1388,6 +1390,8 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             cache_root = Path(cfg.cache_dir)
             manifest = read_validated_cache_manifest(cache_root, identity)
             cache_items = list(manifest["entries"])
+            if not cache_items:
+                raise SuffixValidationError("cache de Fase A não contém entradas para treino")
             epoch_micros = [
                 cache_items[i : i + cfg.micro_batch_size]
                 for i in range(0, len(cache_items), cfg.micro_batch_size)
