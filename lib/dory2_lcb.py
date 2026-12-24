@@ -297,13 +297,14 @@ def iter_tasks(
 
     if split == "quick":
         items_for_split = preloaded_items
-        if items_for_split is None and (force_rebuild or not _quick_cache_is_current(quick_path, n_quick)):
+        cache_current = _quick_cache_is_current(quick_path, n_quick)
+        if items_for_split is None and (force_rebuild or not cache_current):
             items_for_split = _load_lcb_v6_dataset_restricted(version_tag=version_tag)
         raw_items = _evals.build_lcb_quick_split(
             output_path=quick_path,
             n_problems=n_quick,
             version_tag=version_tag,
-            force=force_rebuild,
+            force=force_rebuild or not cache_current,
             # A valid cache returns before this value is used; otherwise the restricted load above
             # is supplied. Either way `build_lcb_quick_split` never falls back to its unsafe loader.
             preloaded_items=items_for_split if items_for_split is not None else [],

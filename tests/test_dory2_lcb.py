@@ -122,6 +122,12 @@ def test_iter_tasks_quick_selection_cache_and_stale_regeneration(tmp_path: Path)
     cached_again = list(iter_tasks("quick", quick_path=cache, n_quick=2))
     assert [t["task_id"] for t in cached_again] == ["q_new", "q_mid"]
 
+    # A cache created with a smaller n_quick must be rebuilt instead of failing closed
+    # when the restricted source has enough canonical tasks for the larger request.
+    with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
+        larger = list(iter_tasks("quick", quick_path=cache, n_quick=3))
+    assert [t["task_id"] for t in larger] == ["q_new", "q_mid", "q_old"]
+
 
 def test_iter_tasks_full_keeps_all_private_tests_and_filters() -> None:
     rows = _sample_raw_rows()
