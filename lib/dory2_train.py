@@ -797,11 +797,13 @@ def encode_dataset(
     system_prompt: str = "",
     normalize_missing_think: bool = False,
 ) -> tuple[list[EncodedSFTExample], dict[str, Any]]:
-    """Encode records, keeping only complete assistant sequences terminated by EOS/`<|im_end|>`.
+    """Encode records, keeping assistant sequences supervised through EOS/`<|im_end|>`.
 
-    A sample that exceeds `max_seq_len` is discarded rather than trained partially: keeping a
-    prefix of the completion can supervise an open `<think>` without `</think>`, an answer or
-    a turn terminator. Discard counters are deliberately disjoint and sum to `discarded_total`.
+    A sample truncated before its turn terminator is discarded rather than trained partially:
+    keeping a prefix of the completion can supervise an open `<think>` without `</think>`, an
+    answer or a turn terminator. Truncation after the terminator is safe because the formatted
+    completion only has trailing whitespace/EOS padding after that point. Discard counters are
+    deliberately disjoint and sum to `discarded_total`.
     """
     examples: list[EncodedSFTExample] = []
     input_count = 0
@@ -809,6 +811,7 @@ def encode_dataset(
     skipped_truncated_incomplete = 0
     skipped_missing_terminator = 0
     truncated_count = 0
+    kept_truncated = 0
     total_prompt_tokens = 0
     total_supervised_tokens = 0
     terminator_ids = supervised_terminator_token_ids(tokenizer)
@@ -827,13 +830,16 @@ def encode_dataset(
         if ex.supervised_tokens == 0:
             skipped_zero_supervised += 1
             continue
-        if ex.truncated:
+        supervised = [tok for tok in ex.labels if tok != IGNORE_INDEX]
+        has_terminator = bool(terminator_ids) and any(tok in terminator_ids for tok in supervised)
+        if ex.truncated and not has_terminator:
             skipped_truncated_incomplete += 1
             continue
-        supervised = [tok for tok in ex.labels if tok != IGNORE_INDEX]
-        if not terminator_ids or not any(tok in terminator_ids for tok in supervised):
+        if not has_terminator:
             skipped_missing_terminator += 1
             continue
+        if ex.truncated:
+            kept_truncated += 1
         total_prompt_tokens += ex.prompt_tokens
         total_supervised_tokens += ex.supervised_tokens
         examples.append(ex)
@@ -846,9 +852,9 @@ def encode_dataset(
         "skipped_zero_supervised": skipped_zero_supervised,
         "skipped_truncated_incomplete": skipped_truncated_incomplete,
         "skipped_missing_terminator": skipped_missing_terminator,
-        # Diagnostic count of over-length inputs. They are never kept partially supervised.
+        # Diagnostic count of over-length inputs; only ones truncated after the terminator are kept.
         "truncated": truncated_count,
-        "kept_truncated": 0,
+        "kept_truncated": kept_truncated,
         "total_prompt_tokens": total_prompt_tokens,
         "total_supervised_tokens": total_supervised_tokens,
         "mean_seq_len": (

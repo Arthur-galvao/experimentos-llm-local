@@ -146,6 +146,33 @@ def test_truncated_think_is_discarded_not_partially_supervised() -> None:
     assert tok.eos_token_id in kept_complete[0].labels[kept_complete[0].prompt_tokens :]
 
 
+def test_truncated_after_terminator_is_kept_without_partial_supervision() -> None:
+    tok = SimpleHashTokenizer()
+    rec = SFTTrainingRecord("edge", "prompt", "<think>reasoning</think>answer")
+    full = encode_sft_example(rec, tok, max_seq_len=512)
+
+    # O token final é apenas a quebra de linha após `<|im_end|>`; sem ele a resposta e o
+    # terminador supervisionados continuam completos.
+    boundary_limit = len(full.input_ids) - 1
+    boundary = encode_sft_example(rec, tok, max_seq_len=boundary_limit)
+    assert boundary.truncated is True
+    assert tok.eos_token_id in boundary.labels[boundary.prompt_tokens :]
+    kept, stats = encode_dataset([rec], tok, max_seq_len=boundary_limit)
+    assert len(kept) == 1
+    assert stats["encoded"] == 1
+    assert stats["truncated"] == 1
+    assert stats["kept_truncated"] == 1
+    assert stats["skipped_truncated_incomplete"] == 0
+    assert stats["discarded_total"] == 0
+
+    # Um token a menos corta o próprio `<|im_end|>`/EOS; isso continua sendo descarte.
+    before_terminator = len(full.input_ids) - 2
+    kept_incomplete, incomplete_stats = encode_dataset([rec], tok, max_seq_len=before_terminator)
+    assert kept_incomplete == []
+    assert incomplete_stats["skipped_truncated_incomplete"] == 1
+    assert incomplete_stats["discarded_total"] == 1
+
+
 def test_collate_microbatch_pads_ids_mask_and_labels() -> None:
     tok = SimpleHashTokenizer()
     e1 = encode_sft_example(SFTTrainingRecord("a", "short", "<think>x</think>1"), tok, max_seq_len=128)

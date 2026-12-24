@@ -19,7 +19,7 @@ hidden[..., :-1, :] contra labels[..., 1:]
 ignore_index=-100
 ```
 
-Labels de prompt e padding permanecem ignorados; apenas tokens assistant são supervisionados. A supervisão é tudo-ou-nada por exemplo: se `max_seq_len` cortar qualquer parte do completion, a amostra é descartada em vez de treinar um `<think>` aberto sem `</think>`, resposta ou `<|im_end|>`/EOS. Os contadores `skipped_truncated_incomplete`, `skipped_zero_supervised`, `skipped_missing_terminator` e `discarded_total` aparecem no resumo; um dataset/split totalmente descartado falha explicitamente.
+Labels de prompt e padding permanecem ignorados; apenas tokens assistant são supervisionados. A supervisão precisa chegar ao terminador: se `max_seq_len` cortar o completion antes de `<|im_end|>`/EOS, a amostra é descartada em vez de treinar um `<think>` aberto sem `</think>`, resposta ou terminador. Se o corte ocorrer somente depois do terminador, a parte supervisionada já está completa e `kept_truncated` registra a retenção. Os contadores `skipped_truncated_incomplete`, `skipped_zero_supervised`, `skipped_missing_terminator` e `discarded_total` aparecem no resumo; um dataset/split totalmente descartado falha explicitamente.
 
 ## Backend GDP/FLA
 
