@@ -186,6 +186,9 @@ def build_grpo_dataset(
                 completion = format_dory2_completion(canonical_reasoning, canonical_content)
                 parsed_content = canonical_content
 
+        if not passed and not canonical_reasoning.strip() and not parsed_content.strip():
+            completion = ""
+
         if not prompt.strip():
             raise ValueError(f"task_id={task_id} seed={seed}: prompt vazio.")
         if passed and (not completion.strip() or not parsed_content.strip()):
