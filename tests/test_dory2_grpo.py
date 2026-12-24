@@ -344,6 +344,27 @@ def test_rollout_token_and_metadata_validation_errors() -> None:
     assert summary["zero_completion_token_rollouts"] == 1
     assert summary["zero_trainable_completion_rollouts"] == 1
 
+    whitespace = dict(base[0])
+    whitespace.pop("completion")
+    whitespace.update(
+        {
+            "passed": False,
+            "empty": True,
+            "completion_tokens": 3,
+            "reasoning": "",
+            "content": " \n\t",
+        }
+    )
+    examples, summary = build_grpo_dataset([whitespace, base[1]])
+    whitespace_ex = next(ex for ex in examples if ex["completion_tokens"] == 3)
+    assert whitespace_ex["has_trainable_completion"] is True
+    assert whitespace_ex["completion"].endswith(" \n\t")
+
+    positive_but_textless = dict(whitespace)
+    positive_but_textless["content"] = ""
+    with pytest.raises(ValueError, match="completion_tokens>0"):
+        build_grpo_dataset([positive_but_textless, base[1]])
+
 
 def test_build_grpo_dataset_rejects_malformed_or_leaked_completion() -> None:
     base = [_rollout("taco/1", seed=1), _rollout("taco/1", seed=2, passed=False)]
