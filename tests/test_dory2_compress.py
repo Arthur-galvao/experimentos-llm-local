@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import lib.dory2_compress as dc
+from scripts import dory2_compress as cli
 from lib.dory2_compress import (
     C0_FULL,
     C8_DROP,
@@ -153,3 +154,35 @@ def test_cli_dry_run_validates_grid_without_running_battery() -> None:
     assert plan["planned_eval_records"] == 24 * 3 * len(dc.ALL_ARMS)
     assert plan["permute_order"] is True
     assert plan["note"] == "validation only; no compression battery was run"
+
+
+def test_parse_ratio_rejects_ambiguous_scalar_one_and_zero_denominator() -> None:
+    for bad in ("1", "1.0", "2:0", "1:0", "0.5:1", "-0.2"):
+        with pytest.raises(ValueError):
+            parse_ratio_or_fraction(bad)
+
+
+def test_jsonl_empty_reasoning_skip_strict_and_single_seed_validation(tmp_path: Path) -> None:
+    inp = tmp_path / "mixed.jsonl"
+    inp.write_text(
+        json.dumps({"reasoning": ""}) + "\n"
+        + json.dumps({"reasoning": "step one step two step three"}) + "\n",
+        encoding="utf-8",
+    )
+    stats: dict[str, int] = {}
+    rows = load_jsonl_samples(inp, dim=4, seed=7, stats=stats)
+    assert len(rows) == 1 and stats["skipped_empty"] == 1
+
+    with pytest.raises(ValueError, match="empty think span"):
+        load_jsonl_samples(inp, dim=4, seed=7, strict_empty=True)
+
+    only_empty = tmp_path / "empty.jsonl"
+    only_empty.write_text(json.dumps({"reasoning": ""}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no usable samples"):
+        load_jsonl_samples(only_empty, dim=4, seed=7)
+
+    with pytest.raises(ValueError, match="incompatible with --input"):
+        cli.run_cli(["--input", str(inp), "--seeds", "7,19", "--dry-run"])
+
+    rep = cli.run_cli(["--input", str(inp), "--seeds", "19", "--ratios", "1:1,2:1"])
+    assert rep["seeds"] == [19] and rep["seed"] == 19 and rep["skipped_empty"] == 1

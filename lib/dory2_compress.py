@@ -34,15 +34,27 @@ def target_slots(cot_len: int, fraction: float) -> int:
 
 
 def parse_ratio_or_fraction(text: str) -> float:
-    """Parse ``1:1``/``2:1``/``4:1`` or a direct removal fraction in ``[0,1]``."""
+    """Parse ``1:1``/``2:1``/``4:1`` or a direct removal fraction in ``[0, 1)``.
+
+    Scalar ``1`` / ``1.0`` is explicitly rejected as ambiguous between ``1:1``
+    (fraction ``0.0``) and 100% removal (use ``1:1``/``0`` or the ``C8_drop_cot`` control).
+    """
     item = str(text).strip()
     if ":" in item:
         left, right = item.split(":", 1)
-        ratio = float(left) / float(right)
-        if ratio < 1.0:
-            raise ValueError(f"invalid compression ratio {item!r}")
-        return 1.0 - 1.0 / ratio
+        num, den = float(left), float(right)
+        _require(
+            math.isfinite(num) and math.isfinite(den) and den > 0.0 and num >= den,
+            f"invalid compression ratio {item!r}: denominator must be > 0 and ratio >= 1:1",
+        )
+        return 1.0 - den / num
     value = float(item)
+    _require(math.isfinite(value), f"non-finite ratio or fraction {item!r}")
+    _require(
+        value != 1.0,
+        f"ambiguous scalar {item!r}: use '1:1' (or '0') for no compression; full drop is covered by C8_drop_cot",
+    )
+    _require(value >= 0.0, f"invalid ratio or fraction {item!r}: must be >= 0")
     return 1.0 - 1.0 / value if value > 1.0 else value
 
 
@@ -209,20 +221,38 @@ def load_npy_sample(path: str | Path, seed: int = 0, permute_order: bool = False
     return [permute_sample(sample) if permute_order else sample]
 
 
-def load_jsonl_samples(path: str | Path, dim: int, seed: int, n_samples: int | None = None, permute_order: bool = False) -> list[dict[str, Any]]:
+def load_jsonl_samples(
+    path: str | Path,
+    dim: int,
+    seed: int,
+    n_samples: int | None = None,
+    permute_order: bool = False,
+    *,
+    strict_empty: bool = False,
+    stats: dict[str, int] | None = None,
+) -> list[dict[str, Any]]:
     rows = []
+    skipped_empty = 0
     with Path(path).open("r", encoding="utf-8") as fh:
         for line_no, line in enumerate(fh):
             if not line.strip():
                 continue
             rec = json.loads(line)
             text, _ = split_completion(str(rec["completion"])) if "completion" in rec else (str(rec.get("think") or rec.get("cot") or rec.get("reasoning") or ""), "")
-            vec = embed_think_text(text, dim, seed + line_no)
+            try:
+                vec = embed_think_text(text, dim, seed + line_no)
+            except ValueError as exc:
+                if "empty think span" not in str(exc) or strict_empty:
+                    raise ValueError(f"{path}:{line_no + 1}: {exc}") from exc
+                skipped_empty += 1
+                continue
             sample = {"vec": vec, "seed": int(seed), "replicate": line_no, "regime": "input", "length": len(vec), "permuted": False}
             rows.append(permute_sample(sample) if permute_order else sample)
             if n_samples is not None and len(rows) >= n_samples:
                 break
-    _require(bool(rows), f"no usable samples in {path}")
+    if stats is not None:
+        stats["skipped_empty"] = skipped_empty
+    _require(bool(rows), f"no usable samples in {path} (skipped_empty={skipped_empty})")
     return rows
 
 

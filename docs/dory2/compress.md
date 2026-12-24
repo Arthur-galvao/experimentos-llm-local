@@ -41,7 +41,8 @@ As posições são centros fracionários estritamente crescentes dentro do span 
 
 A CLI agora forma uma grade pareada por:
 
-- `--seeds 7,19,42`: seeds exatas;
+- `--seeds 7,19,42`: seeds exatas (em modo `--input`, aceita apenas 1 seed — múltiplas `--seeds` são rejeitadas e o relatório registra somente a seed efetivamente usada);
+- `--ratios`: aceita razões `N:D` (`D > 0`, `N >= D`, ex.: `1:1`, `2:1`, `2.5:1`, `4:1`), frações diretas em `[0, 1)` ou razão escalar `> 1` (ex.: `2.5`). O escalar `1`/`1.0` é **rejeitado explicitamente** por ambiguidade entre `1:1` (`f=0.0`) e remoção total (`C8_drop_cot`); use `1:1` ou `0`.
 - `--lengths 32,64,128`: comprimentos sintéticos;
 - `--redundancy low,high`: baixa redundância (spans curtos/ruído menos correlacionado) vs alta redundância (spans longos/ruído temporalmente correlacionado);
 - `--n-samples N`: réplicas por combinação seed/comprimento/regime;
@@ -107,7 +108,7 @@ python -m scripts.dory2_compress \
   --summary
 ```
 
-JSONL local leve (`completion` contendo `<think>...</think>` ou campo `think`/`cot`/`reasoning`, incluindo o formato `dory2_eval`):
+JSONL local leve (`completion` contendo `<think>...</think>` ou campo `think`/`cot`/`reasoning`, incluindo o formato `dory2_eval`). Por padrão, registros com `think`/`reasoning` vazio são pulados e contabilizados explicitamente em `skipped_empty` (falhando com erro se zero amostras válidas restarem); passe `--strict-empty` para falhar imediatamente na primeira linha vazia:
 
 ```bash
 python -m scripts.dory2_compress \

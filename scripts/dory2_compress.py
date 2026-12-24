@@ -29,6 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dim", type=int, default=64, help="Synthetic/proxy state dimension.")
     p.add_argument("--loops", type=int, default=2, choices=(1, 2, 3, 4), help="Loop count only for KV accounting.")
     p.add_argument("--input", type=str, default=None, help="Optional light JSONL with completion containing <think>, or think/cot text.")
+    p.add_argument("--strict-empty", action="store_true", help="Fail immediately on empty reasoning/think rows in --input JSONL instead of skipping with skipped_empty count.")
     p.add_argument("--output", type=str, default=None, help="Optional complete JSON report path.")
     p.add_argument("--summary", action="store_true", help="Print a compact human-readable aggregate table.")
     p.add_argument("--dry-run", action="store_true", help="Validate and print the planned grid without running any experimental battery.")
@@ -36,7 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _print_summary(report: dict) -> None:
-    print(f"proxy={report['proxy']}  samples={report['n_samples']}  loops={report['loops']}")
+    skipped = f"  skipped_empty={report['skipped_empty']}" if report.get("skipped_empty") else ""
+    print(f"proxy={report['proxy']}  samples={report['n_samples']}  loops={report['loops']}{skipped}")
     print("regime  L   perm  arm                  f     realized  rec[ci95]        unifΔ   cov%  KVKB  ms")
     for c in report["cells"]:
         print(f"{c['regime']:<7} {c['length']:<3} {str(c['permuted']):<5} {c['arm']:<22} {c['fraction']:.2f}  "
@@ -56,28 +58,40 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
     bad = sorted(set(redundancies) - set(REDUNDANCIES))
     if bad: raise ValueError(f"unsupported redundancy regimes: {bad}; use low,high")
     if args.n_samples < 1 or args.dim < 1 or any(x < 1 for x in lengths) or any(not 0.0 <= f <= 1.0 for f in fractions): raise ValueError("n-samples/dim/lengths must be positive and ratios must map to fractions in [0,1]")
+    if args.input and len(seeds) > 1:
+        raise ValueError("--seeds with multiple values is incompatible with --input; pass a single --seed or single --seeds value")
+    active_seed = seeds[0]
+    used_seeds = [active_seed] if args.input else seeds
     if args.dry_run:
         input_units = (1 if Path(args.input).suffix == ".npy" else min(args.n_samples, sum(1 for line in Path(args.input).open(encoding="utf-8") if line.strip()))) if args.input else None
-        units = input_units if input_units is not None else len(seeds) * len(lengths) * len(redundancies) * args.n_samples
+        units = input_units if input_units is not None else len(used_seeds) * len(lengths) * len(redundancies) * args.n_samples
         plan = {
-            "dry_run": True, "input": args.input, "seeds": seeds, "lengths": lengths, "redundancies": redundancies,
-            "permute_order": args.permute_order, "fractions": fractions, "paired_sample_units": units,
+            "dry_run": True, "input": args.input, "seeds": used_seeds, "lengths": lengths, "redundancies": redundancies,
+            "permute_order": args.permute_order, "strict_empty": args.strict_empty, "fractions": fractions, "paired_sample_units": units,
             "arms": list(ALL_ARMS), "planned_eval_records": units * len(fractions) * len(ALL_ARMS), "note": "validation only; no compression battery was run",
         }
         print(json.dumps(plan, indent=2, sort_keys=True))
         return plan
 
+    load_stats: dict[str, int] = {"skipped_empty": 0}
     if args.input and Path(args.input).suffix == ".npy":
-        samples = load_npy_sample(args.input, args.seed, args.permute_order)
+        samples = load_npy_sample(args.input, active_seed, args.permute_order)
         source = str(args.input)
     elif args.input:
-        samples = load_jsonl_samples(args.input, args.dim, args.seed, args.n_samples, args.permute_order)
+        samples = load_jsonl_samples(
+            args.input, args.dim, active_seed, args.n_samples, args.permute_order,
+            strict_empty=args.strict_empty, stats=load_stats,
+        )
         source = str(args.input)
     else:
-        samples = synthetic_grid(lengths, seeds, args.dim, redundancies, args.n_samples, args.permute_order)
+        samples = synthetic_grid(lengths, used_seeds, args.dim, redundancies, args.n_samples, args.permute_order)
         source = "synthetic_deterministic_cpu"
-    report = evaluate_samples(samples, fractions, seed=args.seed, loops=args.loops)
-    report.update({"source": source, "seed": args.seed, "seeds": seeds, "lengths": lengths, "redundancies": redundancies, "ratios_requested": args.ratios})
+    report = evaluate_samples(samples, fractions, seed=active_seed, loops=args.loops)
+    report.update({
+        "source": source, "seed": active_seed, "seeds": used_seeds, "lengths": lengths,
+        "redundancies": redundancies, "ratios_requested": args.ratios,
+        "skipped_empty": load_stats["skipped_empty"], "strict_empty": args.strict_empty,
+    })
     if args.output:
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
