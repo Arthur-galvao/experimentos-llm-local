@@ -22,10 +22,10 @@ Pipeline de SFT com LoRA para **`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`** 
 JSONL padrão, um objeto por linha:
 
 ```json
-{"task_id": "ex-001", "prompt": "Resolva 17 * 23.", "completion": "<think>\n17*20=340, 17*3=51.\n</think>\n391"}
+{"task_id": "ex-001", "prompt": "Resolva 17 * 23.", "completion": "<think>\n17*20=340, 17*3=51.</think>391"}
 ```
 
-- `completion` é texto bruto do assistente incluindo `<think>...</think>` (sem reabrir `<think>`).
+- `completion` é texto bruto do assistente no formato canônico `<think>...</think>` (sem reabrir `<think>` e sem quebra extra entre `</think>` e a resposta).
 - Todos os tokens de sistema, usuário e `<|im_start|>assistant\n` recebem `label = -100`.
 - Micro-batches (`--micro-batch-size`) aplicam right-padding (`pad_token_id`, `attention_mask=0`, `labels=-100`).
 - Grupos parciais no final da época são executados com escala `1 / len(grupo)` (sem descarte).

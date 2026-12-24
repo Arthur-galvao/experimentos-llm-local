@@ -62,7 +62,7 @@ python -m scripts.dory2_data \
 - `--holdout`: aceita JSONL (`task_id` e/ou `prompt`) ou TXT (um `task_id` por linha). Bloqueia vazamento por `task_id`, prompt normalizado exato e sobreposição de n-gramas (`--ngram-size`, `--overlap-threshold`).
 
 ## Regras de qualidade e reprodutibilidade
-- **Rejeição estrita**: descarta `passed != true`, `truncated == true`, `empty == true`, `content` vazio, JSON inválido e tags `<think>`/`</think>` dentro de `reasoning` ou `content`.
+- **Rejeição estrita**: descarta `passed != true`, `truncated == true`, `empty == true`, `content` vazio, JSON inválido, tags `<think>`/`</think>` residuais/desbalanceadas em `reasoning` ou `content`, tokens especiais vazados (ex.: `<|im_start|>`, `<|im_end|>`) e campo `completion` fornecido que não faça parse canônico ou diverja de `reasoning`/`content`.
 - **Deduplicação**: escolhe uma única solução por `task_id` e depois deduplica por `prompt` normalizado (mantendo a mais econômica).
 - **Split estável**: atribui `train`/`val` por hash SHA-256 de `(split_seed, prompt_hash)`, garantindo zero vazamento entre splits e estabilidade ao adicionar novas tarefas.
 

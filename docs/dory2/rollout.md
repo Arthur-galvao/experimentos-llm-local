@@ -31,7 +31,7 @@ python -m scripts.dory2_rollout \
 
 - `--taco-path`: JSONL/JSON local do TACO (`f1a/problems_v3.jsonl`, TACO bruto ou Tarefas JSONL `{task_id, prompt, tests}`).
 - `--output`: JSONL de resultado padrão (um por rollout/tarefa) + `prompt`, `content`, `reasoning` e `completion`.
-- `--sft-output`: opcional; exporta Treino JSONL `{task_id, prompt, completion}` contendo apenas rollouts aprovados no sandbox, não truncados e não vazios (mantendo o mais curto por `task_id`). Use `--export-sft-only` para reexportar sem gerar novos rollouts.
+- `--sft-output`: opcional; exporta Treino JSONL `{task_id, prompt, completion}` contendo apenas rollouts aprovados no sandbox, não truncados, não vazios e com `completion` válida no template canônico. A exportação deduplica por `task_id` e por prompt normalizado, respeita `--exclude-ids`, `--leakage-ref`/flags de benchmark e holdout configurado, inclusive com `--export-sft-only`. Use `--sft-holdout` (repetível) para informar JSONL/TXT de holdout na exportação.
 - `--shard-index` / `--num-shards`: divide deterministicamente as tarefas filtradas (`i % num_shards == shard_index`), permitindo rodar um shard por PC da lan house.
 - `--seed` / `--samples-per-task`: controla a semente base (com múltiplos rollouts por tarefa, usa `seed + k`).
 - **Resume com validação de integridade**: chaves `(task_id, seed)` já concluídas em `--output` são puladas somente após validar compatibilidade de `model`, `arm`, `seed`, `loops`, `kv_mode`, `max_tokens`, `temperature`, `top_p`, `thinking`, `benchmark`, `shard_index`, `num_shards`, `prompt` e `tests_sha256`. Linhas corrompidas no meio do arquivo, linhas completas inválidas e duplicatas são recusadas (`RolloutIntegrityError`). Apenas um último registro interrompido sem `\n` final é truncado com segurança (`fsync`) e regerado. Cada registro gravado usa `flush()` + `os.fsync()`.
@@ -41,7 +41,7 @@ python -m scripts.dory2_rollout \
 ## Schemas de Saída
 
 - **Resultado JSONL (`--output`)**: `task_id`, `benchmark`, `arm`, `seed`, `passed`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens` (`null` se desconhecido), `elapsed_s`, `truncated`, `empty`, `model`, `loops`, `kv_mode`, `max_tokens`, `tests_sha256`, além de `prompt`, `content`, `reasoning`, `completion`, `error_type`, `sandbox_elapsed_s`, `shard_index`, `num_shards`, `thinking`, `temperature`, `top_p`.
-- **Treino JSONL (`--sft-output`)**: `{task_id, prompt, completion}` com `completion` no formato bruto `<think>...</think>\n<content>`.
+- **Treino JSONL (`--sft-output`)**: `{task_id, prompt, completion}` com `completion` no formato canônico do `chat_template.jinja` do Dory2.0: com raciocínio `"<think>\n" + reasoning + "</think>" + content`; sem raciocínio `"<think></think>" + content`. Tags `<think>`/`</think>` residuais ou desbalanceadas e tokens especiais vazados (ex.: `<|im_start|>`, `<|im_end|>`) invalidam o exemplo.
 
 ## Testes (CPU)
 

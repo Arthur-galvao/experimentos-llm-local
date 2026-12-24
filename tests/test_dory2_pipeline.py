@@ -7,13 +7,34 @@ import socket
 
 import pytest
 
+from lib.dory2_completion import format_dory2_completion, parse_dory2_completion
 from lib.dory2_data import BuildConfig, build_sft_dataset
+from lib.dory2_grpo import build_grpo_dataset
 from lib.dory2_eval import EvalConfig, run_eval
-from lib.dory2_rollout import load_local_taco, run_rollouts
+from lib.dory2_rollout import format_sft_completion, load_local_taco, run_rollouts
 from lib.dory2_train import Dory2TrainConfig, run_training
 from scripts import dory2_matrix as matrix
 from scripts import dory2_prepare as prepare
 from scripts.dory2_rollout import build_parser
+
+
+def test_completion_format_is_unified_across_rollout_data_and_grpo():
+    reasoning = "some a solucao"
+    content = "print(42)"
+    expected = "<think>\nsome a solucao</think>print(42)"
+    assert format_sft_completion(reasoning, content) == expected
+    assert format_dory2_completion(reasoning, content) == expected
+    assert parse_dory2_completion(expected) == (reasoning, content)
+
+    rows = []
+    for seed, passed in ((1, True), (2, False)):
+        rows.append({
+            "task_id": "taco/shared", "seed": seed, "passed": passed, "empty": False,
+            "truncated": False, "completion_tokens": 20, "loops": 2,
+            "prompt": "Resolva.", "reasoning": reasoning, "content": content,
+        })
+    examples, _ = build_grpo_dataset(rows)
+    assert {ex["completion"] for ex in examples} == {expected}
 
 
 def test_matrix_fleet_resume_and_taco_flags(tmp_path, monkeypatch):

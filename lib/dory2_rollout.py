@@ -6,9 +6,9 @@ Reutiliza filtros anti-vazamento e constantes de `lib.f1a`, execução isolada e
 Interfaces de saída:
 - Resultado JSONL (um por rollout/tarefa): schema padrão do coordenador +
   `max_tokens`, `tests_sha256`, `prompt`, `content`, `reasoning` e `completion`
-  (com `<think>...</think>`).
+  (template canônico `<think>...</think>` do Dory2.0).
 - Treino JSONL opcional (`--sft-output`): `{task_id, prompt, completion}`
-  filtrado apenas para rollouts aprovados no sandbox, não truncados e não vazios.
+  filtrado para rollouts aprovados no sandbox, não truncados, não vazios, sem tags/tokens vazados e sem contornar dedup/holdout/leakage configurados.
 """
 
 from __future__ import annotations
@@ -22,6 +22,13 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from lib import f1a
+from lib.dory2_completion import (
+    CompletionFormatError,
+    canonical_completion_parts,
+    completion_parts_rejection,
+    format_dory2_completion,
+    validate_dory2_completion,
+)
 from lib.evals import LCB_SYSTEM_MESSAGE, _build_lcb_prompt
 from lib.sandbox import SandboxResult, check_solution
 
@@ -81,12 +88,8 @@ def format_taco_prompt(problem: str, starter_code: str = "") -> str:
 
 
 def format_sft_completion(reasoning: str, content: str) -> str:
-    """Formata o texto bruto do assistente com `<think>...</think>` para Treino JSONL."""
-    r = (reasoning or "").strip()
-    c = (content or "").strip()
-    if r:
-        return f"<think>\n{r}\n</think>\n{c}" if c else f"<think>\n{r}\n</think>"
-    return f"<think></think>\n{c}" if c else "<think></think>"
+    """Formata o texto bruto do assistente no template canônico do Dory2.0."""
+    return format_dory2_completion(reasoning, content)
 
 
 def compute_tests_sha256(task: dict[str, Any]) -> str:
@@ -477,18 +480,55 @@ def verify_rollout(
     return res
 
 
+def _validated_completion_for_export(row: dict[str, Any]) -> str | None:
+    content = row.get("content")
+    reasoning = row.get("reasoning")
+    if not isinstance(content, str) or not content.strip():
+        return None
+    if reasoning is not None and not isinstance(reasoning, str):
+        return None
+    if completion_parts_rejection(reasoning, content) is not None:
+        return None
+
+    canonical_reasoning, canonical_content = canonical_completion_parts(reasoning, content)
+    supplied = row.get("completion")
+    if supplied not in (None, ""):
+        if not isinstance(supplied, str):
+            return None
+        try:
+            validate_dory2_completion(supplied, reasoning=canonical_reasoning, content=canonical_content)
+        except CompletionFormatError:
+            return None
+        return supplied
+    return format_dory2_completion(canonical_reasoning, canonical_content)
+
+
 def export_sft_jsonl(
     rollout_path: str | Path,
     sft_output_path: str | Path,
     *,
     best_per_task: bool = True,
+    holdout: Any | None = None,
+    leakage_texts: dict[str, str] | None = None,
+    overlap_threshold: float = DEFAULT_OVERLAP_THRESHOLD,
+    exclude_ids: set[str] | None = None,
 ) -> int:
-    """Exporta Treino JSONL `{task_id, prompt, completion}` a partir dos rollouts verificados."""
+    """Exporta Treino JSONL `{task_id, prompt, completion}` sem contornar a higiene dos rollouts.
+
+    Além dos filtros de qualidade (`passed`, não truncado e não vazio), rejeita
+    completions/tag leaks malformados, aplica exclusões por `task_id`, checagem
+    anti-vazamento lexical e holdout quando configurados, e deduplica por
+    `task_id` e por prompt normalizado.
+    """
+    from lib.dory2_data import prompt_digest
+
     src = Path(rollout_path)
     dst = Path(sft_output_path)
     if not src.exists():
         raise FileNotFoundError(f"Arquivo de rollouts não encontrado: {src}")
 
+    overlap_fn = f1a._overlap_checker(leakage_texts) if leakage_texts else None
+    excluded = exclude_ids or set()
     valid_rows: list[dict[str, Any]] = []
     with src.open("r", encoding="utf-8") as fh:
         for line_no, line in enumerate(fh, start=1):
@@ -505,32 +545,64 @@ def export_sft_jsonl(
                 raise RolloutIntegrityError(f"Linha {line_no} inválida em {src}: esperado objeto JSON.")
             if not row.get("passed") or row.get("truncated") or row.get("empty"):
                 continue
-            content = str(row.get("content") or "")
-            if not content.strip():
+            task_id = row.get("task_id")
+            prompt = row.get("prompt")
+            if not isinstance(task_id, str) or not task_id.strip():
                 continue
-            valid_rows.append(row)
+            if not isinstance(prompt, str) or not prompt.strip():
+                continue
+            task_id = task_id.strip()
+            if task_id in excluded:
+                continue
 
-    selected: list[dict[str, Any]]
+            comp = _validated_completion_for_export(row)
+            if comp is None:
+                continue
+
+            p_hash = prompt_digest(prompt)
+            if holdout is not None and holdout.check_leak(
+                task_id=task_id,
+                prompt=prompt,
+                prompt_hash=p_hash,
+                overlap_threshold=overlap_threshold,
+            ):
+                continue
+            if overlap_fn is not None and overlap_fn(prompt) >= overlap_threshold:
+                continue
+
+            completion_tokens = row.get("completion_tokens")
+            if isinstance(completion_tokens, bool) or not isinstance(completion_tokens, int) or completion_tokens <= 0:
+                continue
+            valid_rows.append(
+                {
+                    **row,
+                    "task_id": task_id,
+                    "_completion": comp,
+                    "_prompt_hash": p_hash,
+                    "_score": (completion_tokens, len(comp)),
+                }
+            )
+
     if best_per_task:
         best_by_id: dict[str, dict[str, Any]] = {}
         for row in valid_rows:
             tid = str(row["task_id"])
-            comp = str(row.get("completion") or format_sft_completion(str(row.get("reasoning") or ""), str(row["content"])))
-            score = (int(row.get("completion_tokens") or 0), len(comp))
             prev = best_by_id.get(tid)
-            if prev is None or score < prev["_score"]:
-                best_by_id[tid] = {**row, "_completion": comp, "_score": score}
-        selected = list(best_by_id.values())
+            if prev is None or row["_score"] < prev["_score"]:
+                best_by_id[tid] = row
+        candidates = list(best_by_id.values())
     else:
-        selected = [
-            {
-                **row,
-                "_completion": str(
-                    row.get("completion") or format_sft_completion(str(row.get("reasoning") or ""), str(row["content"]))
-                ),
-            }
-            for row in valid_rows
-        ]
+        candidates = valid_rows
+
+    # Mesma garantia de deduplicação do pipeline SFT: prompts normalizados
+    # idênticos não podem entrar duas vezes, mesmo com task_ids distintos.
+    best_by_prompt: dict[str, dict[str, Any]] = {}
+    for row in candidates:
+        p_hash = str(row["_prompt_hash"])
+        prev = best_by_prompt.get(p_hash)
+        if prev is None or (row["_score"], str(row["task_id"])) < (prev["_score"], str(prev["task_id"])):
+            best_by_prompt[p_hash] = row
+    selected = list(best_by_prompt.values())
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f"{dst.name}.tmp")
@@ -578,6 +650,7 @@ def run_rollouts(
     max_memory_mb: int = DEFAULT_MAX_MEMORY_MB,
     resume: bool = True,
     sft_output_path: str | Path | None = None,
+    sft_holdout: Any | None = None,
     generate_fn: GenerateFn | None = None,
 ) -> dict[str, Any]:
     """Executa coleta de rollouts com sharding, resume validado, anti-vazamento e verificação em sandbox."""
@@ -693,6 +766,11 @@ def run_rollouts(
                 truncated = bool(resp.get("truncated", False))
                 empty = bool(resp.get("empty", not content.strip() and not reasoning.strip()))
 
+                completion_error = completion_parts_rejection(reasoning, content)
+                completion = ""
+                if completion_error is None:
+                    completion = format_sft_completion(reasoning, content)
+
                 sb = verify_rollout(
                     content,
                     task,
@@ -720,7 +798,8 @@ def run_rollouts(
                     "prompt": prompt,
                     "content": content,
                     "reasoning": reasoning,
-                    "completion": format_sft_completion(reasoning, content),
+                    "completion": completion,
+                    "format_error": completion_error,
                     "tests_sha256": tests_hash,
                     "task_sha256": hashlib.sha256(json.dumps([prompt, tests_hash]).encode()).hexdigest(),
                     "eval_protocol": "taco_sandbox_v1",
@@ -749,6 +828,13 @@ def run_rollouts(
                     stats["empty"] += 1
 
     if sft_output_path is not None:
-        stats["sft_exported"] = export_sft_jsonl(out_path, sft_output_path)
+        stats["sft_exported"] = export_sft_jsonl(
+            out_path,
+            sft_output_path,
+            holdout=sft_holdout,
+            leakage_texts=leakage_texts,
+            overlap_threshold=overlap_threshold,
+            exclude_ids=exclude_ids,
+        )
 
     return stats
