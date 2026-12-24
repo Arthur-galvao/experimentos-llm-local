@@ -58,6 +58,21 @@ def test_matrix_rejects_occupied_port():
                 pytest.fail("Reutilizou servidor alheio")
 
 
+def test_matrix_uses_setup_server_binary_by_default(tmp_path, capsys):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+    base_args = [
+        "--gguf", str(weights), "--arms", "k1", "--output", str(tmp_path / "run"),
+    ]
+    matrix.main(base_args)
+    out = capsys.readouterr().out
+    assert "llama.cpp-dory/build-cuda/bin/llama-server" in out
+
+    matrix.main([*base_args, "--server", "/custom/bin/llama-server"])
+    out_override = capsys.readouterr().out
+    assert "/custom/bin/llama-server" in out_override
+
+
 def test_prepare_rollout_sft_resume_and_eval(tmp_path: Path, monkeypatch):
     tests = [{"input": str(i), "output": str(i * 2)} for i in range(5)]
     problems = ["reserved", "A", "B", "B", "C", "D"]

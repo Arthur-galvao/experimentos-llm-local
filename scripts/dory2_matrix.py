@@ -138,7 +138,7 @@ def jobs(args, shards):
             n_gpu_layers=args.gpu_layers, ctx_size=args.context, model_path=str(args.gguf),
             reasoning="on" if thinking else "off",
         ))
-        launch = [args.server, *spec.argv[1:]]
+        launch = [args.server, *spec.argv[1:]] if args.server else list(spec.argv)
         commands = []
         for i, n in shards:
             output = args.output / f"{arm}-{i:04d}-of-{n:04d}.jsonl"
@@ -165,7 +165,7 @@ def main(argv=None):
     parser.add_argument("--host")
     parser.add_argument("--gpu", type=int, default=0, help="Índice local no inventário")
     parser.add_argument("--arms", choices=ARMS, nargs="+", default=["k2", "k1"])
-    parser.add_argument("--server", default="llama-server")
+    parser.add_argument("--server", default=None, help="Sobrescreve o binário llama-server padrão do setup")
     parser.add_argument("--gguf", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--gpu-layers", type=int, default=24)
