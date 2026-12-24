@@ -63,6 +63,7 @@ def _cmd_build_batch(args: argparse.Namespace) -> int:
         normalize_std=args.normalize_std,
         arm=args.arm,
         drop_zero_variance=args.drop_zero_variance,
+        require_binary_disagreement=args.require_binary_disagreement,
     )
     if args.output is not None:
         write_grpo_jsonl(examples, args.output)
@@ -137,6 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--min-group-size", type=int, default=2, help="Mínimo de seeds distintas por task_id.")
     b.add_argument("--normalize-std", action="store_true", help="Divide vantagens por std (ablation GRPO clássico).")
     b.add_argument("--drop-zero-variance", action="store_true", help="Descarta grupos com vantagem zero.")
+    b.add_argument(
+        "--require-binary-disagreement",
+        action="store_true",
+        help="Opt-in: mantém apenas grupos com pelo menos um acerto e uma falha.",
+    )
     b.set_defaults(func=_cmd_build_batch)
 
     s = sub.add_parser("smoke-cpu", help="Smoke test PyTorch CPU do objetivo Dr. GRPO mascarado.")
