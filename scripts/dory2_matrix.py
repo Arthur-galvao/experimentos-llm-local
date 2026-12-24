@@ -190,7 +190,6 @@ def jobs(args, shards, telemetry: dict[str, object] | None = None):
                 cmd += ["--taco-path", str(args.taco_path), "--samples-per-task", str(args.samples_per_task)]
             elif telemetry:
                 cmd += [
-                    "--git-sha", str(telemetry["git_sha"]),
                     "--ctx-size", str(telemetry["ctx_size"]),
                     "--gpu-layers", str(telemetry["gpu_layers"]),
                     "--cache-type-k", str(telemetry["cache_type_k"]),
@@ -198,6 +197,8 @@ def jobs(args, shards, telemetry: dict[str, object] | None = None):
                     "--loops-source", "matrix_server",
                     "--kv-mode-source", "matrix_server",
                 ]
+                if telemetry.get("git_sha") and telemetry["git_sha"] != "unknown":
+                    cmd += ["--git-sha", str(telemetry["git_sha"])]
                 if telemetry.get("gguf_sha256"):
                     cmd += ["--gguf-sha256", str(telemetry["gguf_sha256"])]
                 if telemetry.get("host"):
@@ -261,6 +262,12 @@ def main(argv=None):
     }
     if args.host:
         telemetry["host"] = args.host
+    if not args.run and git_sha == "unknown":
+        print(
+            "[dory2_matrix] AVISO: SHA git indisponível; prévia sem --git-sha. "
+            "Execução com --run exige um checkout git.",
+            file=sys.stderr,
+        )
     if not args.run and not gguf_available:
         print(
             f"[dory2_matrix] AVISO: GGUF ausente em {args.gguf}; prévia sem --gguf-sha256. "

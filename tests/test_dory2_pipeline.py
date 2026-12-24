@@ -217,10 +217,13 @@ def test_matrix_preview_uses_unknown_git_sha_without_repository(tmp_path, capsys
         raise matrix.subprocess.CalledProcessError(128, args[0] if args else ["git"])
 
     monkeypatch.setattr(matrix.subprocess, "check_output", missing_git)
+    assert matrix.current_git_sha(allow_unknown=True) == "unknown"
     matrix.main(["--gguf", str(weights), "--arms", "k2", "--output", str(tmp_path / "preview")])
     captured = capsys.readouterr()
-    assert "--git-sha unknown" in captured.out
-    assert "scripts.dory2_eval" in captured.out
+    eval_lines = [line for line in captured.out.splitlines() if " -m scripts.dory2_eval " in line]
+    assert len(eval_lines) == 1
+    assert "--git-sha" not in eval_lines[0]
+    assert "prévia sem --git-sha" in captured.err
 
     with pytest.raises(matrix.subprocess.CalledProcessError):
         matrix.main(["--gguf", str(weights), "--output", str(tmp_path / "run"), "--run"])
