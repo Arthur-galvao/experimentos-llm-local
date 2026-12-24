@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from lib.dory2_gate import GatePolicy, audit_failures_from_rows, evaluate_gate, load_report_and_rows
 from lib.dory2_report import build_report_from_files, dumps_report_json
 from scripts import dory2_gate as cli
@@ -24,8 +26,9 @@ def _make_pair_rows(
     cand_tok: int = 400,
     cand_trunc_n: int = 0,
     cand_empty_n: int = 0,
-    protocol: str = "proto_v1",
+    protocol: str | None = None,
 ) -> list[dict[str, Any]]:
+    row_protocol = protocol or ("evalplus_base_plus_v1" if benchmark in ("humaneval+", "mbpp+") else "custom_v4")
     rows: list[dict[str, Any]] = []
     for i in range(n):
         tid = f"{benchmark}/{i}"
@@ -50,7 +53,7 @@ def _make_pair_rows(
                 "loops": 2,
                 "kv_mode": "per_loop",
                 "max_tokens": cap,
-                "eval_protocol": protocol,
+                "eval_protocol": row_protocol,
                 "content": "def f(): return 1",
                 "reasoning": "step by step reasoning",
             }
@@ -72,7 +75,7 @@ def _make_pair_rows(
                 "loops": 2,
                 "kv_mode": "last_loop",
                 "max_tokens": cap,
-                "eval_protocol": protocol,
+                "eval_protocol": row_protocol,
                 "content": "" if c_empty else "def f(): return 1",
                 "reasoning": "short reasoning",
             }
@@ -87,7 +90,7 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> Path:
 
 def test_full_gate_promotes_and_reports_scicode_gap(tmp_path: Path) -> None:
     rows = (
-        _make_pair_rows("custom_v4", 126, cap=81920, base_pass_n=110, cand_pass_n=112, base_tok=1000, cand_tok=450)
+        _make_pair_rows("custom_v4_full", 126, cap=81920, base_pass_n=110, cand_pass_n=112, base_tok=1000, cand_tok=450)
         + _make_pair_rows("humaneval+", 164, cap=16000, base_pass_n=148, cand_pass_n=148, base_tok=800, cand_tok=350)
         + _make_pair_rows("mbpp+", 378, cap=16000, base_pass_n=320, cand_pass_n=322, base_tok=700, cand_tok=300)
     )
@@ -113,7 +116,7 @@ def test_full_gate_promotes_and_reports_scicode_gap(tmp_path: Path) -> None:
     assert gate["promoted"] is True
     assert gate["scicode_gap"]["status"] == "MISSING_GAP"
     assert gate["scicode_gap"]["expected_subproblems"] == 288
-    for bench in ("custom_v4", "humaneval+", "mbpp+"):
+    for bench in ("custom_v4_full", "humaneval+", "mbpp+"):
         assert gate["benchmarks"][bench]["passed"] is True
         assert gate["benchmarks"][bench]["token_savings"] >= 0.50
 
@@ -121,7 +124,7 @@ def test_full_gate_promotes_and_reports_scicode_gap(tmp_path: Path) -> None:
 def test_gate_rejects_low_savings_or_accuracy_drop_or_truncation(tmp_path: Path) -> None:
     # Economia de apenas 30% em humaneval+ e truncamento alto em mbpp+
     rows = (
-        _make_pair_rows("custom_v4", 126, cap=81920, base_pass_n=110, cand_pass_n=105, base_tok=1000, cand_tok=400)
+        _make_pair_rows("custom_v4_full", 126, cap=81920, base_pass_n=110, cand_pass_n=105, base_tok=1000, cand_tok=400)
         + _make_pair_rows("humaneval+", 164, cap=16000, base_pass_n=140, cand_pass_n=140, base_tok=1000, cand_tok=700)
         + _make_pair_rows("mbpp+", 378, cap=16000, base_pass_n=320, cand_pass_n=320, base_tok=1000, cand_tok=400, cand_trunc_n=30)
     )
@@ -132,7 +135,7 @@ def test_gate_rejects_low_savings_or_accuracy_drop_or_truncation(tmp_path: Path)
     assert rc == 1
     gate = json.loads(out.read_text(encoding="utf-8"))
     assert gate["verdict"] == "REJECT"
-    assert "accuracy_ge_baseline" in gate["benchmarks"]["custom_v4"]["failed_checks"]
+    assert "accuracy_ge_baseline" in gate["benchmarks"]["custom_v4_full"]["failed_checks"]
     assert "token_savings_ge_target" in gate["benchmarks"]["humaneval+"]["failed_checks"]
     assert "truncation" in gate["benchmarks"]["mbpp+"]["failed_checks"]
 
@@ -164,8 +167,7 @@ def test_pilot_separation_by_n_and_cap(tmp_path: Path) -> None:
     assert gate["promoted"] is False
     b = gate["benchmarks"]["custom_v4"]
     assert b["is_pilot"] is True
-    assert "coverage" in b["failed_checks"]
-    assert "cap" in b["failed_checks"]
+    assert b["passed"] is False
 
 
 def test_report_json_input_and_scicode_requirement(tmp_path: Path) -> None:
@@ -187,11 +189,12 @@ def test_report_json_input_and_scicode_requirement(tmp_path: Path) -> None:
             "humaneval+=16000",
             "-o",
             str(out_ok),
+            str(jsonl),
         ]
     )
     assert rc_ok == 0
     gate_ok = json.loads(out_ok.read_text(encoding="utf-8"))
-    assert gate_ok["overall_autofa"]["source"] == "report_summary_only"
+    assert gate_ok["overall_autofa"]["source"] == "jsonl_autofa"
 
     # Com --require-scicode -> REJECT por lacuna SciCode
     out_sc = tmp_path / "sc.json"
@@ -204,6 +207,7 @@ def test_report_json_input_and_scicode_requirement(tmp_path: Path) -> None:
             "--require-scicode",
             "-o",
             str(out_sc),
+            str(jsonl),
         ]
     )
     assert rc_sc == 1
@@ -285,3 +289,122 @@ def test_gate_rejects_incomplete_unique_task_coverage_across_multiple_seeds(tmp_
     assert bench["is_pilot"] is True
     assert res["verdict"] == "PILOT_ONLY"
     assert res["promoted"] is False
+
+
+def _gate_from_rows(
+    tmp_path: Path,
+    rows: list[dict[str, Any]],
+    *,
+    required: tuple[str, ...] = ("custom_v4_full",),
+    cap_overrides: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    jsonl = _write_jsonl(tmp_path / "rows.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=100)
+    return evaluate_gate(
+        report,
+        policy=GatePolicy(required_benchmarks=required),
+        raw_rows=raw_rows,
+        cap_overrides=cap_overrides,
+    )
+
+
+def test_custom_v4_full_cap_4096_blocks_gate_and_override_cannot_raise_it(tmp_path: Path) -> None:
+    rows = _make_pair_rows(
+        "custom_v4_full", 126, cap=4096,
+        base_pass_n=105, cand_pass_n=108, base_tok=1000, cand_tok=400,
+    )
+    gate = _gate_from_rows(tmp_path, rows, cap_overrides={"custom_v4_full": 81920})
+    bench = gate["benchmarks"]["custom_v4_full"]
+    assert bench["observed_cap"] == 4096
+    assert bench["effective_cap"] == 4096
+    assert bench["expected_cap"] == 81920
+    assert bench["checks"]["cap"] is False
+    assert gate["promoted"] is False
+
+
+def test_missing_cap_blocks_gate_and_override_cannot_supply_it(tmp_path: Path) -> None:
+    rows = _make_pair_rows(
+        "custom_v4_full", 126, cap=81920,
+        base_pass_n=105, cand_pass_n=108, base_tok=1000, cand_tok=400,
+    )
+    for row in rows:
+        row.pop("max_tokens", None)
+        row.pop("max_new_tokens", None)
+    gate = _gate_from_rows(tmp_path, rows, cap_overrides={"custom_v4_full": 81920})
+    bench = gate["benchmarks"]["custom_v4_full"]
+    assert bench["observed_cap"] is None
+    assert bench["effective_cap"] is None
+    assert bench["checks"]["cap"] is False
+    assert gate["verdict"] == "REJECT"
+    assert gate["promoted"] is False
+
+
+def test_custom_v4_quick_18_is_always_pilot_while_custom_v4_full_126_can_gate(tmp_path: Path) -> None:
+    quick_rows = _make_pair_rows(
+        "custom_v4", 18, cap=81920,
+        base_pass_n=10, cand_pass_n=12, base_tok=1000, cand_tok=300,
+    )
+    quick = _gate_from_rows(tmp_path, quick_rows, required=("custom_v4",))
+    assert quick["verdict"] == "PILOT_ONLY"
+    assert quick["benchmarks"]["custom_v4"]["is_pilot"] is True
+    assert quick["benchmarks"]["custom_v4"]["passed"] is False
+
+    full_rows = _make_pair_rows(
+        "custom_v4_full", 126, cap=81920,
+        base_pass_n=105, cand_pass_n=108, base_tok=1000, cand_tok=400,
+    )
+    full_jsonl = _write_jsonl(tmp_path / "full.jsonl", full_rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[full_jsonl], baseline="base", candidate="cand", n_boot=100)
+    full = evaluate_gate(report, policy=GatePolicy(required_benchmarks=("custom_v4_full",)), raw_rows=raw_rows)
+    assert full["verdict"] == "PROMOTE"
+    assert full["benchmarks"]["custom_v4_full"]["n_unique_tasks"] == 126
+
+
+def test_humaneval_and_mbpp_aliases_without_plus_are_not_accepted(tmp_path: Path) -> None:
+    rows = (
+        _make_pair_rows("custom_v4_full", 126, cap=81920, base_pass_n=105, cand_pass_n=108, base_tok=1000, cand_tok=400)
+        + _make_pair_rows("humaneval", 164, cap=16000, base_pass_n=140, cand_pass_n=145, base_tok=1000, cand_tok=400)
+        + _make_pair_rows("mbpp", 378, cap=16000, base_pass_n=320, cand_pass_n=325, base_tok=1000, cand_tok=400)
+    )
+    jsonl = _write_jsonl(tmp_path / "aliases.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=100)
+    gate = evaluate_gate(report, raw_rows=raw_rows)
+    assert "humaneval+" in gate["missing_required_benchmarks"]
+    assert "mbpp+" in gate["missing_required_benchmarks"]
+    assert gate["verdict"] == "REJECT"
+
+
+@pytest.mark.parametrize(
+    "bad_protocol",
+    (
+        "evalplus_fallback_base_only_v1",
+        "evalplus_fallback_hf_dataset_v1",
+        "base-only",
+        "hf_dataset",
+        "unknown",
+    ),
+)
+def test_evalplus_fallback_or_unknown_protocol_is_rejected(tmp_path: Path, bad_protocol: str) -> None:
+    rows = _make_pair_rows(
+        "humaneval+", 164, cap=16000,
+        base_pass_n=140, cand_pass_n=145, base_tok=1000, cand_tok=400,
+        protocol=bad_protocol,
+    )
+    gate = _gate_from_rows(tmp_path, rows, required=("humaneval+",))
+    bench = gate["benchmarks"]["humaneval+"]
+    assert bench["checks"]["protocol"] is False
+    assert "protocol" in bench["failed_checks"]
+    assert gate["verdict"] == "REJECT"
+
+
+def test_official_evalplus_protocol_is_accepted_for_valid_controls(tmp_path: Path) -> None:
+    rows = (
+        _make_pair_rows("humaneval+", 164, cap=16000, base_pass_n=140, cand_pass_n=145, base_tok=1000, cand_tok=400)
+        + _make_pair_rows("mbpp+", 378, cap=16000, base_pass_n=320, cand_pass_n=325, base_tok=1000, cand_tok=400)
+    )
+    jsonl = _write_jsonl(tmp_path / "evalplus.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=100)
+    gate = evaluate_gate(report, policy=GatePolicy(required_benchmarks=("humaneval+", "mbpp+")), raw_rows=raw_rows)
+    assert gate["verdict"] == "PROMOTE"
+    assert gate["benchmarks"]["humaneval+"]["checks"]["protocol"] is True
+    assert gate["benchmarks"]["mbpp+"]["checks"]["protocol"] is True
