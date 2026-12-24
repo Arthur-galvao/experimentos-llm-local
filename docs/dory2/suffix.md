@@ -48,9 +48,9 @@ A Fase B nunca começa antes da descarga da Fase A. Essa ordem é implementada p
 
 ## Alvos de hardware
 
-| Perfil | VRAM orçada | RAM | Uso |
+| Perfil | VRAM presumida | RAM | Uso |
 |---|---:|---:|---|
-| `rtx5060ti-24gb` | 8 GB | 24 GB | padrão conservador |
+| `rtx5060ti-24gb` | 8 GB | 24 GB | padrão conservador (ver `docs/dory2/8gb.md`) |
 | `rtx4060-32gb` | 8 GB | 32 GB | perfil alternativo LAN |
 
 Exemplos:
