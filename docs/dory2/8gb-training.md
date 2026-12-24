@@ -45,7 +45,7 @@ Arquivos: [`lib/dory2_train.py`](../../lib/dory2_train.py), [`scripts/dory2_trai
 
 Na base `06ed6c7`, o pipeline full-model local já possui:
 
-- pins do modelo, HF revision e Automodel (`MODEL_ID`, `HF_REVISION`, `AUTOMODEL_PIN`);
+- pins do modelo, HF revision e Automodel (`DORY2_MODEL_ID`, `DORY2_HF_REVISION`, `NEMO_AUTOMODEL_REVISION`);
 - presets LoRA e validação explícita de que `--quantization` só aceita `none`;
 - estimador analítico de VRAM (`estimate_lora_trainable_params` / estimador de memória) e template YAML de referência;
 - loader real via `NeMoAutoModelForCausalLM.from_pretrained` e loop SFT com `labels`, `num_loops`, microbatch e acúmulo;
