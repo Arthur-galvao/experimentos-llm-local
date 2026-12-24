@@ -21,6 +21,7 @@ from lib.dory2_train import (
     IM_START,
     NEMO_AUTOMODEL_REVISION,
     Dory2TrainConfig,
+    SFTCompletionValidationError,
     SFTTrainingRecord,
     SimpleHashTokenizer,
     _DryRunLoRAModel,
@@ -39,6 +40,7 @@ from lib.dory2_train import (
     find_latest_checkpoint,
     format_dory2_assistant_completion,
     format_dory2_prompt_prefix,
+    im_end_token_id,
     load_real_dory2_model_and_tokenizer,
     load_training_jsonl,
     run_training,
@@ -111,6 +113,94 @@ def test_chat_formatting_and_assistant_only_mask() -> None:
     assert enc_stats["skipped_zero_supervised"] == 1
 
 
+@pytest.mark.parametrize(
+    ("completion", "reason"),
+    [
+        ("<think>rascunho", "truncated_unclosed_think"),
+        ("<think>texto</think>", "missing_final_answer"),
+        (f"<think>texto</think>{IM_END}", "missing_final_answer"),
+    ],
+)
+def test_structurally_truncated_completion_is_rejected_before_terminator(
+    completion: str, reason: str
+) -> None:
+    tok = SimpleHashTokenizer()
+    rec = SFTTrainingRecord("bad", "prompt", completion)
+    with pytest.raises(SFTCompletionValidationError) as exc_info:
+        encode_sft_example(rec, tok, max_seq_len=512)
+    assert exc_info.value.reason == reason
+
+    kept, stats = encode_dataset([rec], tok, max_seq_len=512)
+    assert kept == []
+    assert stats["input_records"] == 1
+    assert stats["encoded"] == 0
+    assert stats["skipped_invalid_completion"] == 1
+    assert stats["invalid_completion_reasons"] == {reason: 1}
+    assert stats["discarded_total"] == 1
+
+
+def test_terminator_only_completion_is_rejected_before_adding_another_terminator() -> None:
+    tok = SimpleHashTokenizer()
+    rec = SFTTrainingRecord("only-end", "prompt", IM_END)
+    with pytest.raises(SFTCompletionValidationError) as exc_info:
+        encode_sft_example(rec, tok, max_seq_len=512)
+    assert exc_info.value.reason == "empty_completion"
+
+    class TextEosTokenizer(SimpleHashTokenizer):
+        eos_token = "<|eos|>"
+
+    eos_rec = SFTTrainingRecord("only-eos-after-think", "prompt", "<think>x</think><|eos|>")
+    with pytest.raises(SFTCompletionValidationError) as eos_exc:
+        encode_sft_example(eos_rec, TextEosTokenizer(), max_seq_len=512)
+    assert eos_exc.value.reason == "missing_final_answer"
+
+
+def test_valid_completion_shapes_without_think_empty_think_and_literal_tags_are_preserved() -> None:
+    tok = SimpleHashTokenizer()
+    valid_completions = [
+        "print(1)",
+        "<think></think>print(1)",
+        'print("<think>")\nprint("</think>")',
+        '<think>r</think>print("<think></think>")',
+    ]
+    records = [
+        SFTTrainingRecord(f"valid-{idx}", "prompt", completion)
+        for idx, completion in enumerate(valid_completions)
+    ]
+    examples, stats = encode_dataset(records, tok, max_seq_len=512)
+    assert len(examples) == len(valid_completions)
+    assert stats["discarded_total"] == 0
+    assert stats["skipped_invalid_completion"] == 0
+    assert all(ex.supervised_tokens > 0 for ex in examples)
+    assert all(ex.final_terminator_index is not None for ex in examples)
+
+    normalized = encode_sft_example(
+        SFTTrainingRecord("normalized-no-think", "prompt", "print(1)"),
+        tok,
+        max_seq_len=512,
+        normalize_missing_think=True,
+    )
+    completion_ids = normalized.input_ids[normalized.prompt_tokens :]
+    empty_think_ids = tok.encode("<think></think>", add_special_tokens=False)
+    assert completion_ids[: len(empty_think_ids)] == empty_think_ids
+
+
+def test_im_end_token_id_never_confuses_unk_with_im_end() -> None:
+    class UnkForImEndTokenizer(SimpleHashTokenizer):
+        unk_token_id = 77
+
+        def convert_tokens_to_ids(self, token: str) -> int:
+            return self.unk_token_id
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            if text == IM_END:
+                return [self.unk_token_id]
+            return super().encode(text, add_special_tokens=add_special_tokens)
+
+    assert im_end_token_id(UnkForImEndTokenizer()) is None
+    assert im_end_token_id(SimpleHashTokenizer()) == 11
+
+
 def test_truncated_think_is_discarded_not_partially_supervised() -> None:
     tok = SimpleHashTokenizer()
     rec = SFTTrainingRecord(
@@ -151,7 +241,7 @@ def test_quoted_terminator_inside_reasoning_does_not_close_truncated_response() 
     rec = SFTTrainingRecord(
         "quoted-end",
         "prompt",
-        "<think>cite <|im_end|> mas continue raciocinando sem fechar",
+        "<think>cite <|im_end|> mas continue raciocinando</think>resposta final",
     )
     full = encode_sft_example(rec, tok, max_seq_len=512)
     assert full.final_terminator_index is not None
@@ -511,6 +601,24 @@ def test_resume_continues_data_cursor_and_respects_max_steps(tmp_path: Path) -> 
     assert s3["training"]["end_step"] == 4
     assert s3["training"]["steps_executed"] == 0
     assert s3["training"]["seen_task_ids"] == []
+
+
+def test_run_training_uses_structural_completion_filter(tmp_path: Path) -> None:
+    data_path = _write_jsonl(
+        tmp_path / "train.jsonl",
+        [{"task_id": "bad", "prompt": "pergunta", "completion": "<think>rascunho"}],
+    )
+    cfg = Dory2TrainConfig(
+        data_path=str(data_path),
+        output_dir=str(tmp_path / "out"),
+        val_ratio=0.0,
+        dry_run=True,
+    )
+    with pytest.raises(ValueError) as exc_info:
+        run_training(cfg)
+    message = str(exc_info.value)
+    assert "invalid_completion=1" in message
+    assert "truncated_unclosed_think:1" in message
 
 
 def test_run_training_fails_loudly_when_entire_train_split_is_discarded(tmp_path: Path) -> None:

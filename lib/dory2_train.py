@@ -86,6 +86,7 @@ IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
+END_OF_TEXT = "<|endoftext|>"
 IGNORE_INDEX = -100
 
 # Verified linear projection names from nemo_automodel/components/models/dory2/layers.py
@@ -604,12 +605,76 @@ def format_dory2_prompt_prefix(prompt: str, system_prompt: str = "") -> str:
     )
 
 
+class SFTCompletionValidationError(ValueError):
+    """Completion bruta estruturalmente incompleta antes de receber terminador."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        self.reason = reason
+        super().__init__(f"{reason}: {message}")
+
+
+def completion_terminator_strings(tokenizer: TokenizerLike | None = None) -> tuple[str, ...]:
+    """Textos de terminadores de turno reconhecidos na validação estrutural."""
+    terms: list[str] = [IM_END, END_OF_TEXT]
+    if tokenizer is not None:
+        eos_token = getattr(tokenizer, "eos_token", None)
+        if isinstance(eos_token, str) and eos_token.strip() and eos_token not in terms:
+            terms.append(eos_token)
+    return tuple(sorted(terms, key=len, reverse=True))
+
+
+def validate_sft_completion_structure(
+    completion: str,
+    *,
+    terminator_strings: tuple[str, ...] = (),
+) -> None:
+    """Rejeita completion já truncada antes de acrescentar `<|im_end|>`/EOS.
+
+    Somente um `<think>` no início é estrutural. Tags em qualquer outra posição são
+    texto literal da resposta (por exemplo dentro de código). Terminadores no fim são
+    removidos apenas para a validação, sem reescrever a completion original.
+    """
+    terms = terminator_strings or completion_terminator_strings()
+    if not isinstance(completion, str):
+        raise SFTCompletionValidationError("invalid_completion_type", "completion não é uma string")
+    core = completion.strip()
+    while core:
+        stripped = core.rstrip()
+        removed = False
+        for term in terms:
+            if term and stripped.endswith(term):
+                core = stripped[: -len(term)].rstrip()
+                removed = True
+                break
+        if not removed:
+            core = stripped
+            break
+    if not core:
+        raise SFTCompletionValidationError(
+            "empty_completion", "completion vazia ou composta apenas por terminador"
+        )
+    if not core.startswith(THINK_OPEN):
+        return
+    close_at = core.find(THINK_CLOSE, len(THINK_OPEN))
+    if close_at < 0:
+        raise SFTCompletionValidationError(
+            "truncated_unclosed_think", "completion inicia <think> mas não contém </think>"
+        )
+    answer = core[close_at + len(THINK_CLOSE) :]
+    if not answer.strip():
+        raise SFTCompletionValidationError(
+            "missing_final_answer", "completion fecha </think> sem resposta final"
+        )
+
+
 def format_dory2_assistant_completion(
     completion: str,
     *,
     normalize_missing_think: bool = False,
+    terminator_strings: tuple[str, ...] = (),
 ) -> str:
-    """Format raw assistant completion (including <think>...</think>) + <|im_end|> terminator."""
+    """Format validated raw assistant completion + <|im_end|> terminator."""
+    validate_sft_completion_structure(completion, terminator_strings=terminator_strings)
     text = completion.strip()
     if normalize_missing_think and THINK_OPEN not in text and THINK_CLOSE not in text:
         text = f"{THINK_OPEN}{THINK_CLOSE}{text}"
@@ -631,6 +696,7 @@ def encode_sft_example(
     completion_text = format_dory2_assistant_completion(
         record.completion,
         normalize_missing_think=normalize_missing_think,
+        terminator_strings=completion_terminator_strings(tokenizer),
     )
 
     prompt_ids = list(tokenizer.encode(prefix_text, add_special_tokens=False))
@@ -778,19 +844,21 @@ class SimpleHashTokenizer:
 
 
 def im_end_token_id(tokenizer: TokenizerLike) -> int | None:
-    """Return the single-token `<|im_end|>` id when the tokenizer represents it atomically."""
+    """Return atomic `<|im_end|>` id, never mistaking tokenizer `unk` for IM_END."""
+    unk_id = getattr(tokenizer, "unk_token_id", None)
     convert = getattr(tokenizer, "convert_tokens_to_ids", None)
     if callable(convert):
         try:
             token_id = convert(IM_END)
         except Exception:
             token_id = None
-        if isinstance(token_id, int) and token_id >= 0:
+        if isinstance(token_id, int) and token_id >= 0 and token_id != unk_id:
             return token_id
-        return None
     encoded_end = tokenizer.encode(IM_END, add_special_tokens=False)
     if len(encoded_end) == 1:
-        return int(encoded_end[0])
+        token_id = int(encoded_end[0])
+        if token_id != unk_id:
+            return token_id
     return None
 
 
@@ -808,12 +876,18 @@ def supervised_terminator_token_ids(tokenizer: TokenizerLike) -> set[int]:
 
 def encoding_discard_message(summary: dict[str, Any]) -> str:
     """Compact discard breakdown used when a dataset/split is fully filtered out."""
-    return (
+    message = (
         "descartes: "
         f"zero_supervision={summary.get('skipped_zero_supervised', 0)}, "
         f"truncated_incomplete={summary.get('skipped_truncated_incomplete', 0)}, "
-        f"missing_terminator={summary.get('skipped_missing_terminator', 0)}"
+        f"missing_terminator={summary.get('skipped_missing_terminator', 0)}, "
+        f"invalid_completion={summary.get('skipped_invalid_completion', 0)}"
     )
+    reasons = summary.get("invalid_completion_reasons") or {}
+    if reasons:
+        detail = ",".join(f"{reason}:{reasons[reason]}" for reason in sorted(reasons))
+        message += f" (invalid_reasons={detail})"
+    return message
 
 
 def encode_dataset(
@@ -826,9 +900,12 @@ def encode_dataset(
 ) -> tuple[list[EncodedSFTExample], dict[str, Any]]:
     """Encode records, keeping assistant sequences supervised through EOS/`<|im_end|>`.
 
-    A sample truncated before its turn terminator is discarded rather than trained partially:
-    keeping a prefix of the completion can supervise an open `<think>` without `</think>`, an
-    answer or a turn terminator. Only the final terminator of the formatted completion
+    A raw completion that is already truncated before formatting (unclosed initial `<think>`,
+    no answer after `</think>`, empty or terminator-only) is rejected before `<|im_end|>`/EOS
+    can make it look valid; `encode_sft_example` raises and dataset encoding records the reason.
+    A sample truncated by `max_seq_len` before its turn terminator is discarded rather than trained
+    partially: keeping a prefix of the completion can supervise an open `<think>` without
+    `</think>`, an answer or a turn terminator. Only the final terminator of the formatted completion
     closes the turn; an earlier `<|im_end|>` quoted inside reasoning is not a terminator.
     Truncation after that final terminator is safe because the formatted completion only has
     trailing whitespace/EOS padding after that point. Discard counters are deliberately
@@ -839,6 +916,8 @@ def encode_dataset(
     skipped_zero_supervised = 0
     skipped_truncated_incomplete = 0
     skipped_missing_terminator = 0
+    skipped_invalid_completion = 0
+    invalid_completion_reasons: dict[str, int] = {}
     truncated_count = 0
     kept_truncated = 0
     total_prompt_tokens = 0
@@ -846,13 +925,18 @@ def encode_dataset(
 
     for rec in records:
         input_count += 1
-        ex = encode_sft_example(
-            rec,
-            tokenizer,
-            max_seq_len=max_seq_len,
-            system_prompt=system_prompt,
-            normalize_missing_think=normalize_missing_think,
-        )
+        try:
+            ex = encode_sft_example(
+                rec,
+                tokenizer,
+                max_seq_len=max_seq_len,
+                system_prompt=system_prompt,
+                normalize_missing_think=normalize_missing_think,
+            )
+        except SFTCompletionValidationError as exc:
+            skipped_invalid_completion += 1
+            invalid_completion_reasons[exc.reason] = invalid_completion_reasons.get(exc.reason, 0) + 1
+            continue
         if ex.truncated:
             truncated_count += 1
         if ex.supervised_tokens == 0:
@@ -873,7 +957,12 @@ def encode_dataset(
         total_supervised_tokens += ex.supervised_tokens
         examples.append(ex)
 
-    discarded_total = skipped_zero_supervised + skipped_truncated_incomplete + skipped_missing_terminator
+    discarded_total = (
+        skipped_zero_supervised
+        + skipped_truncated_incomplete
+        + skipped_missing_terminator
+        + skipped_invalid_completion
+    )
     summary = {
         "input_records": input_count,
         "encoded": len(examples),
@@ -881,6 +970,8 @@ def encode_dataset(
         "skipped_zero_supervised": skipped_zero_supervised,
         "skipped_truncated_incomplete": skipped_truncated_incomplete,
         "skipped_missing_terminator": skipped_missing_terminator,
+        "skipped_invalid_completion": skipped_invalid_completion,
+        "invalid_completion_reasons": invalid_completion_reasons,
         # Diagnostic count of over-length inputs; only ones truncated after the terminator are kept.
         "truncated": truncated_count,
         "kept_truncated": kept_truncated,

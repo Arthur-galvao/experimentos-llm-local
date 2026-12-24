@@ -258,6 +258,21 @@ def test_chunked_ce_preflight_counts_two_vocab_matrices_not_stale_third() -> Non
     )
 
 
+def test_suffix_dataset_rejects_structurally_truncated_completion_with_reason(tmp_path: Path) -> None:
+    data = tmp_path / "train.jsonl"
+    data.write_text(
+        json.dumps({"task_id": "bad", "prompt": "pergunta", "completion": "<think>rascunho"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = _cfg(tmp_path, data, split="all")
+    with pytest.raises(SuffixValidationError) as exc_info:
+        encode_suffix_dataset(cfg, tokenizer=SimpleHashTokenizer())
+    message = str(exc_info.value)
+    assert "invalid_completion=1" in message
+    assert "truncated_unclosed_think:1" in message
+
+
 def test_suffix_dataset_fully_discarded_fails_with_breakdown(tmp_path: Path) -> None:
     data = _write_train_jsonl(tmp_path / "train.jsonl", n=1)
     tok = SimpleHashTokenizer()
