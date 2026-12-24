@@ -1,14 +1,20 @@
-# Receita NeMo AutoModel SFT LoRA para NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+# TEMPLATE DE REFERENCIA NeMo AutoModel para NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+# ATENCAO: este arquivo e apenas REFERENCIA dos campos verificados no upstream.
+# Ele NAO e executavel diretamente via `automodel` sem adicionar as secoes
+# `dataset`, `dataloader`, `validation_dataset` e `validation_dataloader`.
+# Para treinar diretamente com JSONL {task_id, prompt, completion}, use:
+#   python -m scripts.dory2_train --data <arquivo.jsonl> ...
+#
 # Referencias verificadas:
 #   - HF checkpoint: nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 @ d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be
 #   - NeMo AutoModel: NVIDIA-NeMo/Automodel @ 5ce6040c0b56a48999b97042c4f4cc0f5de63b41
 #
-# Requisitos de VRAM:
+# Limite de VRAM:
 #   - Pesos BF16 sozinhos: 8.23 GB (7.67 GiB).
-#   - GPU 16 GB (ex.: RTX 5060 Ti 16GB): roda diretamente com LoRA + checkpoint_group_size=2.
-#   - GPU 8 GB (ex.: RTX 4060 / 5060 Ti 8GB) + 32 GB RAM: habilite `distributed.cpu_offload: true`
-#     ou use FSDP2 em 2+ GPUs. 4-bit BitsAndBytes QLoRA NAO e suportado pelo Dory2ForCausalLM.
+#   - Single-GPU 8 GB (RTX 4060 / 5060 Ti 8GB) NAO cabe na inicializacao.
+#   - 4-bit BitsAndBytes QLoRA NAO e suportado pelo Dory2ForCausalLM.
 
+template_status: REFERENCE_ONLY_ADD_DATASET_AND_DATALOADER_BEFORE_AUTOMODEL_CLI
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 seed: 1111
@@ -69,8 +75,6 @@ distributed:
   cp_size: 1
   sequence_parallel: false
   activation_checkpointing: false
-  # Descomente para GPU de 8 GB VRAM + 32 GB RAM:
-  # cpu_offload: true
 
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
