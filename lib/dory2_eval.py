@@ -281,6 +281,7 @@ def _validate_existing_record(
     path: Path,
     config: EvalConfig,
     extra_meta: dict[str, Any] | None = None,
+    legacy_matrix_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ResumeIntegrityError(f"Linha {lineno} de {path} não é um objeto JSON.")
@@ -331,13 +332,53 @@ def _validate_existing_record(
             f"{path}:{lineno}: metadados de procedência obrigatórios omitidos na retomada: "
             f"{missing_provenance}"
         )
+    if legacy_matrix_meta:
+        omitted_legacy = sorted(
+            key for key, value in legacy_matrix_meta.items()
+            if value is not None and key not in extra_meta
+        )
+        if omitted_legacy:
+            raise ResumeIntegrityError(
+                f"{path}:{lineno}: JSONL legado de matrix exige metadados do manifesto na retomada: "
+                f"{omitted_legacy}"
+            )
     for key, expected in extra_meta.items():
         if obj.get(key) != expected:
+            if key not in obj and legacy_matrix_meta is not None:
+                if legacy_matrix_meta.get(key) != expected:
+                    raise ResumeIntegrityError(f"{path}:{lineno}: {key} incompatível com manifesto legado")
+                continue
             if key in LEGACY_MANUAL_SOURCE_KEYS and expected == "manual_cli" and key not in obj:
-                # JSONLs anteriores à telemetria só podiam vir de CLI manual.
+                # JSONLs manuais anteriores à telemetria não tinham como declarar a origem.
                 continue
             raise ResumeIntegrityError(f"{path}:{lineno}: {key} incompatível na retomada")
     return obj
+
+
+def _legacy_matrix_meta_from_manifest(output_path: Path) -> dict[str, Any] | None:
+    """Reconstrói procedência de JSONLs de matrix anteriores aos campos por registro."""
+    manifest_path = output_path.parent / "run.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ResumeIntegrityError(f"Manifesto ilegível ao lado de {output_path}: {exc}") from exc
+    if not isinstance(manifest, dict) or not manifest.get("gguf_sha256"):
+        return None
+    meta: dict[str, Any] = {
+        "git_sha": manifest.get("git_sha"),
+        "gguf_sha256": manifest.get("gguf_sha256"),
+        "ctx_size": manifest.get("context"),
+        "gpu_layers": manifest.get("gpu_layers"),
+        "cache_type_k": manifest.get("cache_type_k"),
+        "cache_type_v": manifest.get("cache_type_v"),
+        "loops_source": "matrix_server",
+        "kv_mode_source": "matrix_server",
+    }
+    if manifest.get("host"):
+        meta["host"] = manifest["host"]
+    return meta
 
 
 def load_existing_results(
@@ -366,6 +407,7 @@ def load_existing_results(
         return {}
 
     lines = raw_bytes.splitlines(keepends=True)
+    legacy_matrix_meta = _legacy_matrix_meta_from_manifest(path)
     records: dict[str, dict[str, Any]] = {}
     valid_byte_end = 0
     truncated_tail = False
@@ -392,7 +434,10 @@ def load_existing_results(
                 f"JSON corrompido no meio do arquivo {path} (linha {lineno}): {exc}"
             ) from exc
 
-        record = _validate_existing_record(obj, lineno=lineno, path=path, config=config, extra_meta=extra_meta)
+        record = _validate_existing_record(
+            obj, lineno=lineno, path=path, config=config,
+            extra_meta=extra_meta, legacy_matrix_meta=legacy_matrix_meta,
+        )
         if record["task_id"] in records:
             raise ResumeIntegrityError(f"{path}:{lineno}: task_id duplicado")
         records[record["task_id"]] = record

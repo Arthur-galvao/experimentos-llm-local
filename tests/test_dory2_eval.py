@@ -593,6 +593,49 @@ def test_cli_restricted_metadata_parser_and_validation(tmp_path: Path) -> None:
         cli._extra_meta_from_args(bad_hash)
 
 
+def test_legacy_matrix_jsonl_uses_manifest_and_rejects_manual_mixture(tmp_path: Path) -> None:
+    tasks = [
+        {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},
+    ]
+    out_path = tmp_path / "k2-0000-of-0001.jsonl"
+    cfg = EvalConfig(benchmark="custom_v4", max_retries=0)
+    gen = lambda prompt, **kw: _fake_resp("```python\ndef f():\n    return 1\n```")
+
+    first = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen)
+    assert first["newly_evaluated"] == 1
+    digest = "a" * 64
+    (tmp_path / "run.json").write_text(json.dumps({
+        "git_sha": "abc1234",
+        "gguf_sha256": digest,
+        "context": 4096,
+        "gpu_layers": 24,
+        "cache_type_k": "f16",
+        "cache_type_v": "f16",
+    }), encoding="utf-8")
+    matrix_meta = {
+        "git_sha": "abc1234",
+        "gguf_sha256": digest,
+        "ctx_size": 4096,
+        "gpu_layers": 24,
+        "cache_type_k": "f16",
+        "cache_type_v": "f16",
+        "loops_source": "matrix_server",
+        "kv_mode_source": "matrix_server",
+    }
+
+    resumed = run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=matrix_meta)
+    assert resumed["resumed"] == 1 and resumed["newly_evaluated"] == 0
+
+    manual_meta = {**matrix_meta, "loops_source": "manual_cli", "kv_mode_source": "manual_cli"}
+    with pytest.raises(ResumeIntegrityError, match="manifesto legado"):
+        run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=manual_meta)
+
+    omitted_hash = dict(matrix_meta)
+    del omitted_hash["gguf_sha256"]
+    with pytest.raises(ResumeIntegrityError, match="gguf_sha256"):
+        run_eval(cfg, out_path, tasks=tasks, generate_fn=gen, extra_meta=omitted_hash)
+
+
 def test_legacy_manual_jsonl_without_source_fields_can_resume_as_manual_cli(tmp_path: Path) -> None:
     tasks = [
         {"task_id": "t/0", "prompt": "p0", "entry_point": "f", "test_code": "assert f() == 1"},
