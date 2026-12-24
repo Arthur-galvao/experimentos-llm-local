@@ -52,6 +52,18 @@ class _TinyCausalLM(nn.Module):
 
 
 def _cmd_build_batch(args: argparse.Namespace) -> int:
+    input_paths = {Path(raw).expanduser().resolve() for raw in args.inputs}
+    output_paths = {
+        label: path.expanduser().resolve()
+        for label, path in (("output", args.output), ("cache-input-output", args.cache_input_output))
+        if path is not None
+    }
+    for label, path in output_paths.items():
+        if path in input_paths:
+            raise ValueError(f"--{label} não pode sobrescrever um arquivo de entrada de rollouts: {path}")
+    if args.output is not None and args.cache_input_output is not None:
+        if output_paths["output"] == output_paths["cache-input-output"]:
+            raise ValueError("--cache-input-output não pode ser o mesmo arquivo que --output")
     rows = load_rollout_jsonl(args.inputs)
     cfg = GrpoRewardConfig(
         len_alpha=args.len_alpha,

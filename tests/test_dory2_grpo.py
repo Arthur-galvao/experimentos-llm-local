@@ -513,6 +513,20 @@ def test_cli_build_batch_and_smoke_cpu(tmp_path: Path) -> None:
         json.loads(ln)["cache_key"] for ln in out_batch.read_text(encoding="utf-8").splitlines()
     }
 
+    before_input = rollouts.read_text(encoding="utf-8")
+    for bad_args in (
+        ["--cache-input-output", str(rollouts)],
+        ["-o", str(out_batch), "--cache-input-output", str(out_batch)],
+    ):
+        proc_bad = subprocess.run(
+            [sys.executable, "-m", "scripts.dory2_grpo", "build-batch", *bad_args, str(rollouts)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode != 0
+    assert rollouts.read_text(encoding="utf-8") == before_input
+
     proc_smoke = subprocess.run(
         [sys.executable, "-m", "scripts.dory2_grpo", "smoke-cpu", "--steps", "2", "--kl-beta", "0.01"],
         capture_output=True,
