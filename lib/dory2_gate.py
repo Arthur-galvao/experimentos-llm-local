@@ -192,10 +192,13 @@ def _evaluate_benchmark(
     spec = BENCHMARK_SPECS.get(bench, {"expected_n": None, "expected_cap": None})
     bs, cs, paired = sec["baseline_summary"], sec["candidate_summary"], sec["paired"]
     n_pairs = int(paired["n_pairs"])
+    cand_bench_rows = [
+        r for r in bench_rows if r.get("arm") == candidate and r.get("task_id") is not None
+    ]
     if paired.get("n_unique_tasks") is not None:
         n_unique_tasks = int(paired["n_unique_tasks"])
-    elif bench_rows:
-        n_unique_tasks = len({str(r["task_id"]) for r in bench_rows if r.get("arm") == candidate and r.get("task_id") is not None})
+    elif len(cand_bench_rows) >= n_pairs:
+        n_unique_tasks = len({str(r["task_id"]) for r in cand_bench_rows})
     else:
         n_unique_tasks = n_pairs
     expected_n, expected_cap = spec.get("expected_n"), spec.get("expected_cap")
