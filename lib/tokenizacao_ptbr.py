@@ -87,6 +87,12 @@ def _has_boundary_overlap(left: str, right: str) -> bool:
     )
 
 
+def _overlaps_special_literal(token: str, special: str) -> bool:
+    return bool(special) and (
+        special in token or token in special or _has_boundary_overlap(token, special)
+    )
+
+
 def _encode_with_literal_tokens(
     text: str,
     literals: Mapping[str, int],
@@ -747,7 +753,7 @@ def _valid_candidate_text(token: str, special_strings: Sequence[str], max_token_
         return False
     if "<" in token or ">" in token:
         return False
-    return not any(special and (special in token or token in special) for special in special_strings)
+    return not any(_overlaps_special_literal(token, special) for special in special_strings)
 
 
 def generate_ptbr_candidates(
@@ -924,6 +930,14 @@ def select_extension_sequence(
     if max_budget < 0:
         raise ValueError("max_budget deve ser >= 0.")
     if max_budget == 0 or not candidates:
+        return {"strategy": strategy, "tokens": [], "steps": [], "evaluations": 0}
+    special_strings = list(base.special_tokens)
+    candidates = [
+        candidate
+        for candidate in candidates
+        if not any(_overlaps_special_literal(candidate.text, special) for special in special_strings)
+    ]
+    if not candidates:
         return {"strategy": strategy, "tokens": [], "steps": [], "evaluations": 0}
 
     if strategy == "frequency":

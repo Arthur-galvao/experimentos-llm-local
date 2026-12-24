@@ -104,6 +104,21 @@ def test_extended_adapter_rejects_special_boundary_overlap_and_preserves_adjacen
     assert extended.encode("foo<|im_end|>") == [257, 256]
 
 
+def test_selection_skips_candidate_with_special_boundary_overlap() -> None:
+    base = ByteTokenizerAdapter({"<|im_end|>": 256})
+    overlapping = CandidateToken("foo<|", 10, 5, 40, 5)
+    result = select_extension_sequence(
+        base,
+        [overlapping],
+        ["foo<| foo<| foo<|"],
+        ["plain english"],
+        strategy="frequency",
+        max_budget=1,
+    )
+    assert result["tokens"] == []
+    assert result["steps"] == []
+
+
 def test_extended_adapter_does_not_force_single_word_special_inside_text() -> None:
     class SingleWordSpecialTokenizer(ByteTokenizerAdapter):
         @property
