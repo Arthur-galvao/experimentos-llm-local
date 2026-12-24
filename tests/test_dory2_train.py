@@ -284,10 +284,21 @@ def test_contract_loader_respects_revision_vram_preflight_and_freeze(tmp_path: P
     assert model.config.n_recurrent_loops == 2
     assert model.config.use_cache is False
     assert model.moved_to == "cuda:0"
+    assert not calls["peft"].get("exclude_modules")
+    assert "mixer.up_proj" in calls["peft"]["target_modules"]
+    assert "up_proj" not in calls["peft"]["target_modules"]
 
     # 3. If base wasn't frozen, loader fails loudly
     with pytest.raises(RuntimeError, match="descongelados"):
         load_real_dory2_model_and_tokenizer(cfg, deps=_make_fake_deps(16.0, freeze_base=False))
+
+    invalid_peft_cfg = Dory2TrainConfig(
+        data_path=str(tmp_path / "x.jsonl"),
+        target_modules=("mixer.up_proj",),
+        exclude_modules=("lm_head",),
+    )
+    with pytest.raises(ValueError, match="exclude_modules personalizados"):
+        load_real_dory2_model_and_tokenizer(invalid_peft_cfg, deps=_make_fake_deps(16.0, freeze_base=True))
 
 
 def test_loop_microbatch_partial_last_group_and_num_loops(tmp_path: Path) -> None:
@@ -393,6 +404,115 @@ def test_resume_continues_data_cursor_and_respects_max_steps(tmp_path: Path) -> 
     assert s3["training"]["seen_task_ids"] == []
 
 
+def test_lora_targets_use_mixer_suffixes_and_official_layer_counts() -> None:
+    cfg = Dory2TrainConfig(data_path="x.jsonl", lora_r=16)
+    targets = cfg.resolved_target_modules()
+    assert "mixer.up_proj" in targets
+    assert "mixer.down_proj" in targets
+    assert "up_proj" not in targets
+    assert "down_proj" not in targets
+    assert estimate_lora_trainable_params(cfg) == 25_329_664
+
+    legacy = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("up_proj", "down_proj"),
+    )
+    dotted = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("mixer.up_proj", "mixer.down_proj"),
+    )
+    loop_only = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("loop_conditioning.up_proj", "loop_conditioning.down_proj"),
+    )
+    assert legacy.resolved_target_modules() == ("up_proj", "down_proj")
+    assert estimate_lora_trainable_params(legacy) == 15_351_808
+    assert estimate_lora_trainable_params(dotted) == 11_304_960
+    assert estimate_lora_trainable_params(loop_only) == 4_046_848
+
+
+def test_peft_target_exclude_validation_matrix() -> None:
+    from lib.dory2_train import DEFAULT_EXCLUDE_MODULES
+    from scripts.dory2_train import build_parser, config_from_args
+
+    # Default config, empty/None excludes, legacy redundant preset default, and standalone target_modules all work
+    Dory2TrainConfig(data_path="x.jsonl").validate()
+    Dory2TrainConfig(data_path="x.jsonl", exclude_modules=()).validate()
+    Dory2TrainConfig(data_path="x.jsonl", exclude_modules=None).validate()
+    Dory2TrainConfig(data_path="x.jsonl", exclude_modules=DEFAULT_EXCLUDE_MODULES).validate()
+    Dory2TrainConfig(data_path="x.jsonl", target_modules=("mixer.up_proj",)).validate()
+    Dory2TrainConfig(data_path="x.jsonl", target_modules=("mixer.up_proj",), exclude_modules=None).validate()
+
+    # Combining explicit target_modules with legacy DEFAULT_EXCLUDE_MODULES is rejected
+    explicit_with_legacy = Dory2TrainConfig(
+        data_path="x.jsonl",
+        target_modules=("mixer.up_proj",),
+        exclude_modules=DEFAULT_EXCLUDE_MODULES,
+    )
+    with pytest.raises(ValueError, match="target_modules explicitos"):
+        explicit_with_legacy.validate()
+    with pytest.raises(ValueError, match="target_modules explicitos"):
+        build_nemo_automodel_recipe_template(explicit_with_legacy)
+
+    # Custom exclude_modules are never silently dropped
+    custom_excludes = ("lm_head",)
+    with pytest.raises(ValueError, match="exclude_modules personalizados"):
+        Dory2TrainConfig(data_path="x.jsonl", exclude_modules=custom_excludes).validate()
+    with pytest.raises(ValueError, match="exclude_modules personalizados"):
+        Dory2TrainConfig(
+            data_path="x.jsonl",
+            target_modules=("mixer.up_proj",),
+            exclude_modules=custom_excludes,
+        ).validate()
+
+    # CLI --target-modules works standalone without any --exclude-modules option
+    cli_args = build_parser().parse_args(["--data", "x.jsonl", "--target-modules", "mixer.up_proj"])
+    assert not hasattr(cli_args, "exclude_modules")
+    config_from_args(cli_args).validate()
+
+
+def test_lora_wildcard_and_exact_targets_have_finite_validation() -> None:
+    all_mixers = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("*.mixer.*",),
+    )
+    assert estimate_lora_trainable_params(all_mixers) == 27_731_968
+
+    all_proj = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("*_proj",),
+    )
+    assert estimate_lora_trainable_params(all_proj) == 31_778_816
+
+    dotted_wildcard = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("*.mixer.up_proj", "*.mixer.down_proj"),
+    )
+    assert estimate_lora_trainable_params(dotted_wildcard) == 11_304_960
+
+    for bad_target in (
+        "*.layers.*.mixer.up_proj",
+        "model.layers.0.mixer.up_proj",
+        "lm_head",
+        "mixer.gate_proj",
+        "mixer.?_proj",
+        "mixer.[qk]_proj",
+        "mixer.up_proj[0]",
+        "unknown_proj",
+    ):
+        bad_cfg = Dory2TrainConfig(data_path="x.jsonl", target_modules=(bad_target,))
+        with pytest.raises(ValueError, match="estim"):
+            bad_cfg.validate()
+        with pytest.raises(ValueError, match="estim"):
+            estimate_lora_trainable_params(bad_cfg)
+
+
 def test_config_vram_template_and_cli(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="NAO e suportado"):
         Dory2TrainConfig(data_path="x.jsonl", quantization="4bit").validate()
@@ -413,10 +533,16 @@ def test_config_vram_template_and_cli(tmp_path: Path) -> None:
     assert tpl["model"]["pretrained_model_name_or_path"] == DORY2_MODEL_ID
     assert tpl["model"]["revision"] == DORY2_HF_REVISION
     assert tpl["dory2_train_metadata"]["nemo_automodel_revision"] == NEMO_AUTOMODEL_REVISION
+    assert "exclude_modules" not in tpl["peft"]
+    assert "mixer.up_proj" in tpl["peft"]["target_modules"]
+    assert "up_proj" not in tpl["peft"]["target_modules"]
 
     repo_yaml = Path(__file__).resolve().parent.parent / "configs" / "dory2_train.yaml"
     loaded = yaml.safe_load(repo_yaml.read_text(encoding="utf-8"))
     assert loaded["template_status"].startswith("REFERENCE_ONLY")
+    assert "exclude_modules" not in loaded["peft"]
+    assert "mixer.up_proj" in loaded["peft"]["target_modules"]
+    assert "up_proj" not in loaded["peft"]["target_modules"]
 
     assert cosine_lr_multiplier(0, 10, warmup_steps=0, min_ratio=0.0) == pytest.approx(1.0)
     assert cosine_lr_multiplier(10, 10, warmup_steps=0, min_ratio=0.0) == pytest.approx(0.0)
