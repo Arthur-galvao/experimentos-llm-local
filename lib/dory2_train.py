@@ -63,7 +63,9 @@ DORY2_ARCH = {
     "n_recurrent_layers": 24,
     "n_output_layers": 14,
     "n_recurrent_loops": 4,
+    "loop_conditioning_hidden_size": 256,
     "loop_conditioning_max_loops": 4,
+    "loop_adapter_rank": 256,
     "num_attention_heads": 24,
     "num_key_value_heads": 8,
     "head_dim": 128,
@@ -90,32 +92,50 @@ IGNORE_INDEX = -100
 # Dory2MLP: up_proj, down_proj (squared-ReLU, NO gate_proj)
 # Dory2Attention: q_proj, k_proj, v_proj, o_proj
 # Dory2GatedDeltaProduct: q_proj, k_proj, v_proj, z_proj, out_proj, a_proj, b_proj
+# Built-in presets use dotted suffixes (not wildcards) such as mixer.up_proj: the Automodel
+# matcher accepts trailing whole dotted segments, and the mixer prefix prevents accidental matches in
+# loop_conditioning.up_proj/down_proj while preserving support for legacy plain suffixes supplied by callers.
 LORA_TARGET_PRESETS: dict[str, tuple[str, ...]] = {
-    "attn": ("q_proj", "k_proj", "v_proj", "o_proj"),
-    "gdp": ("q_proj", "k_proj", "v_proj", "z_proj", "out_proj", "a_proj", "b_proj"),
-    "mlp": ("up_proj", "down_proj"),
-    "attn_mlp": ("q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"),
+    "attn": ("mixer.q_proj", "mixer.k_proj", "mixer.v_proj", "mixer.o_proj"),
+    "gdp": (
+        "mixer.q_proj",
+        "mixer.k_proj",
+        "mixer.v_proj",
+        "mixer.z_proj",
+        "mixer.out_proj",
+        "mixer.a_proj",
+        "mixer.b_proj",
+    ),
+    "mlp": ("mixer.up_proj", "mixer.down_proj"),
+    "attn_mlp": (
+        "mixer.q_proj",
+        "mixer.k_proj",
+        "mixer.v_proj",
+        "mixer.o_proj",
+        "mixer.up_proj",
+        "mixer.down_proj",
+    ),
     "attn_gdp_mlp": (
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "z_proj",
-        "out_proj",
-        "up_proj",
-        "down_proj",
+        "mixer.q_proj",
+        "mixer.k_proj",
+        "mixer.v_proj",
+        "mixer.o_proj",
+        "mixer.z_proj",
+        "mixer.out_proj",
+        "mixer.up_proj",
+        "mixer.down_proj",
     ),
     "all_mixers": (
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "z_proj",
-        "out_proj",
-        "a_proj",
-        "b_proj",
-        "up_proj",
-        "down_proj",
+        "mixer.q_proj",
+        "mixer.k_proj",
+        "mixer.v_proj",
+        "mixer.o_proj",
+        "mixer.z_proj",
+        "mixer.out_proj",
+        "mixer.a_proj",
+        "mixer.b_proj",
+        "mixer.up_proj",
+        "mixer.down_proj",
     ),
 }
 
@@ -224,6 +244,15 @@ class Dory2TrainConfig:
             )
         return LORA_TARGET_PRESETS[self.lora_preset]
 
+    def resolved_peft_modules(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return target/exclude modules in the mutually exclusive form required by Automodel."""
+        targets = self.resolved_target_modules()
+        # ModuleMatcher raises when both lists are non-empty. Explicit targets already omit
+        # lm_head/embed_tokens, so they take precedence; exclude_modules remains accepted in the
+        # public config for compatibility and for any future exclude-only configuration.
+        excludes = () if targets else tuple(self.exclude_modules)
+        return targets, excludes
+
     def validate(self) -> None:
         if self.quantization not in SUPPORTED_QUANTIZATION:
             raise ValueError(
@@ -274,9 +303,17 @@ class Dory2TrainConfig:
         self.resolved_target_modules()
 
 
+def _canonical_lora_target_for_estimate(target: str) -> str:
+    """Map exact built-in mixer suffixes to projection names without rejecting legacy suffixes."""
+    if "*" not in target and target.startswith("mixer."):
+        return target.removeprefix("mixer.")
+    return target
+
+
 def estimate_lora_trainable_params(cfg: Dory2TrainConfig) -> int:
     """Estimate number of trainable LoRA parameters for Dory2.0-4B."""
-    targets = set(cfg.resolved_target_modules())
+    raw_targets = tuple(cfg.resolved_target_modules())
+    targets = {_canonical_lora_target_for_estimate(target) for target in raw_targets}
     r = cfg.lora_r
     h = DORY2_ARCH["hidden_size"]
     inter = DORY2_ARCH["intermediate_size"]
@@ -287,8 +324,13 @@ def estimate_lora_trainable_params(cfg: Dory2TrainConfig) -> int:
     m = DORY2_ARCH["linear_num_householder"]
     n_val_heads = DORY2_ARCH["linear_num_value_heads"]
 
-    # Released 52-layer checkpoint: 6 full_attention, 22 linear_attention (GDP), 24 mlp
-    n_attn, n_gdp, n_mlp = 6, 22, 24
+    # Official 52-layer checkpoint layer_types: 6 full_attention, 23 linear_attention (GDP), 23 mlp
+    n_attn, n_gdp, n_mlp = 6, 23, 23
+
+    n_loop_conditioned = DORY2_ARCH["num_hidden_layers"] - DORY2_ARCH["n_input_layers"]
+    loop_rank = DORY2_ARCH["loop_adapter_rank"]
+    include_loop_up = any(target in {"up_proj", "loop_conditioning.up_proj"} for target in raw_targets)
+    include_loop_down = any(target in {"down_proj", "loop_conditioning.down_proj"} for target in raw_targets)
 
     total = 0
     if "q_proj" in targets:
@@ -309,8 +351,12 @@ def estimate_lora_trainable_params(cfg: Dory2TrainConfig) -> int:
         total += n_gdp * r * (h + m * n_val_heads)
     if "up_proj" in targets:
         total += n_mlp * r * (h + inter)
+    if include_loop_up:
+        total += n_loop_conditioned * r * (h + loop_rank)
     if "down_proj" in targets:
         total += n_mlp * r * (inter + h)
+    if include_loop_down:
+        total += n_loop_conditioned * r * (loop_rank + h)
     return total
 
 
@@ -816,6 +862,19 @@ def build_nemo_automodel_recipe_template(cfg: Dory2TrainConfig) -> dict[str, Any
     else:
         model_section["n_recurrent_loops"] = cfg.num_loops
 
+    target_modules, exclude_modules = cfg.resolved_peft_modules()
+    peft_section: dict[str, Any] = {
+        "_target_": "nemo_automodel.components._peft.lora.PeftConfig",
+        "target_modules": list(target_modules),
+        "dim": cfg.lora_r,
+        "alpha": cfg.lora_alpha,
+        "dropout": cfg.lora_dropout,
+        "use_memory_efficient_lora": cfg.use_memory_efficient_lora,
+        "use_triton": cfg.use_triton_lora,
+    }
+    if exclude_modules:
+        peft_section["exclude_modules"] = list(exclude_modules)
+
     return {
         "template_status": "REFERENCE_ONLY_ADD_DATASET_AND_DATALOADER_BEFORE_AUTOMODEL_CLI",
         "recipe": "TrainFinetuneRecipeForNextTokenPrediction",
@@ -828,16 +887,7 @@ def build_nemo_automodel_recipe_template(cfg: Dory2TrainConfig) -> dict[str, Any
             "max_steps": cfg.max_steps or 200,
         },
         "model": model_section,
-        "peft": {
-            "_target_": "nemo_automodel.components._peft.lora.PeftConfig",
-            "target_modules": list(cfg.resolved_target_modules()),
-            "exclude_modules": list(cfg.exclude_modules),
-            "dim": cfg.lora_r,
-            "alpha": cfg.lora_alpha,
-            "dropout": cfg.lora_dropout,
-            "use_memory_efficient_lora": cfg.use_memory_efficient_lora,
-            "use_triton": cfg.use_triton_lora,
-        },
+        "peft": peft_section,
         "checkpoint": {
             "enabled": True,
             "checkpoint_dir": str(Path(cfg.output_dir) / "nemo_checkpoints"),
@@ -1131,15 +1181,18 @@ def load_real_dory2_model_and_tokenizer(
         model.config.n_recurrent_loops = cfg.num_loops
         model.config.use_cache = False
 
-    peft_cfg = PeftConfig(
-        target_modules=list(cfg.resolved_target_modules()),
-        exclude_modules=list(cfg.exclude_modules),
-        dim=cfg.lora_r,
-        alpha=cfg.lora_alpha,
-        dropout=cfg.lora_dropout,
-        use_memory_efficient_lora=cfg.use_memory_efficient_lora,
-        use_triton=cfg.use_triton_lora,
-    )
+    target_modules, exclude_modules = cfg.resolved_peft_modules()
+    peft_kwargs: dict[str, Any] = {
+        "target_modules": list(target_modules),
+        "dim": cfg.lora_r,
+        "alpha": cfg.lora_alpha,
+        "dropout": cfg.lora_dropout,
+        "use_memory_efficient_lora": cfg.use_memory_efficient_lora,
+        "use_triton": cfg.use_triton_lora,
+    }
+    if exclude_modules:
+        peft_kwargs["exclude_modules"] = list(exclude_modules)
+    peft_cfg = PeftConfig(**peft_kwargs)
     matched = apply_lora_to_linear_modules(model, peft_cfg)
     if matched == 0:
         raise RuntimeError(

@@ -284,6 +284,9 @@ def test_contract_loader_respects_revision_vram_preflight_and_freeze(tmp_path: P
     assert model.config.n_recurrent_loops == 2
     assert model.config.use_cache is False
     assert model.moved_to == "cuda:0"
+    assert not calls["peft"].get("exclude_modules")
+    assert "mixer.up_proj" in calls["peft"]["target_modules"]
+    assert "up_proj" not in calls["peft"]["target_modules"]
 
     # 3. If base wasn't frozen, loader fails loudly
     with pytest.raises(RuntimeError, match="descongelados"):
@@ -393,6 +396,32 @@ def test_resume_continues_data_cursor_and_respects_max_steps(tmp_path: Path) -> 
     assert s3["training"]["seen_task_ids"] == []
 
 
+def test_lora_targets_use_mixer_suffixes_and_official_layer_counts() -> None:
+    cfg = Dory2TrainConfig(data_path="x.jsonl", lora_r=16)
+    targets = cfg.resolved_target_modules()
+    assert "mixer.up_proj" in targets
+    assert "mixer.down_proj" in targets
+    assert "up_proj" not in targets
+    assert "down_proj" not in targets
+    assert estimate_lora_trainable_params(cfg) == 25_329_664
+
+    legacy = Dory2TrainConfig(data_path="x.jsonl", lora_r=16, target_modules=("up_proj", "down_proj"))
+    dotted = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("mixer.up_proj", "mixer.down_proj"),
+    )
+    loop_only = Dory2TrainConfig(
+        data_path="x.jsonl",
+        lora_r=16,
+        target_modules=("loop_conditioning.up_proj", "loop_conditioning.down_proj"),
+    )
+    assert legacy.resolved_target_modules() == ("up_proj", "down_proj")
+    assert estimate_lora_trainable_params(legacy) == 15_351_808
+    assert estimate_lora_trainable_params(dotted) == 11_304_960
+    assert estimate_lora_trainable_params(loop_only) == 4_046_848
+
+
 def test_config_vram_template_and_cli(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="NAO e suportado"):
         Dory2TrainConfig(data_path="x.jsonl", quantization="4bit").validate()
@@ -413,10 +442,16 @@ def test_config_vram_template_and_cli(tmp_path: Path) -> None:
     assert tpl["model"]["pretrained_model_name_or_path"] == DORY2_MODEL_ID
     assert tpl["model"]["revision"] == DORY2_HF_REVISION
     assert tpl["dory2_train_metadata"]["nemo_automodel_revision"] == NEMO_AUTOMODEL_REVISION
+    assert "exclude_modules" not in tpl["peft"]
+    assert "mixer.up_proj" in tpl["peft"]["target_modules"]
+    assert "up_proj" not in tpl["peft"]["target_modules"]
 
     repo_yaml = Path(__file__).resolve().parent.parent / "configs" / "dory2_train.yaml"
     loaded = yaml.safe_load(repo_yaml.read_text(encoding="utf-8"))
     assert loaded["template_status"].startswith("REFERENCE_ONLY")
+    assert "exclude_modules" not in loaded["peft"]
+    assert "mixer.up_proj" in loaded["peft"]["target_modules"]
+    assert "up_proj" not in loaded["peft"]["target_modules"]
 
     assert cosine_lr_multiplier(0, 10, warmup_steps=0, min_ratio=0.0) == pytest.approx(1.0)
     assert cosine_lr_multiplier(10, 10, warmup_steps=0, min_ratio=0.0) == pytest.approx(0.0)

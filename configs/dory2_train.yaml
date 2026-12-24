@@ -44,18 +44,17 @@ model:
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
+  # O matcher do Automodel torna target_modules e exclude_modules mutuamente exclusivos.
+  # Sufixos pontilhados mixer.* casam segmentos finais inteiros e evitam loop_conditioning.up/down_proj.
   target_modules:
-    - q_proj
-    - k_proj
-    - v_proj
-    - o_proj
-    - z_proj
-    - out_proj
-    - up_proj
-    - down_proj
-  exclude_modules:
-    - lm_head
-    - embed_tokens
+    - mixer.q_proj
+    - mixer.k_proj
+    - mixer.v_proj
+    - mixer.o_proj
+    - mixer.z_proj
+    - mixer.out_proj
+    - mixer.up_proj
+    - mixer.down_proj
   dim: 16
   alpha: 32
   dropout: 0.0
