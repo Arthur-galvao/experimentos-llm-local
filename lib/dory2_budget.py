@@ -663,6 +663,9 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
     exceeds = gpu_required > gpu_budget or host_required > host_budget
     status = "infeasible_lower_bound" if exceeds else "unverified_hypothesis_requires_gpu_measurement"
 
+    host_decoder_layers = min(first_gpu_layer, NUM_HIDDEN_LAYERS)
+    gpu_decoder_layers = NUM_HIDDEN_LAYERS - host_decoder_layers
+
     return {
         "schema_version": "dory2_budget.v1",
         "kind": "inference_gguf",
@@ -687,8 +690,8 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
         "derived": {
             "effective_layers_per_token": effective_layers(inputs.num_loops),
             "first_gpu_layer_index": first_gpu_layer,
-            "gpu_decoder_layers": NUM_HIDDEN_LAYERS - first_gpu_layer,
-            "host_decoder_layers": first_gpu_layer,
+            "gpu_decoder_layers": gpu_decoder_layers,
+            "host_decoder_layers": host_decoder_layers,
             "lm_head_on_gpu": lm_head_on_gpu,
             "full_attention_slots": kv_slots,
             "gdp_state_slots": gdp_slots,
