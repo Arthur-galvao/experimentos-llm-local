@@ -127,7 +127,7 @@ Com o fluxo validado no `PC-03`, escale para os **3 workers ativos** (`PC-01`, `
 ### 3.4 Hipóteses — Fluxo linear vs árvore ramificada (lateralização)
 
 - **Fluxo linear (`fathom_plan_k2`):** 1 plano → 1 solução final; menor overhead de prefill/decode, já implementado.
-- **Árvore ramificada / lateralização de pensamento:** hipótese separada para problemas difíceis onde múltiplos ramos de raciocínio competem antes da síntese (custo maior em tokens totais; só justifica se o custo por solução cair). *Nota: o piloto `tree` ainda não foi publicado neste branch; não há CLI dedicada publicada aqui.*
+- **Árvore ramificada / lateralização de pensamento (`dory2_tree`, [tree.md](tree.md)):** piloto offline/servidor sem Think-Guard (`python -m scripts.dory2_tree`) comparando fluxo linear vs ramos paralelos em problemas difíceis (custo maior em tokens totais; só justifica se o custo por solução cair).
 
 ---
 
@@ -166,6 +166,7 @@ Com o fluxo validado no `PC-03`, escale para os **3 workers ativos** (`PC-01`, `
 | Base | [router.md](router.md) | `python -m scripts.dory2_router` | Roteamento de loops / orçamento por tarefa |
 | Frente | [fathom.md](fathom.md) | `python -m scripts.dory2_fathom` | Fathom direto (`fathom_k2`) vs plano linear (`fathom_plan_k2`) |
 | Frente | [compress.md](compress.md) | `python -m scripts.dory2_compress` | Proxy CPU de compressão pós-decode (`1:1`, `2:1`, `2.5:1`, `4:1`) |
+| Frente | [tree.md](tree.md) | `python -m scripts.dory2_tree` | Lateralização em árvore sem Think-Guard (fluxo linear vs ramos) |
 | Piloto | [guard.md](guard.md) | `python -m scripts.dory2_guard` | Think-Guard em tempo de inferência (evitar `empty-CoT`) |
 | Piloto | [mix.md](mix.md) | `python -m scripts.dory2_mix` | Mistura SFT sem `nothink` prematuro |
 | Piloto | [phase.md](phase.md) | `python -m scripts.dory2_phase` | Roteamento assimétrico por fase (think vs código) |
