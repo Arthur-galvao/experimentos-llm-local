@@ -96,11 +96,26 @@ class TestCliDemoFitEval:
         assert demo.returncode == 0, demo.stderr
         demo_data = json.loads(demo.stdout)
         assert demo_data["mode"] == "demo"
+        assert demo_data["calibration_split"] == "val"
+        assert demo_data["eval_split"] == "test"
         assert demo_data["eval"]["auroc"] > 0.75
+
+        demo_uncalibrated = subprocess.run(
+            [sys.executable, "-m", "scripts.dory2_halt", "--mode", "demo", "--val-frac", "0", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert demo_uncalibrated.returncode == 0, demo_uncalibrated.stderr
+        demo_uncalibrated_data = json.loads(demo_uncalibrated.stdout)
+        assert demo_uncalibrated_data["calibration_split"] is None
+        assert demo_uncalibrated_data["eval_split"] == "test"
 
         # 2) Fit + Eval on JSONL traces
         traces_path = tmp_path / "traces.jsonl"
         ckpt_path = tmp_path / "head.json"
+        fit_report_path = tmp_path / "fit.json"
         report_path = tmp_path / "eval.json"
         with traces_path.open("w", encoding="utf-8") as fh:
             for row in halt.make_synthetic_traces(n_tasks=30, tokens_per_task=12, seed=5):
@@ -112,6 +127,7 @@ class TestCliDemoFitEval:
                 "--mode", "fit",
                 "--input", str(traces_path),
                 "--checkpoint", str(ckpt_path),
+                "--output-json", str(fit_report_path),
                 "--k-low", "1", "--k-high", "4",
             ],
             cwd=str(ROOT),
@@ -121,7 +137,11 @@ class TestCliDemoFitEval:
         )
         assert fit_proc.returncode == 0, fit_proc.stderr
         assert "NOT real GPU wall-clock savings" in fit_proc.stdout
+        assert "Calibration split: `val` | Eval split: `test`" in fit_proc.stdout
         assert ckpt_path.exists()
+        fit_data = json.loads(fit_report_path.read_text(encoding="utf-8"))
+        assert fit_data["calibration_split"] == "val"
+        assert fit_data["eval_split"] == "test"
 
         eval_proc = subprocess.run(
             [
@@ -139,6 +159,8 @@ class TestCliDemoFitEval:
         )
         assert eval_proc.returncode == 0, eval_proc.stderr
         ev_data = json.loads(report_path.read_text(encoding="utf-8"))
+        assert ev_data["calibration_split"] is None
+        assert ev_data["eval_split"] == "input"
         assert ev_data["eval"]["k_low"] == 1
         assert ev_data["eval"]["k_high"] == 4
         assert ev_data["eval"]["n_tokens"] == 360
@@ -251,21 +273,21 @@ class TestRealisticTraceContract:
         with pytest.raises(ValueError, match="inconsistent feature dimension"):
             halt.load_traces_jsonl(path)
 
-    def test_cli_fit_rejects_validation_only_evaluation_when_test_split_is_empty(self, tmp_path: Path) -> None:
+    def test_cli_fit_and_demo_reject_empty_test_before_saving_checkpoint(self, tmp_path: Path) -> None:
         fixture = tmp_path / "traces.jsonl"
         _write_jsonl(fixture, _realistic_oracle_traces())
-        proc = subprocess.run(
-            [
-                sys.executable, "-m", "scripts.dory2_halt",
-                "--mode", "fit",
-                "--input", str(fixture),
-                "--test-frac", "0",
-                "--json",
-            ],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode != 0
-        assert "non-empty test split" in proc.stderr
+        for mode in ("fit", "demo"):
+            ckpt = tmp_path / f"{mode}_head.json"
+            cmd = [sys.executable, "-m", "scripts.dory2_halt", "--mode", mode, "--test-frac", "0", "--checkpoint", str(ckpt), "--json"]
+            if mode == "fit":
+                cmd.extend(["--input", str(fixture)])
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0
+            assert "non-empty test split" in proc.stderr
+            assert not ckpt.exists()

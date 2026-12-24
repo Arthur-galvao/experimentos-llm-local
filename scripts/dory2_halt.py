@@ -57,9 +57,11 @@ def _format_summary(payload: dict[str, Any]) -> str:
     k_lo, k_hi = ev["k_low"], ev["k_high"]
     auroc_s = f"{ev['auroc']:.4f}" if ev["auroc"] is not None else "n/a"
     prec_s = f"{at['exit_precision']:.4f}" if at["exit_precision"] is not None else "n/a"
+    calibration_split = payload.get("calibration_split") or "null"
     return "\n".join(
         [
             f"# Dory2.0 Post-Output Halt Head ({payload['mode']} | K{k_lo}={effective_layers(k_lo)}L -> K{k_hi}={effective_layers(k_hi)}L)",
+            f"- Calibration split: `{calibration_split}` | Eval split: `{payload.get('eval_split')}`",
             f"- Tokens: `{ev['n_tokens']}` ({ev['n_tasks']} tasks) | AUROC: `{auroc_s}` | ECE: `{ev['ece']:.4f}`",
             f"- Brier: `{ev['brier']:.4f}` (control prior: `{ev['control_prior_brier']:.4f}`) | "
             f"LogLoss: `{ev['log_loss']:.4f}` (control prior: `{ev['control_prior_log_loss']:.4f}`)",
@@ -83,6 +85,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         head = HaltHead.load(args.checkpoint)
         payload: dict[str, Any] = {
             "mode": "eval",
+            "calibration_split": None,
+            "eval_split": "input",
             "eval": evaluate_head(records, head, cost_model=args.cost_model),
         }
     else:
@@ -96,6 +100,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             records = load_traces_jsonl(args.input)
 
         splits = split_by_task(records, val_frac=args.val_frac, test_frac=args.test_frac, seed=args.seed)
+        if not splits["test"]:
+            parser.error("--mode fit/demo requires a non-empty test split; use --test-frac > 0")
         head = fit_halt_head(
             splits["train"],
             k_low=args.k_low,
@@ -104,17 +110,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             l2=args.l2,
             epochs=args.epochs,
         )
+        calibration_split = None
         if splits["val"]:
             head.threshold = select_threshold(
                 splits["val"], head, min_agreement=args.min_agreement, cost_model=args.cost_model
             )
+            calibration_split = "val"
         if args.checkpoint is not None:
             head.save(args.checkpoint)
-        if not splits["test"]:
-            parser.error("--mode fit requires a non-empty test split; use --test-frac > 0")
         eval_split = splits["test"]
         payload = {
             "mode": args.mode,
+            "calibration_split": calibration_split,
+            "eval_split": "test",
             "splits": {k: len(v) for k, v in splits.items()},
             "eval": evaluate_head(eval_split, head, cost_model=args.cost_model),
         }
