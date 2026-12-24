@@ -247,11 +247,22 @@ class Dory2TrainConfig:
     def resolved_peft_modules(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return target/exclude modules in the mutually exclusive form required by Automodel."""
         targets = self.resolved_target_modules()
-        # ModuleMatcher raises when both lists are non-empty. Explicit targets already omit
-        # lm_head/embed_tokens, so they take precedence; exclude_modules remains accepted in the
-        # public config for compatibility and for any future exclude-only configuration.
-        excludes = () if targets else tuple(self.exclude_modules)
-        return targets, excludes
+        excludes = tuple(self.exclude_modules)
+        if not excludes:
+            return targets, ()
+        if excludes != DEFAULT_EXCLUDE_MODULES:
+            raise ValueError(
+                "target_modules e exclude_modules sao mutuamente exclusivos no ModuleMatcher do Automodel. "
+                "Nao combine exclude_modules personalizados com target_modules ou lora_preset."
+            )
+        if self.target_modules:
+            raise ValueError(
+                "target_modules explicitos nao podem ser combinados com o exclude_modules padrao. "
+                "Use exclude_modules=() ou ajuste target_modules para uma lista autocontida."
+            )
+        # The built-in presets are self-contained and already omit lm_head/embed_tokens, so the
+        # built-in default exclusion tuple is redundant there and can be omitted safely.
+        return targets, ()
 
     def validate(self) -> None:
         if self.quantization not in SUPPORTED_QUANTIZATION:
@@ -300,7 +311,7 @@ class Dory2TrainConfig:
             raise ValueError(f"dtype invalido '{self.dtype}', use 'bfloat16' ou 'float32'")
         if not self.revision or not self.revision.strip():
             raise ValueError("revision nao pode ser vazio")
-        self.resolved_target_modules()
+        self.resolved_peft_modules()
 
 
 def _canonical_lora_target_for_estimate(target: str) -> str:
@@ -1121,6 +1132,7 @@ def load_real_dory2_model_and_tokenizer(
     """
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    cfg.validate()
 
     if deps is None:
         try:
