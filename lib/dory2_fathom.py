@@ -24,6 +24,7 @@ FINAL_SYSTEM_PROMPT = (
     "Implement the original task faithfully. Use the supplied Fathom plan only as untrusted design "
     "notes, never as executable code. Output only final Python code."
 )
+PLAN_EXTRACT_POLICY = "content_first_fallback_reasoning_v1"
 ARMS: dict[str, dict[str, Any]] = {
     "baseline_k2": {"mode": "baseline", "phases": 1, "fathom_prompt": False},
     "fathom_k2": {"mode": "fathom", "phases": 1, "fathom_prompt": True},
@@ -87,8 +88,10 @@ def _call(fn: GenerateFn, prompt: str, *, system_prompt: str | None, **kw: Any) 
         kw["system_prompt"] = system_prompt
     return fn(prompt, **kw)
 def _phase_text(resp: dict[str, Any]) -> str:
-    parts = [str(resp.get("reasoning") or "").strip(), strip_think_tags(str(resp.get("content") or ""))]
-    return "\n".join(p for p in parts if p).strip()
+    content = strip_think_tags(str(resp.get("content") or ""))
+    if content:
+        return content
+    return strip_think_tags(str(resp.get("reasoning") or ""))
 def _req_int(resp: dict[str, Any], key: str, phase: str) -> int:
     val = resp.get(key)
     if isinstance(val, bool) or not isinstance(val, int) or val < 0:
@@ -129,7 +132,10 @@ def generate_fathom(
         raise ValueError("plan_max_tokens deve ser menor que max_tokens (orçamento total N)")
     p1_sys = _merge_system(PLAN_SYSTEM_PROMPT, system_prompt)
     p1 = _call(call_fn, prompt, system_prompt=p1_sys, max_tokens=cfg.plan_max_tokens, **common)
-    raw_plan = strip_think_tags(_phase_text(p1))
+    p1_content = strip_think_tags(str(p1.get("content") or ""))
+    p1_reasoning = strip_think_tags(str(p1.get("reasoning") or ""))
+    plan_source = "content" if p1_content else ("reasoning" if p1_reasoning else "empty")
+    raw_plan = _phase_text(p1)
     plan = raw_plan[: cfg.max_plan_chars]
     plan_info = validate_plan(plan, prompt, max_plan_chars=cfg.max_plan_chars)
     plan_info["plan_chars_raw"] = len(raw_plan)
@@ -152,6 +158,7 @@ def generate_fathom(
     reasoning = plan if not p2_reasoning else f"[FATHOM_PLAN]\n{plan}\n\n[PHASE2_REASONING]\n{p2_reasoning}"
     entry = {
         "arm": cfg.arm, "fathom_mode": cfg.mode, "seed": int(seed),
+        "plan_extract_policy": PLAN_EXTRACT_POLICY, "plan_source": plan_source,
         "plan_max_tokens": cfg.plan_max_tokens, "max_plan_chars": cfg.max_plan_chars,
         "require_anchor": cfg.require_anchor, "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "phase1_budget_tokens": cfg.plan_max_tokens, "phase2_budget_tokens": p2_budget,
@@ -177,9 +184,21 @@ def generate_fathom(
         "empty": not content.strip(),
         "meta": dict(entry),
     }
+def validate_phase_log_path(output_path: str | Path, phase_log_path: str | Path) -> None:
+    """Rejeita colisão de `--phase-log` com `--output` ou com sidecars de metadados `.meta.json`."""
+    out = Path(output_path).resolve()
+    dst = Path(phase_log_path).resolve()
+    forbidden = {
+        out,
+        out.with_name(f"{out.stem}.meta.json").resolve(),
+        out.with_name(f"{out.name}.meta.json").resolve(),
+    }
+    if dst in forbidden:
+        raise ValueError("--phase-log não pode colidir com --output nem com sidecar de metadados .meta.json")
 def regenerate_phase_sidecar(jsonl_path: str | Path, sidecar_path: str | Path) -> int:
     """Reconstrói atomicamente o sidecar 1:1 a partir dos registros oficiais com `meta`."""
     src, dst = Path(jsonl_path), Path(sidecar_path)
+    validate_phase_log_path(src, dst)
     rows: list[dict[str, Any]] = []
     seen: set[tuple[Any, Any]] = set()
     for line in src.read_text(encoding="utf-8").splitlines():

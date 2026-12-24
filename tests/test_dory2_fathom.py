@@ -369,3 +369,43 @@ def test_max_plan_chars_is_applied_to_phase2_handoff() -> None:
     assert out["meta"]["plan_chars"] == 20
     assert out["meta"]["plan_chars_raw"] > 20
     assert out["meta"]["plan_truncated_by_chars"] is True
+
+
+def test_phase1_prefers_content_over_reasoning_and_falls_back() -> None:
+    p1_both = resp("# SPEC double\n# PLAN x*2", reasoning="r" * 500, p=11, c=9, rt=5, elapsed=0.2)
+    p2_ok = resp("```python\ndef double(x):\n    return x * 2\n```", reasoning="ok", p=20, c=6, rt=2, elapsed=0.3)
+    rec = Recorder([p1_both, p2_ok])
+    out = generate_fathom(
+        "Implemente def double(x):", base_url="u", model="m", max_tokens=128, seed=42, thinking=True,
+        temperature=1.0, top_p=0.95,
+        config=FathomConfig("fathom_plan_k2", plan_max_tokens=32, max_plan_chars=40),
+        base_generate_fn=rec,
+    )
+    assert "# SPEC double" in rec.calls[1]["prompt"]
+    assert "r" * 50 not in rec.calls[1]["prompt"]
+    assert out["meta"]["plan_source"] == "content"
+    assert out["meta"]["plan_extract_policy"] == "content_first_fallback_reasoning_v1"
+    assert out["prompt_tokens"] == 31 and out["completion_tokens"] == 15
+
+    p1_fallback = resp("", reasoning="# SPEC double\n# PLAN fallback", p=10, c=8, rt=8, elapsed=0.1)
+    rec_fb = Recorder([p1_fallback, p2_ok])
+    out_fb = generate_fathom(
+        "Implemente def double(x):", base_url="u", model="m", max_tokens=128, seed=42, thinking=True,
+        temperature=1.0, top_p=0.95,
+        config=FathomConfig("fathom_plan_k2", plan_max_tokens=32, max_plan_chars=60),
+        base_generate_fn=rec_fb,
+    )
+    assert "# PLAN fallback" in rec_fb.calls[1]["prompt"]
+    assert out_fb["meta"]["plan_source"] == "reasoning"
+
+
+def test_phase_log_rejects_output_and_meta_sidecar_collisions(tmp_path: Path) -> None:
+    out = tmp_path / "run.jsonl"
+    meta_stem = tmp_path / "run.meta.json"
+    meta_full = tmp_path / "run.jsonl.meta.json"
+    for bad in (out, meta_stem, meta_full):
+        with pytest.raises(SystemExit, match="colidir"):
+            cli.main([
+                "--benchmark", "custom_v4", "--arm", "fathom_plan_k2", "--output", str(out),
+                "--phase-log", str(bad), "--max-tokens", "128", "--plan-max-tokens", "32",
+            ], base_generate_fn=Recorder(), tasks=[task()])

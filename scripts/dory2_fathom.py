@@ -6,7 +6,14 @@ import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 from lib.dory2_eval import EvalConfig, run_eval
-from lib.dory2_fathom import ARMS, FathomConfig, make_generate_fn, regenerate_phase_sidecar
+from lib.dory2_fathom import (
+    ARMS,
+    PLAN_EXTRACT_POLICY,
+    FathomConfig,
+    make_generate_fn,
+    regenerate_phase_sidecar,
+    validate_phase_log_path,
+)
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m scripts.dory2_fathom", description="Piloto Fathom Code sem Think-Guard.")
     p.add_argument("--benchmark", default=None)
@@ -42,6 +49,7 @@ def _extra_meta(fcfg: FathomConfig) -> dict[str, Any]:
         "plan_max_tokens": fcfg.plan_max_tokens,
         "max_plan_chars": fcfg.max_plan_chars,
         "require_anchor": fcfg.require_anchor,
+        "plan_extract_policy": PLAN_EXTRACT_POLICY,
     }
 def demo_tasks() -> list[dict[str, Any]]:
     return [
@@ -97,8 +105,11 @@ def main(argv: Sequence[str] | None = None, *, base_generate_fn: Any = None, tas
         return 0
     if not args.benchmark or not args.output:
         raise SystemExit("--benchmark e --output são obrigatórios fora do modo --demo")
-    if args.phase_log and Path(args.output).resolve() == Path(args.phase_log).resolve():
-        raise SystemExit("--phase-log não pode apontar para o mesmo arquivo que --output")
+    if args.phase_log:
+        try:
+            validate_phase_log_path(args.output, args.phase_log)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     fcfg = FathomConfig(arm=args.arm, plan_max_tokens=args.plan_max_tokens)
     phase_log: list[dict[str, Any]] = []
     gen = make_generate_fn(fcfg, base_generate_fn=base_generate_fn, phase_log=phase_log,
