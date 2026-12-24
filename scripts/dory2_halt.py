@@ -15,6 +15,7 @@ from typing import Any, Sequence
 
 from lib.dory2_halt import (
     VALID_COST_MODELS,
+    VALID_SUPERVISIONS,
     HaltHead,
     effective_layers,
     evaluate_head,
@@ -38,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--k-low", type=int, default=1, help="Shallow loop depth (default: 1).")
     p.add_argument("--k-high", type=int, default=2, help="Target deeper loop depth (default: 2).")
     p.add_argument("--cost-model", choices=VALID_COST_MODELS, default="loop_delta")
+    p.add_argument("--supervision", choices=VALID_SUPERVISIONS, default="argmax")
     p.add_argument("--min-agreement", type=float, default=0.95, help="Val agreement target for threshold.")
     p.add_argument("--val-frac", type=float, default=0.2)
     p.add_argument("--test-frac", type=float, default=0.2)
@@ -58,20 +60,28 @@ def _format_summary(payload: dict[str, Any]) -> str:
     auroc_s = f"{ev['auroc']:.4f}" if ev["auroc"] is not None else "n/a"
     prec_s = f"{at['exit_precision']:.4f}" if at["exit_precision"] is not None else "n/a"
     calibration_split = payload.get("calibration_split") or "null"
-    return "\n".join(
-        [
-            f"# Dory2.0 Post-Output Halt Head ({payload['mode']} | K{k_lo}={effective_layers(k_lo)}L -> K{k_hi}={effective_layers(k_hi)}L)",
-            f"- Calibration split: `{calibration_split}` | Eval split: `{payload.get('eval_split')}`",
-            f"- Tokens: `{ev['n_tokens']}` ({ev['n_tasks']} tasks) | AUROC: `{auroc_s}` | ECE: `{ev['ece']:.4f}`",
-            f"- Brier: `{ev['brier']:.4f}` (control prior: `{ev['control_prior_brier']:.4f}`) | "
-            f"LogLoss: `{ev['log_loss']:.4f}` (control prior: `{ev['control_prior_log_loss']:.4f}`)",
-            f"- Threshold `{ev['threshold']:.2f}` -> exit_rate=`{at['exit_rate']:.2%}`, "
-            f"precision=`{prec_s}`, agreement=`{at['answer_agreement']:.4f}`",
-            f"- Proxy layer cost (NOT real GPU wall-clock savings): "
-            f"loop_delta=`{at['expected_layers_loop_delta']:.1f}L` (`{at['layer_savings_loop_delta']:+.2%}`), "
-            f"probe_wasted=`{at['expected_layers_probe_wasted']:.1f}L` (`{at['layer_savings_probe_wasted']:+.2%}`)",
-        ]
-    )
+    agreement_label = "no_gain_loss" if payload.get("supervision") == "gain" else "agreement"
+    lines = [
+        f"# Dory2.0 Post-Output Halt Head ({payload['mode']} | supervision={payload.get('supervision', 'argmax')} | K{k_lo}={effective_layers(k_lo)}L -> K{k_hi}={effective_layers(k_hi)}L)",
+        f"- Calibration split: `{calibration_split}` | Eval split: `{payload.get('eval_split')}`",
+        f"- Tokens: `{ev['n_tokens']}` ({ev['n_tasks']} tasks) | AUROC: `{auroc_s}` | ECE: `{ev['ece']:.4f}`",
+        f"- Brier: `{ev['brier']:.4f}` (control prior: `{ev['control_prior_brier']:.4f}`) | "
+        f"LogLoss: `{ev['log_loss']:.4f}` (control prior: `{ev['control_prior_log_loss']:.4f}`)",
+        f"- Threshold `{ev['threshold']:.2f}` -> exit_rate=`{at['exit_rate']:.2%}`, "
+        f"precision=`{prec_s}`, {agreement_label}=`{at['answer_agreement']:.4f}`",
+        f"- Proxy layer cost (NOT real GPU wall-clock savings): "
+        f"loop_delta=`{at['expected_layers_loop_delta']:.1f}L` (`{at['layer_savings_loop_delta']:+.2%}`), "
+        f"probe_wasted=`{at['expected_layers_probe_wasted']:.1f}L` (`{at['layer_savings_probe_wasted']:+.2%}`)",
+    ]
+    if "halt_accuracy" in ev:
+        capture = f"{ev['gain_capture_rate']:.4f}" if ev["gain_capture_rate"] is not None else "n/a"
+        lines.insert(
+            -1,
+            f"- Real token accuracy: low=`{ev['accuracy_low']:.4f}`, high=`{ev['accuracy_high']:.4f}`, "
+            f"halt=`{ev['halt_accuracy']:.4f}` (delta_vs_low=`{ev['accuracy_delta_vs_low']:+.4f}`, "
+            f"delta_vs_high=`{ev['accuracy_delta_vs_high']:+.4f}`) | gain_capture=`{capture}`",
+        )
+    return "\n".join(lines)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -81,10 +91,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "eval":
         if args.input is None or args.checkpoint is None:
             parser.error("--mode eval requires --input and --checkpoint")
-        records = load_traces_jsonl(args.input)
         head = HaltHead.load(args.checkpoint)
+        records = load_traces_jsonl(args.input, supervision=head.supervision)
         payload: dict[str, Any] = {
             "mode": "eval",
+            "supervision": head.supervision,
             "calibration_split": None,
             "eval_split": "input",
             "eval": evaluate_head(records, head, cost_model=args.cost_model),
@@ -92,12 +103,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         if args.mode == "demo":
             records = make_synthetic_traces(
-                n_tasks=args.demo_tasks, tokens_per_task=args.demo_tokens, seed=args.seed
+                n_tasks=args.demo_tasks,
+                tokens_per_task=args.demo_tokens,
+                seed=args.seed,
+                include_correctness=args.supervision == "gain",
             )
         else:
             if args.input is None:
                 parser.error("--mode fit requires --input")
-            records = load_traces_jsonl(args.input)
+            records = load_traces_jsonl(args.input, supervision=args.supervision)
 
         splits = split_by_task(records, val_frac=args.val_frac, test_frac=args.test_frac, seed=args.seed)
         if not splits["test"]:
@@ -109,6 +123,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             lr=args.lr,
             l2=args.l2,
             epochs=args.epochs,
+            supervision=args.supervision,
         )
         calibration_split = None
         if splits["val"]:
@@ -121,6 +136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         eval_split = splits["test"]
         payload = {
             "mode": args.mode,
+            "supervision": head.supervision,
             "calibration_split": calibration_split,
             "eval_split": "test",
             "splits": {k: len(v) for k, v in splits.items()},

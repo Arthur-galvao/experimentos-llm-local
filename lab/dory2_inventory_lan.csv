@@ -1,0 +1,11 @@
+# Inventário REAL ANONIMIZADO da lan house (sem nomes reais, sem IPs, aliases por índice)
+# PC-05 fica COMPLETAMENTE FORA deste arquivo e de qualquer workload.
+# PC-06 (notebook GTX 1050, 8 GB RAM) é apenas controlador local (status=maintenance -> 0 shards).
+# VRAM de 8 GB é presumida; atualizar vram_free_gb e driver_version localmente com:
+#   python -m scripts.dory2_fleet --diagnose-local --host-alias PC-01
+host,gpu_index,gpu_name,vram_total_gb,vram_free_gb,ram_gb,status,empirical_weight,compute_capability,driver_version,notes
+PC-01,0,NVIDIA GeForce RTX 5060 Ti,8.0,7.2,24.0,online,,12.0,,ativo-blackwell-8gb-vram-presumida-24gb-ram
+PC-02,0,NVIDIA GeForce RTX 5060 Ti,8.0,7.2,24.0,offline,,12.0,,indisponivel-em-espera-blackwell-8gb-vram-presumida-24gb-ram
+PC-03,0,NVIDIA GeForce RTX 4060,8.0,7.2,32.0,online,,8.9,,ativo-ada-8gb-vram-presumida-32gb-ram
+PC-04,0,NVIDIA GeForce RTX 4060,8.0,7.2,32.0,online,,8.9,,ativo-ada-8gb-vram-presumida-32gb-ram
+PC-06,0,NVIDIA GeForce GTX 1050,4.0,3.0,8.0,maintenance,,6.1,,controlador-local-apenas-fora-de-workloads
