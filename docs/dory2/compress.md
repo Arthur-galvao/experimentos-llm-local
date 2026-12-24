@@ -107,7 +107,7 @@ python -m scripts.dory2_compress \
   --summary
 ```
 
-JSONL local leve (`completion` contendo `<think>...</think>` ou campo `think`/`cot`):
+JSONL local leve (`completion` contendo `<think>...</think>` ou campo `think`/`cot`/`reasoning`, incluindo o formato `dory2_eval`):
 
 ```bash
 python -m scripts.dory2_compress \
@@ -118,10 +118,32 @@ python -m scripts.dory2_compress \
   --summary
 ```
 
-## 6. Limites
+Matriz real de estados 2D exportada em `.npy` (carregada com `np.load(..., allow_pickle=False)`, validação estrita de shape 2D, dtype numérico real e valores finitos):
 
+```bash
+python -m scripts.dory2_compress \
+  --input cot_states.npy \
+  --ratios 1:1,2:1,2.5:1,4:1 \
+  --output results/dory2_compress_states.json \
+  --summary
+```
+
+## 6. O que medir depois no Dory 2.0 real
+
+Este módulo não escolhe compressor. A validação real precisa medir, sobre estados reais exportados do Dory2.0:
+
+1. **NLL teacher-forced** do código/resposta após substituir a memória do CoT comprimida, comparando `C0_full`, `C8_drop_cot`, compressores e controles nas mesmas posições/amostras;
+2. **`pass@1` OOD pareado** em HumanEval+/MBPP+/custom_v4, com emparelhamento por problema/seed e intervalos pareados;
+3. contabilidade separada de **tokens de decode**, **bytes/largura de KV**, **compute/FLOPs**, **overhead de compressão** e **wall-clock**, sem misturar economia de contexto posterior com economia de decode do próprio `<think>`;
+4. robustez por comprimento, redundância, permutação e distribuição de tarefas, porque o ranking sintético pode inverter nos estados reais.
+
+## 7. Limites
+
+- O proxy sintético é circular: os vetores AR(1)/por segmentos são gerados com redundância temporal conhecida e a reconstrução usa os próprios vetores originais como queries; `C8_drop_cot` ainda usa a média oracular dos vetores originais como baseline. Isso mede preservação geométrica controlada, não inferência.
 - O JSONL textual vira embeddings hash determinísticos; não são hidden states reais do Dory2.0.
+- O ranking sintético entre compressores **não serve para escolher compressor**; ele só valida instrumentação, controles e falsificabilidade mínima antes da medição real.
 - O proxy pode favorecer métodos diferentes de um modelo real porque queries de reconstrução derivam dos próprios vetores sintéticos.
+- `uniform_compress` usa fallback representativo (vetor de maior norma do bloco) quando a média cancela, preservando o RMS alvo; isso evita vetor zero, mas não representa fielmente direções antagônicas.
 - IC normal é descritivo para pilotos pequenos; use bootstrap pareado antes de conclusões fortes.
 - Resultados fortes/fracos em `low`, `high` ou permutação não implicam transferência para ativações reais.
 - Compressão pós-decode não economiza decode do próprio raciocínio; economia de decode exige intervenção durante a geração, fora deste escopo.

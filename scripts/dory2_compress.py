@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from lib.dory2_compress import ALL_ARMS, REDUNDANCIES, evaluate_samples, load_jsonl_samples, parse_ratio_or_fraction, synthetic_grid
+from lib.dory2_compress import ALL_ARMS, REDUNDANCIES, evaluate_samples, load_jsonl_samples, parse_ratio_or_fraction, synthetic_grid, load_npy_sample
 
 
 def _csv(text: str, cast=str) -> list: return [cast(x.strip()) for x in str(text).split(",") if x.strip()]
@@ -52,17 +52,12 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
     seeds = _csv(args.seeds, int) if args.seeds else [args.seed]
     lengths = _csv(args.lengths, int)
     redundancies = _csv(args.redundancy, str)
-    if not fractions or not seeds or not lengths or not redundancies:
-        raise ValueError("ratios, seeds, lengths and redundancy must each contain at least one value")
+    if not fractions or not seeds or not lengths or not redundancies: raise ValueError("ratios, seeds, lengths and redundancy must each contain at least one value")
     bad = sorted(set(redundancies) - set(REDUNDANCIES))
-    if bad:
-        raise ValueError(f"unsupported redundancy regimes: {bad}; use low,high")
-    if args.n_samples < 1 or args.dim < 1 or any(x < 1 for x in lengths) or any(not 0.0 <= f <= 1.0 for f in fractions):
-        raise ValueError("n-samples/dim/lengths must be positive and ratios must map to fractions in [0,1]")
+    if bad: raise ValueError(f"unsupported redundancy regimes: {bad}; use low,high")
+    if args.n_samples < 1 or args.dim < 1 or any(x < 1 for x in lengths) or any(not 0.0 <= f <= 1.0 for f in fractions): raise ValueError("n-samples/dim/lengths must be positive and ratios must map to fractions in [0,1]")
     if args.dry_run:
-        input_units = None
-        if args.input:
-            input_units = min(args.n_samples, sum(1 for line in Path(args.input).open(encoding="utf-8") if line.strip()))
+        input_units = (1 if Path(args.input).suffix == ".npy" else min(args.n_samples, sum(1 for line in Path(args.input).open(encoding="utf-8") if line.strip()))) if args.input else None
         units = input_units if input_units is not None else len(seeds) * len(lengths) * len(redundancies) * args.n_samples
         plan = {
             "dry_run": True, "input": args.input, "seeds": seeds, "lengths": lengths, "redundancies": redundancies,
@@ -72,7 +67,10 @@ def run_cli(argv: Sequence[str] | None = None) -> dict:
         print(json.dumps(plan, indent=2, sort_keys=True))
         return plan
 
-    if args.input:
+    if args.input and Path(args.input).suffix == ".npy":
+        samples = load_npy_sample(args.input, args.seed, args.permute_order)
+        source = str(args.input)
+    elif args.input:
         samples = load_jsonl_samples(args.input, args.dim, args.seed, args.n_samples, args.permute_order)
         source = str(args.input)
     else:

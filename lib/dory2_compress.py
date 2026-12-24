@@ -21,13 +21,15 @@ ALL_ARMS = (C0_FULL, C8_DROP) + COMPRESS_ARMS + CONTROL_ARMS
 REDUNDANCIES = ("low", "high")
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition: raise ValueError(message)
+
+
 def target_slots(cot_len: int, fraction: float) -> int:
     """Historical Exp-B-v7 budget ``B(f)=min(L,max(1,L-round(f*L)))``."""
     length, frac = int(cot_len), float(fraction)
-    if length <= 0:
-        raise ValueError("cot_len must be positive")
-    if not math.isfinite(frac) or not 0.0 <= frac <= 1.0:
-        raise ValueError("fraction must be finite and in [0, 1]")
+    _require(length > 0, "cot_len must be positive")
+    _require(math.isfinite(frac) and 0.0 <= frac <= 1.0, "fraction must be finite and in [0, 1]")
     return min(length, max(1, length - round(frac * length)))
 
 
@@ -46,15 +48,13 @@ def parse_ratio_or_fraction(text: str) -> float:
 
 def _matrix(x: Any) -> np.ndarray:
     arr = np.asarray(x, dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 1:
-        raise ValueError(f"expected a non-empty (L, d) matrix, got {arr.shape}")
+    _require(arr.ndim == 2 and arr.shape[0] >= 1 and arr.shape[1] >= 1, f"expected a non-empty (L, d) matrix, got {arr.shape}")
     return arr
 
 
 def _unit_rows(x: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(x, axis=1)
-    if np.any(norms < EPS):
-        raise ValueError("zero rows cannot be compared by cosine")
+    _require(not np.any(norms < EPS), "zero rows cannot be compared by cosine")
     return x / norms[:, None]
 
 
@@ -70,8 +70,7 @@ def _rms_preserving_mean(a: np.ndarray, b: np.ndarray, ma: float, mb: float) -> 
 
 
 def greedy_compress(x: np.ndarray, slots: int, mode: str) -> tuple[np.ndarray, np.ndarray, float, float]:
-    if mode not in ("mass", "drop"):
-        raise ValueError("mode must be mass|drop")
+    _require(mode in ("mass", "drop"), "mode must be mass|drop")
     clusters = [{"v": row.copy(), "pos": float(i), "mass": 1.0, "covered": 1.0, "verbatim": 1.0} for i, row in enumerate(x)]
     while len(clusters) > slots:
         units = _unit_rows(np.stack([c["v"] for c in clusters]))
@@ -101,6 +100,8 @@ def uniform_compress(x: np.ndarray, slots: int) -> tuple[np.ndarray, np.ndarray,
         mean = block.mean(axis=0)
         target = float(_row_rms(block).mean())
         current = float(np.sqrt(np.mean(mean * mean)))
+        if current <= EPS:
+            fallback = int(np.argmax(np.linalg.norm(block, axis=1))); mean, current = block[fallback].copy(), float(np.sqrt(np.mean(block[fallback] ** 2)))
         vecs.append(mean * (target / max(current, EPS)))
         poss.append(float(np.arange(int(bounds[i]), int(bounds[i + 1])).mean()))
     return np.stack(vecs), np.asarray(poss), 1.0, float(slots if slots == length else singletons) / float(length)
@@ -110,8 +111,7 @@ def compress_states(x: np.ndarray, slots: int, arm: str, seed: int = 0) -> dict[
     arr = _matrix(x)
     length = len(arr)
     slots = int(slots)
-    if not 1 <= slots <= length:
-        raise ValueError(f"slots must be in [1, {length}]")
+    _require(1 <= slots <= length, f"slots must be in [1, {length}]")
     if arm == C8_DROP:
         vec, pos, covered, verbatim = np.empty((0, arr.shape[1])), np.empty(0), 0.0, 0.0
     elif arm == C0_FULL or slots == length:
@@ -148,8 +148,7 @@ def reconstruction_loss(x: np.ndarray, memory: np.ndarray, positions: np.ndarray
 
 
 def synthetic_cot_sample(length: int, dim: int, seed: int, redundancy: str = "high") -> np.ndarray:
-    if redundancy not in REDUNDANCIES:
-        raise ValueError(f"redundancy must be one of {REDUNDANCIES}")
+    _require(redundancy in REDUNDANCIES, f"redundancy must be one of {REDUNDANCIES}")
     rng = np.random.default_rng(seed)
     width = 12 if redundancy == "high" else 3
     n_segments = max(2, math.ceil(length / width))
@@ -193,12 +192,21 @@ def _token_vector(token: str, dim: int, seed: int) -> np.ndarray:
 
 def embed_think_text(text: str, dim: int, seed: int) -> np.ndarray:
     tokens = ProxyTokenizer().encode(text, add_special_tokens=False).ids
-    if not tokens:
-        raise ValueError("empty think span")
+    _require(bool(tokens), "empty think span")
     emb = np.stack([_token_vector(str(t), dim, seed) for t in tokens])
     for i in range(1, len(emb)):
         emb[i] = 0.78 * emb[i] + 0.22 * emb[i - 1]
     return emb
+
+
+def load_npy_sample(path: str | Path, seed: int = 0, permute_order: bool = False) -> list[dict[str, Any]]:
+    try: arr = np.load(path, allow_pickle=False)
+    except Exception as exc: raise ValueError(f"invalid .npy state matrix {path}: {exc}") from exc
+    valid = arr.ndim == 2 and arr.shape[0] >= 1 and arr.shape[1] >= 1 and np.issubdtype(arr.dtype, np.number) and np.isrealobj(arr) and bool(np.all(np.isfinite(arr)))
+    _require(valid, f".npy input must be a finite real 2D matrix, got shape {arr.shape} and dtype {arr.dtype}")
+    vec = np.asarray(arr, dtype=np.float64)
+    sample = {"vec": vec, "seed": int(seed), "replicate": 0, "regime": "npy", "length": len(vec), "permuted": False}
+    return [permute_sample(sample) if permute_order else sample]
 
 
 def load_jsonl_samples(path: str | Path, dim: int, seed: int, n_samples: int | None = None, permute_order: bool = False) -> list[dict[str, Any]]:
@@ -208,14 +216,13 @@ def load_jsonl_samples(path: str | Path, dim: int, seed: int, n_samples: int | N
             if not line.strip():
                 continue
             rec = json.loads(line)
-            text, _ = split_completion(str(rec["completion"])) if "completion" in rec else (str(rec.get("think", rec.get("cot", ""))), "")
+            text, _ = split_completion(str(rec["completion"])) if "completion" in rec else (str(rec.get("think") or rec.get("cot") or rec.get("reasoning") or ""), "")
             vec = embed_think_text(text, dim, seed + line_no)
             sample = {"vec": vec, "seed": int(seed), "replicate": line_no, "regime": "input", "length": len(vec), "permuted": False}
             rows.append(permute_sample(sample) if permute_order else sample)
             if n_samples is not None and len(rows) >= n_samples:
                 break
-    if not rows:
-        raise ValueError(f"no usable samples in {path}")
+    _require(bool(rows), f"no usable samples in {path}")
     return rows
 
 
@@ -243,8 +250,7 @@ def _interval(values: Sequence[float]) -> tuple[float, float, float, float, floa
 
 def evaluate_samples(samples: Sequence[dict[str, Any] | np.ndarray], fractions: Sequence[float], seed: int = 0, loops: int = 2) -> dict[str, Any]:
     """Paired offline proxy evaluation grouped by regime, length, order control, arm and fraction."""
-    if not samples:
-        raise ValueError("at least one sample is required")
+    _require(bool(samples), "at least one sample is required")
     records: list[dict[str, Any]] = []
     geom = DORY2_4B
     for sample_i, sample in enumerate(samples):
