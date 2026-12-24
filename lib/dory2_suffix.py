@@ -321,7 +321,7 @@ class MemoryProbe:
             "cuda_measured": self._cuda,
         }
         if self._cuda and self._torch is not None:
-            out["vram_peak_bytes"] = int(self._torch.cuda.max_memory_allocated(torch.device(self.device)))
+            out["vram_peak_bytes"] = int(self._torch.cuda.max_memory_allocated(self._torch.device(self.device)))
         return out
 
 
@@ -480,6 +480,7 @@ def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *
                 y = sup_y[start : start + ctx.chunk]
                 logits = fp32_lm_logits_chunk(hc, weight)
                 probs = torch.softmax(logits, dim=-1)
+                del logits
                 rows = torch.arange(y.numel(), device=y.device)
                 probs[rows, y] -= 1.0
                 probs /= ctx.count
@@ -492,7 +493,7 @@ def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *
                 for vstart in range(0, weight.shape[0], vocab_chunk):
                     vend = min(vstart + vocab_chunk, weight.shape[0])
                     grad_rows_fp32 += torch.matmul(probs[:, vstart:vend], weight[vstart:vend].float())
-                grad_sup[start : start + ctx.chunk] = grad_rows_fp32.to(grad_sup.dtype)
+                grad_sup[start : start + ctx.chunk] = (grad_rows_fp32 * grad_output.float()).to(grad_sup.dtype)
                 if grad_weight is not None:
                     grad_weight += torch.matmul(probs.t().to(hc.dtype), hc).to(grad_weight.dtype)
             grad_flat = torch.zeros(flat_shape, dtype=grad_sup.dtype, device=grad_sup.device)
@@ -502,7 +503,7 @@ def torch_chunked_cross_entropy(hidden: Any, lm_head_weight: Any, labels: Any, *
             grad_hidden[:, :-1, :] = grad_shift
             if grad_weight is not None:
                 grad_weight *= grad_output
-            return grad_hidden * grad_output, grad_weight, None, None
+            return grad_hidden, grad_weight, None, None
 
     return _ChunkedCE.apply(hidden, lm_head_weight, labels, int(chunk_size))
 
@@ -1266,7 +1267,7 @@ def move_optimizer_state_to_device(opt: Any, device: str) -> None:
     torch = _require_torch()
     for state in opt.state.values():
         for key, value in list(state.items()):
-            if torch.is_tensor(value):
+            if key != "step" and torch.is_tensor(value):
                 state[key] = value.to(device)
 
 
@@ -1456,7 +1457,9 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     fits_a = phase_a_peak_gib < cfg.vram_gb - 0.45
     fits_b = phase_b_peak_gib < cfg.vram_gb - 0.45
     # O cache completo fica em SSD; somente o microbatch corrente é materializado na RAM.
-    required_ram_gib = ram_model_gib + cache_resident_gib + 4.0
+    # Nos modos que carregam o prefixo (all/phase_a), load_file de um shard safetensors soma ~4,1 GiB temporários.
+    shard_load_peak_gib = 4.1 if mode != "phase_b" else 0.0
+    required_ram_gib = ram_model_gib + cache_resident_gib + 4.0 + shard_load_peak_gib
     fits_ram = required_ram_gib < cfg.ram_gb
     check_a = mode in {"all", "phase_a"}
     check_b = mode in {"all", "phase_b"}
@@ -1848,7 +1851,7 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             }
             if cfg.resume_adapter:
                 for key, value in resume_cfg.items():
-                    if resume_training.get(key) != value:
+                    if key not in resume_training or resume_training[key] != value:
                         raise SuffixValidationError(f"retomada não-exata: training[{key}] diverge da configuração atual")
             losses: list[float] = []
             current_cursor = {
