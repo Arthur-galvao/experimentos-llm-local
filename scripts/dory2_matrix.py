@@ -182,7 +182,6 @@ def jobs(args, shards, telemetry: dict[str, object] | None = None):
             elif telemetry:
                 cmd += [
                     "--git-sha", str(telemetry["git_sha"]),
-                    "--gguf-sha256", str(telemetry["gguf_sha256"]),
                     "--ctx-size", str(telemetry["ctx_size"]),
                     "--gpu-layers", str(telemetry["gpu_layers"]),
                     "--cache-type-k", str(telemetry["cache_type_k"]),
@@ -190,6 +189,8 @@ def jobs(args, shards, telemetry: dict[str, object] | None = None):
                     "--loops-source", "matrix_server",
                     "--kv-mode-source", "matrix_server",
                 ]
+                if telemetry.get("gguf_sha256"):
+                    cmd += ["--gguf-sha256", str(telemetry["gguf_sha256"])]
                 if telemetry.get("host"):
                     cmd += ["--host", str(telemetry["host"])]
             if args.limit:
@@ -236,7 +237,10 @@ def main(argv=None):
     if args.host and not valid_host_alias(args.host):
         parser.error("--host deve ser um alias anonimizado do inventário (ex.: PC-01), não hostname/IP")
     shards = shards_for(args.plan, args.host, args.gpu)
-    gguf_sha256 = file_digest(args.gguf)
+    gguf_available = args.gguf.exists()
+    if args.run and not gguf_available:
+        parser.error(f"GGUF não encontrado para execução: {args.gguf}")
+    gguf_sha256 = file_digest(args.gguf) if gguf_available else None
     git_sha = current_git_sha()
     telemetry: dict[str, object] = {
         "git_sha": git_sha,
@@ -248,7 +252,14 @@ def main(argv=None):
     }
     if args.host:
         telemetry["host"] = args.host
+    if not args.run and not gguf_available:
+        print(
+            f"[dory2_matrix] AVISO: GGUF ausente em {args.gguf}; prévia sem --gguf-sha256. "
+            "Rode novamente após baixar os pesos para comandos completos.",
+            file=sys.stderr,
+        )
     if args.run:
+        assert gguf_sha256 is not None
         pin_run(args, shards, git_sha=git_sha, gguf_sha256=gguf_sha256)
     for launch, commands in jobs(args, shards, telemetry):
         if not args.run:

@@ -195,6 +195,20 @@ def test_matrix_rejects_hostname_instead_of_inventory_alias(tmp_path):
         ])
 
 
+def test_matrix_print_only_allows_planned_gguf_path_before_download(tmp_path, capsys):
+    missing = tmp_path / "planned.gguf"
+    matrix.main(["--gguf", str(missing), "--arms", "k2", "--output", str(tmp_path / "run")])
+    captured = capsys.readouterr()
+    assert "llama-server" in captured.out
+    assert "scripts.dory2_eval" in captured.out
+    assert "--gguf-sha256" not in captured.out
+    assert "--loops-source matrix_server" in captured.out
+    assert "prévia sem --gguf-sha256" in captured.err
+
+    with pytest.raises(SystemExit):
+        matrix.main(["--gguf", str(missing), "--output", str(tmp_path / "run"), "--run"])
+
+
 def test_matrix_rejects_invalid_kv_cache_type(tmp_path):
     weights = tmp_path / "model.gguf"
     weights.write_bytes(b"model")
