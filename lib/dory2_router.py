@@ -684,8 +684,6 @@ def simulate_cascade(
             "protocol_id",
             "task_sha256",
             "thinking",
-            "shard_index",
-            "num_shards",
         ):
             if _meta_key in chosen_rec and chosen_rec[_meta_key] is not None:
                 decision_row[_meta_key] = chosen_rec[_meta_key]
