@@ -21,6 +21,8 @@ from lib.dory2_lcb import (
     DORY2_OFFICIAL_MODEL,
     LCB_PROTOCOL_ID,
     LCB_SYSTEM_MESSAGE,
+    _decode_lcb_test_cases_restricted,
+    _restricted_pickle_loads,
     benchmark_name,
     build_task,
     export_tasks_jsonl,
@@ -91,9 +93,6 @@ def _sample_raw_rows() -> list[dict[str, Any]]:
 
 def test_iter_tasks_quick_selection_cache_and_stale_regeneration(tmp_path: Path) -> None:
     rows = _sample_raw_rows()
-    with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
-        loaded = evals.load_lcb_v6_dataset("release_v6")
-
     cache = tmp_path / "lcb_quick.json"
     # Simulate stale v1 cache (missing lcb_schema / truncated tests)
     cache.write_text(
@@ -101,7 +100,8 @@ def test_iter_tasks_quick_selection_cache_and_stale_regeneration(tmp_path: Path)
         encoding="utf-8",
     )
 
-    tasks = list(iter_tasks("quick", quick_path=cache, n_quick=2, preloaded_items=loaded))
+    with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
+        tasks = list(iter_tasks("quick", quick_path=cache, n_quick=2))
     assert [t["task_id"] for t in tasks] == ["q_new", "q_mid"]
     assert all(t["benchmark"] == "lcb_v6_quick" for t in tasks)
     assert all(t["split"] == "quick" for t in tasks)
@@ -144,6 +144,53 @@ def test_iter_tasks_full_keeps_all_private_tests_and_filters() -> None:
     with mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)):
         limited = list(iter_tasks("full", limit=2))
     assert [t["task_id"] for t in limited] == ["q_old", "q_mid"]
+
+
+def test_decode_official_lcb_json_string_and_plain_list_payloads() -> None:
+    cases = [{"input": "4\n", "output": "8\n"}, {"input": "-1\n", "output": "-2\n"}]
+
+    encoded_json_string = base64.b64encode(
+        zlib.compress(pickle.dumps(json.dumps(cases)))
+    ).decode("ascii")
+    encoded_plain_list = base64.b64encode(zlib.compress(pickle.dumps(cases))).decode("ascii")
+
+    assert _decode_lcb_test_cases_restricted(encoded_json_string) == cases
+    assert _decode_lcb_test_cases_restricted(encoded_plain_list) == cases
+
+
+def test_decode_rejects_incompatible_objects_and_arbitrary_pickle_globals(tmp_path: Path) -> None:
+    # Plain-data pickles of shapes that are not the documented list[dict] are rejected.
+    tuple_payload = base64.b64encode(
+        zlib.compress(pickle.dumps(({"input": "1", "output": "2"},)))
+    ).decode("ascii")
+    assert _decode_lcb_test_cases_restricted(tuple_payload) == []
+
+    # A GLOBAL/REDUCE payload must be rejected before `os.system` is even resolved.
+    marker = tmp_path / "pickle_payload_executed"
+    command = f"touch {marker}"
+    malicious_pickle = b"cos\nsystem\n(S'" + command.encode() + b"'\ntR."
+    malicious = base64.b64encode(zlib.compress(malicious_pickle)).decode("ascii")
+    assert _decode_lcb_test_cases_restricted(malicious) == []
+    assert not marker.exists()
+
+    with pytest.raises(pickle.UnpicklingError, match="forbidden"):
+        _restricted_pickle_loads(pickle.dumps(object()))
+
+
+def test_dory2_lcb_paths_never_call_unrestricted_evals_decoder(tmp_path: Path) -> None:
+    rows = _sample_raw_rows()
+    quick_cache = tmp_path / "quick.json"
+    with (
+        mock.patch.object(evals, "_iter_lcb_rows", lambda tag: iter(rows)),
+        mock.patch.object(evals, "_decode_lcb_test_cases", side_effect=AssertionError("unsafe decoder")),
+        mock.patch.object(evals, "load_lcb_v6_dataset", side_effect=AssertionError("unsafe loader")),
+    ):
+        quick_tasks = list(iter_tasks("quick", quick_path=quick_cache, n_quick=2))
+        full_tasks = list(iter_tasks("full", limit=2))
+
+    assert [t["task_id"] for t in quick_tasks] == ["q_new", "q_mid"]
+    assert [t["task_id"] for t in full_tasks] == ["q_old", "q_mid"]
+    assert full_tasks[0]["n_tests"] == 21
 
 
 def test_iter_tasks_validation_errors() -> None:
