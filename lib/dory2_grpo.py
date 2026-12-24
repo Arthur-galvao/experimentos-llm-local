@@ -1,10 +1,11 @@
 """F1c-v2 básico: Dr. GRPO offline sobre rollouts TACO JSONL do Dory2.0.
 
 Constrói lotes de treino agrupados por `task_id` (múltiplas seeds de
-`scripts.dory2_rollout`), calcula recompensa `acerto - penalidade de
-comprimento/custo` (`len_alpha=0.1` vs controle `len_alpha=0.0`), vantagens
-centradas por grupo sem normalização por desvio-padrão (Dr. GRPO) e objetivo
-PPO/GRPO mascarado em PyTorch (CPU/GPU) sem inventar `old_logprobs`.
+`scripts.dory2_rollout`), calcula recompensa de acerto com penalidade limitada
+de comprimento/custo (`len_alpha=0.1` vs controle `len_alpha=0.0`) e recompensa
+fixa `0.0` para falhas, vantagens centradas por grupo sem normalização por
+desvio-padrão (Dr. GRPO) e objetivo PPO/GRPO mascarado em PyTorch (CPU/GPU)
+sem inventar `old_logprobs`.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from lib.dory2_rollout import format_sft_completion
 DEFAULT_LEN_ALPHA = 0.1
 DEFAULT_L_REF = 1024.0
 DEFAULT_CLIP_EPS = 0.2
+MIN_PASS_REWARD = 1e-3
 
 
 @dataclass(frozen=True)
@@ -36,14 +38,24 @@ class GrpoRewardConfig:
 
 
 def compute_grpo_reward(row: Mapping[str, Any], cfg: GrpoRewardConfig = GrpoRewardConfig()) -> float:
-    """Recompensa offline: `acerto - len_alpha * excesso_tokens * fator_loops - penalidade_trunc`."""
+    """Recompensa offline com penalidade apenas em acertos e piso estritamente positivo.
+
+    Falhas valem sempre ``0.0``. Acertos partem de ``1.0`` e recebem a
+    penalidade linear de comprimento/custo, limitada inferiormente por
+    ``MIN_PASS_REWARD`` para garantir ``reward_pass > reward_fail`` mesmo em
+    completions extremamente longas, truncadas ou com ``len_alpha`` alto.
+    """
     if cfg.l_ref <= 0:
         raise ValueError(f"l_ref deve ser > 0, recebido {cfg.l_ref}")
     if cfg.len_alpha < 0:
         raise ValueError(f"len_alpha deve ser >= 0, recebido {cfg.len_alpha}")
 
     passed = bool(row.get("passed")) and not bool(row.get("empty"))
-    correct = 1.0 if passed else 0.0
+    if not passed:
+        return 0.0
+    if cfg.len_alpha == 0.0:
+        return 1.0
+
     comp_tokens = max(0, int(row.get("completion_tokens") or 0))
     excess = max(0, comp_tokens - int(cfg.free_tokens)) / float(cfg.l_ref)
     loops = max(1, int(row.get("loops") or 1))
@@ -51,7 +63,7 @@ def compute_grpo_reward(row: Mapping[str, Any], cfg: GrpoRewardConfig = GrpoRewa
     penalty = float(cfg.len_alpha) * excess * cost_factor
     if row.get("truncated"):
         penalty += float(cfg.truncated_penalty)
-    return correct - penalty
+    return max(MIN_PASS_REWARD, 1.0 - max(0.0, penalty))
 
 
 def compute_group_advantages(
