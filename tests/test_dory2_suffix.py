@@ -16,10 +16,13 @@ from lib.dory2_suffix import (
     CacheMismatchError,
     Dory2SuffixConfig,
     MemoryProbe,
+    SuffixValidationError,
     TinyNumpyDory2,
     build_cache_identity,
     build_dry_run_plan,
     encode_suffix_dataset,
+    estimate_suffix_lora_params,
+    is_suffix_checkpoint_key,
     load_prefix_cache_npz,
     numpy_chunked_cross_entropy,
     numpy_full_cross_entropy,
@@ -150,6 +153,10 @@ def test_cache_identity_strict_reuse_invalidation_and_corruption(tmp_path: Path)
     cfg = _cfg(tmp_path, data)
     examples, _ = encode_suffix_dataset(cfg)
     identity = build_cache_identity(cfg, examples)
+    assert identity["backend_gdp"] == "fla"
+    assert "model_path" not in identity
+    assert "prefix_streaming" not in identity
+    assert "checkpoint_fingerprint" in identity
     entries = prepare_cache_entries_from_encoded(examples)
     write_prefix_cache_npz(cfg.cache_dir, identity, entries)
     loaded = load_prefix_cache_npz(cfg.cache_dir, identity)
@@ -270,6 +277,9 @@ def test_bf16_full_model_block_is_preserved_and_suffix_preflight_is_separate(tmp
     assert preflight["full_bf16_initialization_blocked"] is True
     assert preflight["fits_phase_a"] is True
     assert preflight["fits_phase_b"] is True
+    assert preflight["backend_gdp"] == "fla"
+    assert preflight["lora_params_estimate"] == estimate_suffix_lora_params(cfg)
+    assert preflight["ce_chunk_estimated_gib"] > 0
     assert preflight["configured_memory_gb"] == {"vram": 8.0, "ram": 24.0}
     assert preflight["hardware_targets"]["rtx5060ti-24gb"]["ram_gb"] == 24.0
     assert preflight["hardware_targets"]["rtx4060-32gb"]["ram_gb"] == 32.0
@@ -278,3 +288,19 @@ def test_bf16_full_model_block_is_preserved_and_suffix_preflight_is_separate(tmp
     assert cli_cfg.ram_gb == 32.0 and cli_cfg.vram_gb == 8.0
     plan = build_dry_run_plan(cfg)
     assert plan["architecture_contract"]["causal_loss"].endswith("ignore_index=-100")
+
+
+def test_rev2_backend_validation_and_suffix_checkpoint_key_selection(tmp_path: Path) -> None:
+    data = _write_train_jsonl(tmp_path / "train.jsonl")
+    with pytest.raises(SuffixValidationError, match="backend_gdp"):
+        _cfg(tmp_path, data, dtype="float32", backend_gdp="fla").validate()
+    with pytest.raises(SuffixValidationError, match="backend_gdp"):
+        _cfg(tmp_path, data, backend_gdp="cudnn").validate()
+
+    assert is_suffix_checkpoint_key("model.layers.38.mixer.q_proj.weight")
+    assert is_suffix_checkpoint_key("model.layers.51.mixer.down_proj.weight")
+    assert is_suffix_checkpoint_key("model.norm_f.weight")
+    assert is_suffix_checkpoint_key("lm_head.weight")
+    assert not is_suffix_checkpoint_key("model.layers.37.mixer.q_proj.weight")
+    assert not is_suffix_checkpoint_key("model.embed_tokens.weight")
+    assert not is_suffix_checkpoint_key("model.loop_conditioner.weight")
