@@ -175,12 +175,35 @@ def examples_fingerprint(examples: Sequence[EncodedSFTExample]) -> str:
     return stable_hash_json(parts)
 
 
+def _local_checkpoint_fingerprint(model_path: str | None) -> str | None:
+    """Fingerprint leve de config/índice/shards locais para invalidar cache se pesos forem trocados."""
+    if not model_path:
+        return None
+    root = Path(model_path).expanduser()
+    if not root.exists():
+        return None
+    if root.is_file():
+        st = root.stat()
+        return stable_hash_json({"file": root.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+    meta: dict[str, Any] = {"files": {}, "shards": []}
+    for name in ("config.json", "model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        fp = root / name
+        if fp.is_file():
+            meta["files"][name] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    shards = sorted(root.glob("*.safetensors")) or sorted(root.glob("pytorch_model*.bin"))
+    for shard in shards:
+        st = shard.stat()
+        meta["shards"].append({"name": shard.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns})
+    return stable_hash_json(meta)
+
+
 def build_cache_identity(cfg: Dory2SuffixConfig, examples: Sequence[EncodedSFTExample]) -> dict[str, Any]:
     """Identidade completa que deve coincidir para permitir reuso da Fase A."""
     return {
         "schema": CACHE_SCHEMA_VERSION,
         "model_id": cfg.model_id,
         "model_path": str(Path(cfg.model_path).expanduser()) if cfg.model_path else None,
+        "checkpoint_fingerprint": _local_checkpoint_fingerprint(cfg.model_path),
         "revision": cfg.revision,
         "automodel_revision": cfg.automodel_revision,
         "num_loops": cfg.num_loops,
