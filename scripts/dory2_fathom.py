@@ -1,16 +1,12 @@
 """CLI CPU/servidor do piloto Fathom Code para Dory2.0 (sem Think-Guard)."""
 from __future__ import annotations
-
 import argparse
 import json
 import tempfile
 from pathlib import Path
 from typing import Any, Sequence
-
 from lib.dory2_eval import EvalConfig, run_eval
-from lib.dory2_fathom import ARMS, FathomConfig, make_generate_fn
-
-
+from lib.dory2_fathom import ARMS, FathomConfig, make_generate_fn, regenerate_phase_sidecar
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m scripts.dory2_fathom", description="Piloto Fathom Code sem Think-Guard.")
     p.add_argument("--benchmark", default=None)
@@ -33,8 +29,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--phase-log", default=None, help="JSONL opcional com custos por fase.")
     p.add_argument("--demo", action="store_true", help="Validação offline CPU-only com doubles determinísticos.")
     return p
-
-
 def _eval_config(args: argparse.Namespace, arm: str) -> EvalConfig:
     return EvalConfig(
         benchmark=args.benchmark or "custom_v4", arm=arm, seed=args.seed, loops=args.loops,
@@ -42,8 +36,13 @@ def _eval_config(args: argparse.Namespace, arm: str) -> EvalConfig:
         thinking=True, temperature=args.temperature, top_p=args.top_p, shard_index=args.shard_index,
         num_shards=args.num_shards, limit=args.limit, max_retries=args.max_retries,
     )
-
-
+def _extra_meta(fcfg: FathomConfig) -> dict[str, Any]:
+    return {
+        "fathom_mode": fcfg.mode,
+        "plan_max_tokens": fcfg.plan_max_tokens,
+        "max_plan_chars": fcfg.max_plan_chars,
+        "require_anchor": fcfg.require_anchor,
+    }
 def demo_tasks() -> list[dict[str, Any]]:
     return [
         {"task_id": "demo_add", "prompt": "Implemente a função Python add(a, b) retornando a soma.",
@@ -51,8 +50,6 @@ def demo_tasks() -> list[dict[str, Any]]:
         {"task_id": "demo_even", "prompt": "Implemente a função Python is_even(n) retornando True para números pares.",
          "entry_point": "is_even", "test_code": "def check(f):\n    assert f(4) is True\n    assert f(5) is False"},
     ]
-
-
 def _response(content: str, reasoning: str, prompt: str, system: str, completion: int) -> dict[str, Any]:
     return {
         "content": content, "reasoning": reasoning,
@@ -60,8 +57,6 @@ def _response(content: str, reasoning: str, prompt: str, system: str, completion
         "completion_tokens": completion, "reasoning_tokens": len(reasoning.split()),
         "elapsed_s": 0.001, "truncated": False, "empty": not content.strip(),
     }
-
-
 def demo_generate(prompt: str, **kw: Any) -> dict[str, Any]:
     """Double determinístico: valida integração/contabilização, não desempenho real."""
     system = str(kw.get("system_prompt") or "")
@@ -75,8 +70,6 @@ def demo_generate(prompt: str, **kw: Any) -> dict[str, Any]:
     reasoning = concise if compressed else "Vamos analisar com calma. " * 12
     completion = 34 if compressed else 118
     return _response(f"```python\n{code}```", reasoning, prompt, system, completion)
-
-
 def run_demo(args: argparse.Namespace, *, base_generate_fn: Any = None) -> dict[str, Any]:
     parent = Path(args.output) if args.output else None
     if parent:
@@ -86,7 +79,7 @@ def run_demo(args: argparse.Namespace, *, base_generate_fn: Any = None) -> dict[
     for arm in ARMS:
         fcfg = FathomConfig(arm=arm, plan_max_tokens=args.plan_max_tokens)
         gen = make_generate_fn(fcfg, base_generate_fn=base_generate_fn or demo_generate)
-        rows[arm] = run_eval(_eval_config(args, arm), root / f"{arm}.jsonl", tasks=demo_tasks(), generate_fn=gen)
+        rows[arm] = run_eval(_eval_config(args, arm), root / f"{arm}.jsonl", tasks=demo_tasks(), generate_fn=gen, extra_meta=_extra_meta(fcfg))
     summary = {
         "mode": "demo_synthetic_cpu_doubles",
         "warning": "Doubles determinísticos validam integração/contabilização; não são evidência de ganho do modelo real.",
@@ -97,8 +90,6 @@ def run_demo(args: argparse.Namespace, *, base_generate_fn: Any = None) -> dict[
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return summary
-
-
 def main(argv: Sequence[str] | None = None, *, base_generate_fn: Any = None, tasks: list[dict[str, Any]] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.demo:
@@ -110,12 +101,17 @@ def main(argv: Sequence[str] | None = None, *, base_generate_fn: Any = None, tas
     phase_log: list[dict[str, Any]] = []
     gen = make_generate_fn(fcfg, base_generate_fn=base_generate_fn, phase_log=phase_log,
                            phase_log_path=Path(args.phase_log) if args.phase_log else None)
-    summary = run_eval(_eval_config(args, args.arm), args.output, tasks=tasks, tasks_file=args.tasks_file, generate_fn=gen)
+    summary = run_eval(
+        _eval_config(args, args.arm), args.output, tasks=tasks, tasks_file=args.tasks_file,
+        generate_fn=gen, extra_meta=_extra_meta(fcfg),
+    )
+    if args.phase_log:
+        phase_count = regenerate_phase_sidecar(args.output, args.phase_log)
+    else:
+        phase_count = len(phase_log)
     summary["fathom"] = {"arm": args.arm, "phases": fcfg.phases, "plan_max_tokens": fcfg.plan_max_tokens,
-                         "phases_logged": len(phase_log), "guard": "none"}
+                         "phases_logged": phase_count, "guard": "none"}
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

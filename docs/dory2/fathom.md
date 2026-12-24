@@ -6,7 +6,7 @@ A implementação fica em `lib/dory2_fathom.py` e `scripts/dory2_fathom.py`; tes
 
 ## Motivação e relação com Dory 1.0
 
-O pedido original foi explorar o “Fathom Code” como uma forma de economia **sem o Think-Guard**, usando lateralização do pensamento, simulação de pensamento arbóreo e compressão de CoT — inclusive inspiração na compressão agressiva do experimento B v7.
+O pedido original foi explorar o “Fathom Code” como uma forma de economia **sem o Think-Guard**, usando um fluxo linear de planejamento em pseudocódigo e compressão de CoT — inclusive inspiração na compressão agressiva do experimento B v7.
 
 O histórico Dory 1.0 impõe cautela:
 
@@ -24,7 +24,7 @@ Todos os braços usam a mesma amostragem oficial Dory2 (`temperature=1.0`, `top_
 | `fathom_k2` | 1 | Prompt de sistema Fathom: raciocinar dentro de `<think>...</think>` em pseudocódigo conciso e emitir Python final depois. |
 | `fathom_plan_k2` | 2 | Fase 1 gera somente plano Fathom (`plan_max_tokens`); Fase 2 recebe **o prompt original completo + o plano** e gera o Python final. |
 
-A variante de 2 fases simula uma “lateralização” do pensamento: o plano é produzido separadamente e depois usado como contexto. Isso pode reduzir tokens de decode do plano, mas adiciona re-prefill; por isso o custo precisa ser contabilizado por inteiro.
+A variante de 2 fases é estritamente um fluxo linear `plano -> código`: o plano é produzido separadamente e depois usado como contexto. Não há lateralização nem pensamento arbóreo neste piloto; essas ideias pertencem a um piloto separado. O fluxo pode reduzir tokens de decode, mas adiciona re-prefill; por isso o custo precisa ser contabilizado por inteiro.
 
 ## O que está sendo comprimido — e o que não está
 
@@ -129,22 +129,24 @@ Se usar Q4_K_M ou outra quantização, ela precisa ser **a mesma em todos os bra
 
 ### 4. Igualar o orçamento de saída entre 1 fase e 2 fases
 
-Seja `N` o teto total de tokens de saída por tarefa por braço:
+Seja `N` o teto total compartilhado de tokens de saída por tarefa por braço. **Todos os três braços recebem o mesmo `--max-tokens N` no `EvalConfig`**; no braço de 2 fases, `dory2_fathom` divide internamente esse orçamento em `P` para o plano e `N-P` para a fase final. Isso também preserva o pareamento estrito de protocolo do `dory2_report`, que rejeita `max_tokens` divergentes:
 
 | Braço | CLI | Teto teórico de decode |
 |---|---|---:|
 | `baseline_k2` | `--max-tokens N` | `N` |
 | `fathom_k2` | `--max-tokens N` | `N` |
-| `fathom_plan_k2` | `--plan-max-tokens P --max-tokens (N - P)` | `P + (N - P) = N` |
+| `fathom_plan_k2` | `--max-tokens N --plan-max-tokens P` | `P + (N - P) = N` |
 
 Exemplos:
 
 | Uso | `N` | `P` | Fase final |
 |---|---:|---:|---:|
-| Gate OOD completo | 4096 | 512 | 3584 |
+| Gate LAN com `ctx=4096` | 2048 | 256 | 1792 |
 | Smoke LAN | 256 | 96 | 160 |
 
-Esse controle iguala o teto de **decode**. Ele **não** elimina o custo adicional de prefill da Fase 2: `prompt_tokens` do `fathom_plan_k2` inclui o prompt da Fase 1 e o re-prefill da Fase 2. Por isso o gate precisa olhar tanto `completion_tokens` quanto `prompt_tokens`/tempo total.
+Esse controle iguala o teto de **decode** e mantém `max_tokens` idêntico nos registros JSONL. Ele **não** elimina o custo adicional de prefill da Fase 2: `prompt_tokens` do `fathom_plan_k2` inclui o prompt da Fase 1 e o re-prefill da Fase 2. Por isso o gate precisa olhar tanto `completion_tokens` quanto `prompt_tokens`/tempo total.
+
+Antes de rodar, valide o contexto por fase com o tokenizer/template real: `prompt_renderizado_p1 + P <= ctx_size` e `prompt_renderizado_p2 (prompt original + plano + wrapper) + (N - P) <= ctx_size`. Com `ctx_size=4096`, `N=2048` deixa margem; `N=4096` não deixaria espaço para prompts não triviais nem para o handoff da Fase 2.
 
 ### 5. Sharding determinístico e controle pareado na LAN
 
@@ -171,9 +173,9 @@ python -m scripts.dory2_fleet \
 
 Use `shard_index`/`num_shards` do plano apenas como particionamento determinístico. A partição por `idx % num_shards == shard_index` é a mesma para todos os braços, preservando os mesmos `task_id`s em cada comparação pareada.
 
-#### 5.2 Comandos exatos — gate com teto total `N=4096`
+#### 5.2 Comandos exatos — gate LAN com teto total `N=2048`
 
-Exemplo para `shard_index=0` de `num_shards=4` e `custom_v4`. Repetir o mesmo trio em cada PC, trocando apenas `--shard-index` e os caminhos de saída. Para outro benchmark (`humaneval+`, `mbpp+`, `custom_v4_full`), troque `--benchmark` igualmente nos três braços.
+Exemplo para `shard_index=0` de `num_shards=4` e `custom_v4`, dimensionado para `--ctx-size 4096` com margem para prompt/template/handoff. Repetir o mesmo trio em cada PC, trocando apenas `--shard-index` e os caminhos de saída. Para outro benchmark (`humaneval+`, `mbpp+`, `custom_v4_full`), troque `--benchmark` igualmente nos três braços.
 
 ```bash
 ARM_OUT=results/fathom_lan/shard0
@@ -190,7 +192,7 @@ python -m scripts.dory2_fathom \
   --temperature 1.0 \
   --top-p 0.95 \
   --seed 42 \
-  --max-tokens 4096 \
+  --max-tokens 2048 \
   --shard-index 0 \
   --num-shards 4
 
@@ -205,7 +207,7 @@ python -m scripts.dory2_fathom \
   --temperature 1.0 \
   --top-p 0.95 \
   --seed 42 \
-  --max-tokens 4096 \
+  --max-tokens 2048 \
   --shard-index 0 \
   --num-shards 4
 
@@ -220,8 +222,8 @@ python -m scripts.dory2_fathom \
   --temperature 1.0 \
   --top-p 0.95 \
   --seed 42 \
-  --plan-max-tokens 512 \
-  --max-tokens 3584 \
+  --max-tokens 2048 \
+  --plan-max-tokens 256 \
   --phase-log "$ARM_OUT/fathom_plan_k2_phases.jsonl" \
   --shard-index 0 \
   --num-shards 4
@@ -231,7 +233,7 @@ Para smoke LAN com teto total `N=256`, use os mesmos comandos trocando somente o
 
 - `baseline_k2`: `--max-tokens 256`
 - `fathom_k2`: `--max-tokens 256`
-- `fathom_plan_k2`: `--plan-max-tokens 96 --max-tokens 160`
+- `fathom_plan_k2`: `--max-tokens 256 --plan-max-tokens 96` (a fase final recebe internamente `160`)
 
 `--limit K` é aplicado depois do sharding; smoke serve para validar pipeline, não para concluir ganho.
 
@@ -255,6 +257,8 @@ results/fathom_lan/all/
   fathom_plan_k2_shard0.jsonl
   fathom_plan_k2_shard1.jsonl
 ```
+
+Como todos os braços usam o mesmo `--max-tokens N` no `EvalConfig`, os registros têm protocolo compatível e o pareamento estrito não rejeita a comparação quando a divisão interna é `N = P + fase2`.
 
 Relatório baseline vs Fathom 1-fase:
 
