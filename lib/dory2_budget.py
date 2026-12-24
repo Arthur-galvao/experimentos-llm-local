@@ -313,12 +313,13 @@ def cache_slot_placement(num_loops: int, kv_mode: str, n_gpu_layers: int) -> dic
         "gdp_gpu": 0,
         "gdp_host": 0,
     }
+    first_gpu_layer = NUM_HIDDEN_LAYERS - n_gpu_layers
     for index, layer_type in enumerate(LAYER_TYPES):
         if layer_type == "mlp":
             continue
         is_recurrent = N_INPUT_LAYERS <= index < N_INPUT_LAYERS + N_RECURRENT_LAYERS
         count = recurrent_multiplier if is_recurrent else 1
-        location = "gpu" if index < n_gpu_layers else "host"
+        location = "gpu" if index >= first_gpu_layer else "host"
         key = f"{'full_attention' if layer_type == 'full_attention' else 'gdp'}_{location}"
         result[key] += count
     return result
@@ -480,8 +481,9 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
     inputs.validate()
     machine = machine_values(inputs)
     layers = WEIGHT_INVENTORY["layers"]
-    gpu_layer_bytes = sum(row["bf16_bytes"] for row in layers[: inputs.n_gpu_layers])
-    host_layer_bytes = sum(row["bf16_bytes"] for row in layers[inputs.n_gpu_layers:])
+    first_gpu_layer = NUM_HIDDEN_LAYERS - inputs.n_gpu_layers
+    host_layer_bytes = sum(row["bf16_bytes"] for row in layers[:first_gpu_layer])
+    gpu_layer_bytes = sum(row["bf16_bytes"] for row in layers[first_gpu_layer:])
     embedding_bytes = WEIGHT_INVENTORY["embedding_params"] * 2
     lm_head_bytes = WEIGHT_INVENTORY["lm_head_params"] * 2
     global_bytes = sum(WEIGHT_INVENTORY["global_params"].values()) * 2
@@ -492,7 +494,7 @@ def estimate_inference(inputs: InferenceInputs) -> dict[str, Any]:
             gpu_layer_bytes,
             "gpu",
             "analytical_lower_bound",
-            "primeiras n_gpu_layers entradas da pilha de 52 camadas, incluindo normas e loop conditioning",
+            "últimas n_gpu_layers entradas da pilha de 52 camadas (convenção llama.cpp -ngl), incluindo normas e loop conditioning",
         ),
         component(
             "decoder_layers_on_host",
