@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from lib.dory2_eval import EvalConfig, run_eval
+from lib.dory2_eval import EvalConfig, ResumeIntegrityError, run_eval
 from lib.dory2_fathom import (
     ARMS,
     FATHOM_SYSTEM_PROMPT,
@@ -20,6 +20,7 @@ from lib.dory2_fathom import (
     make_generate_fn,
     requirement_anchors,
     validate_plan,
+    regenerate_phase_sidecar,
 )
 from lib.dory2_report import build_report_from_files
 from scripts import dory2_fathom as cli
@@ -84,7 +85,7 @@ def test_config_and_arm_presets() -> None:
     assert ARMS["fathom_k2"]["fathom_prompt"] is True
     assert ARMS["fathom_plan_k2"]["phases"] == 2
     assert FathomConfig("baseline_k2").mode == "baseline"
-    assert FathomConfig("fathom_plan_k2").phases == 2
+    assert FathomConfig("fathom_plan_k2", plan_max_tokens=32).phases == 2
     with pytest.raises(ValueError, match="arm desconhecido"):
         FathomConfig("inexistente")
     with pytest.raises(ValueError, match="plan_max_tokens"):
@@ -140,7 +141,7 @@ def test_two_phase_exact_cost_accounting_and_sidecar(tmp_path: Path) -> None:
     )
     assert len(double.calls) == 2
     assert double.calls[0]["max_tokens"] == 32
-    assert double.calls[1]["max_tokens"] == 128
+    assert double.calls[1]["max_tokens"] == 96
     assert double.calls[0]["thinking"] is True
     assert double.calls[1]["thinking"] is True
     assert out["prompt_tokens"] == 34       # 11 + re-prefill 23
@@ -157,7 +158,8 @@ def test_two_phase_exact_cost_accounting_and_sidecar(tmp_path: Path) -> None:
     assert row["extra_completion_tokens"] == 7
     assert row["plan_chars"] > 0
     assert row["requirement_anchors_preserved"] is True
-    assert json.loads(sidecar.read_text().strip())["total_prompt_tokens"] == 34
+    assert out["meta"]["total_prompt_tokens"] == 34
+    assert not sidecar.exists()
 
 
 def test_truncation_propagates_from_either_phase() -> None:
@@ -167,7 +169,7 @@ def test_truncation_propagates_from_either_phase() -> None:
     ]
     out = generate_fathom(
         "def double(x):", base_url="u", model="m", max_tokens=9, seed=42, thinking=True,
-        temperature=1.0, top_p=0.95, config=FathomConfig("fathom_plan_k2"), base_generate_fn=Recorder(responses),
+        temperature=1.0, top_p=0.95, config=FathomConfig("fathom_plan_k2", plan_max_tokens=4), base_generate_fn=Recorder(responses),
     )
     assert out["truncated"] is True
 
@@ -177,7 +179,7 @@ def test_phase2_contains_complete_original_prompt() -> None:
     double = Recorder()
     generate_fathom(
         original, base_url="u", model="m", max_tokens=128, seed=42, thinking=True,
-        temperature=1.0, top_p=0.95, config=FathomConfig("fathom_plan_k2"), base_generate_fn=double,
+        temperature=1.0, top_p=0.95, config=FathomConfig("fathom_plan_k2", plan_max_tokens=32), base_generate_fn=double,
     )
     phase2_prompt = double.calls[1]["prompt"]
     assert phase2_prompt.startswith(original)
@@ -190,7 +192,7 @@ def test_end_to_end_run_eval_real_sandbox_pass_fail_and_report(tmp_path: Path) -
     out = tmp_path / "fathom.jsonl"
     summary = run_eval(
         eval_cfg(tmp_path, "fathom_plan_k2"), out, tasks=tasks,
-        generate_fn=make_generate_fn(FathomConfig("fathom_plan_k2"), base_generate_fn=Recorder()),
+        generate_fn=make_generate_fn(FathomConfig("fathom_plan_k2", plan_max_tokens=32), base_generate_fn=Recorder()),
     )
     assert summary["total"] == 2
     assert summary["passed"] == 1
@@ -219,7 +221,7 @@ def test_malicious_plan_is_never_executed_and_final_only_goes_to_sandbox(tmp_pat
     out = tmp_path / "malicious.jsonl"
     summary = run_eval(
         eval_cfg(tmp_path, "fathom_plan_k2"), out, tasks=[task()],
-        generate_fn=make_generate_fn(FathomConfig("fathom_plan_k2"), base_generate_fn=double),
+        generate_fn=make_generate_fn(FathomConfig("fathom_plan_k2", plan_max_tokens=32), base_generate_fn=double),
     )
     assert summary["passed"] == 1
     assert not marker.exists()
@@ -261,3 +263,109 @@ def test_cli_standard_mode_with_injected_double(tmp_path: Path, capsys: pytest.C
         "arm": "fathom_plan_k2", "phases": 2, "plan_max_tokens": 32, "phases_logged": 1, "guard": "none"
     }
     assert output.exists() and phase_log.exists()
+
+
+
+def test_shared_budget_2048_pairs_without_protocol_mismatch(tmp_path: Path) -> None:
+    cfg2048 = EvalConfig(
+        benchmark="custom_v4", arm="fathom_plan_k2", seed=42, loops=2, kv_mode="per_loop",
+        base_url="u", model="m", max_tokens=2048, temperature=1.0, top_p=0.95, max_retries=0,
+    )
+    rec = Recorder()
+    fcfg = FathomConfig("fathom_plan_k2", plan_max_tokens=256)
+    out = tmp_path / "plan2048.jsonl"
+    run_eval(cfg2048, out, tasks=[task()], generate_fn=make_generate_fn(fcfg, base_generate_fn=rec),
+             extra_meta=cli._extra_meta(fcfg))
+    assert rec.calls[0]["max_tokens"] == 256
+    assert rec.calls[1]["max_tokens"] == 1792
+
+    bcfg = EvalConfig(
+        benchmark="custom_v4", arm="baseline_k2", seed=42, loops=2, kv_mode="per_loop",
+        base_url="u", model="m", max_tokens=2048, temperature=1.0, top_p=0.95, max_retries=0,
+    )
+    brec = Recorder([resp("```python\ndef double(x):\n    return x * 2\n```", p=23, c=5, rt=2)])
+    bout = tmp_path / "base2048.jsonl"
+    run_eval(bcfg, bout, tasks=[task()], generate_fn=make_generate_fn(FathomConfig("baseline_k2"), base_generate_fn=brec),
+             extra_meta=cli._extra_meta(FathomConfig("baseline_k2")))
+    assert brec.calls[0]["max_tokens"] == 2048
+    report = build_report_from_files([bout, out], baseline="baseline_k2", candidate="fathom_plan_k2", n_boot=10)
+    assert report["overall"]["paired"]["n_pairs"] == 1
+
+
+def test_phase2_reasoning_preserved_and_none_propagates() -> None:
+    out = generate_fathom(
+        "def double(x):", base_url="u", model="m", max_tokens=128, seed=42, thinking=True,
+        temperature=1.0, top_p=0.95, config=FathomConfig("fathom_plan_k2", plan_max_tokens=32),
+        base_generate_fn=Recorder(),
+    )
+    assert "[FATHOM_PLAN]" in out["reasoning"] and "[PHASE2_REASONING]" in out["reasoning"]
+    assert "final curto" in out["reasoning"]
+
+    responses = [
+        resp("plano", p=1, c=3, rt=None),
+        resp("def double(x):\n    return 2*x", reasoning="r2", p=2, c=4, rt=None),
+    ]
+    none_out = generate_fathom(
+        "def double(x):", base_url="u", model="m", max_tokens=128, seed=42, thinking=True,
+        temperature=1.0, top_p=0.95, config=FathomConfig("fathom_plan_k2", plan_max_tokens=32),
+        base_generate_fn=Recorder(responses),
+    )
+    assert none_out["reasoning_tokens"] is None
+    assert none_out["meta"]["phase1_reasoning_tokens"] is None
+    assert none_out["meta"]["phase2_reasoning_tokens"] is None
+
+
+def test_missing_required_phase_metrics_raise_not_zero() -> None:
+    bad = resp("plano", p=1, c=3)
+    bad.pop("prompt_tokens")
+    with pytest.raises(ValueError, match="não pode virar 0"):
+        generate_fathom(
+            "def double(x):", base_url="u", model="m", max_tokens=128, seed=42, thinking=True,
+            temperature=1.0, top_p=0.95, config=FathomConfig("fathom_plan_k2", plan_max_tokens=32),
+            base_generate_fn=Recorder([bad, resp("x", p=1, c=1)]),
+        )
+
+
+@pytest.mark.parametrize("field,value", [("plan_max_tokens", 33), ("max_plan_chars", 99), ("require_anchor", True)])
+def test_resume_rejects_changed_fathom_meta(tmp_path: Path, field: str, value: object) -> None:
+    first = FathomConfig("fathom_plan_k2", plan_max_tokens=32)
+    kwargs = {"plan_max_tokens": 32, field: value}
+    changed = FathomConfig("fathom_plan_k2", **kwargs)
+    out = tmp_path / "resume.jsonl"
+    cfg = eval_cfg(tmp_path, "fathom_plan_k2")
+    run_eval(cfg, out, tasks=[task()], generate_fn=make_generate_fn(first, base_generate_fn=Recorder()),
+             extra_meta=cli._extra_meta(first))
+    with pytest.raises(ResumeIntegrityError):
+        run_eval(cfg, out, tasks=[task()], generate_fn=make_generate_fn(changed, base_generate_fn=Recorder()),
+                 extra_meta=cli._extra_meta(changed))
+
+
+def test_sidecar_regenerated_atomically_with_task_seed_and_no_orphans(tmp_path: Path) -> None:
+    fcfg = FathomConfig("fathom_plan_k2", plan_max_tokens=32)
+    out = tmp_path / "official.jsonl"
+    sidecar = tmp_path / "phases.jsonl"
+    run_eval(eval_cfg(tmp_path, "fathom_plan_k2"), out, tasks=[task()],
+             generate_fn=make_generate_fn(fcfg, base_generate_fn=Recorder()), extra_meta=cli._extra_meta(fcfg))
+    assert regenerate_phase_sidecar(out, sidecar) == 1
+    row = json.loads(sidecar.read_text().strip())
+    assert row["task_id"] == "t_pass" and row["seed"] == 42
+    sidecar.write_text('{"task_id":"orfa","seed":999}\n' + sidecar.read_text() + sidecar.read_text())
+    assert regenerate_phase_sidecar(out, sidecar) == 1
+    lines = sidecar.read_text().splitlines()
+    assert len(lines) == 1 and "orfa" not in lines[0]
+
+
+def test_max_plan_chars_is_applied_to_phase2_handoff() -> None:
+    long_plan = "# SPEC double " + "x" * 200
+    rec = Recorder(malicious_plan=long_plan)
+    out = generate_fathom(
+        "Implemente def double(x):", base_url="u", model="m", max_tokens=128, seed=42, thinking=True,
+        temperature=1.0, top_p=0.95,
+        config=FathomConfig("fathom_plan_k2", plan_max_tokens=32, max_plan_chars=20),
+        base_generate_fn=rec,
+    )
+    phase2 = rec.calls[1]["prompt"]
+    assert "x" * 100 not in phase2
+    assert out["meta"]["plan_chars"] == 20
+    assert out["meta"]["plan_chars_raw"] > 20
+    assert out["meta"]["plan_truncated_by_chars"] is True
