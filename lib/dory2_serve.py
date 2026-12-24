@@ -86,7 +86,8 @@ def _is_posix() -> bool:
 
 def _executable_path(path: str) -> str:
     """Acrescenta `.exe` em Windows quando o executável não tem extensão."""
-    if _is_windows() and not Path(path).suffix:
+    basename = re.split(r"[/\\]", path)[-1]
+    if _is_windows() and not Path(basename).suffix:
         return f"{path}.exe"
     return path
 
@@ -157,6 +158,22 @@ class CommandSpec:
         if self.cwd:
             return f"(cd {shlex.quote(self.cwd)} && {cmd})"
         return cmd
+
+    def to_powershell(self) -> str:
+        """Formata o comando para PowerShell em Windows nativo."""
+        def quote(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
+        invocation = "& " + " ".join(quote(part) for part in self.argv)
+        if self.env:
+            assignments = "; ".join(f"$env:{key}={quote(val)}" for key, val in self.env.items())
+            invocation = f"{assignments}; {invocation}"
+        if self.cwd:
+            return (
+                f"Push-Location {quote(self.cwd)}; "
+                f"try {{ {invocation} }} finally {{ Pop-Location }}"
+            )
+        return invocation
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -684,12 +701,13 @@ def build_serve_command(cfg: ServeConfig) -> CommandSpec:
 
 
 def render_shell_script(commands: Sequence[CommandSpec]) -> str:
-    """Formata uma sequencia de CommandSpec como bloco shell copiavel."""
-    lines = ["set -euo pipefail"]
+    """Formata uma sequencia de CommandSpec como bloco copiavel do shell da plataforma."""
+    windows = _is_windows()
+    lines = [] if windows else ["set -euo pipefail"]
     for spec in commands:
         if spec.description:
             lines.append(f"# {spec.description}")
-        lines.append(spec.to_shell())
+        lines.append(spec.to_powershell() if windows else spec.to_shell())
     return "\n".join(lines)
 
 

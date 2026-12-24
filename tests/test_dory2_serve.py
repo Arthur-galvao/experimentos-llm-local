@@ -159,6 +159,11 @@ def test_windows_custom_precompiled_server_path(monkeypatch: pytest.MonkeyPatch)
     )
     assert explicit.argv[0] == r"C:\tools\llama-server.exe"
 
+    dotted_dir = build_serve_command(
+        ServeConfig(backend="llama", server=r"C:\tools.dir\llama-server")
+    )
+    assert dotted_dir.argv[0] == r"C:\tools.dir\llama-server.exe"
+
     with pytest.raises(ValueError, match="server"):
         validate_serve_config(ServeConfig(backend="llama", server="  "))
 
@@ -379,6 +384,23 @@ def test_execute_commands_merges_env_and_handles_failure() -> None:
 
     with pytest.raises(RuntimeError, match="127"):
         execute_commands(specs, runner=fail_runner, base_env={})
+
+
+def test_render_shell_script_windows_uses_powershell_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serve_lib, "_is_windows", lambda: True)
+    monkeypatch.setattr(serve_lib, "_is_posix", lambda: False)
+    spec = build_serve_command(
+        ServeConfig(backend="llama", server="C:/tools dir/llama-server")
+    )
+
+    script = render_shell_script([spec])
+
+    assert "set -euo pipefail" not in script
+    assert "& 'C:/tools dir/llama-server.exe'" in script
+    assert "'--alias' 'dory'" in script
+    assert "LD_LIBRARY_PATH" not in script
 
 
 def test_execute_commands_merges_ld_library_path_with_os_pathsep(
