@@ -1420,16 +1420,18 @@ def suffix_preflight(cfg: Dory2SuffixConfig, *, num_examples: int = 0, mode: str
     cache_resident_gib = cfg.micro_batch_size * cfg.max_seq_len * state_bytes_per_token / (1024**3)
     lora_params_est = estimate_suffix_lora_params(cfg)
     optim_gib = lora_params_est * 16 / (1024**3)
-    effective_group = cfg.checkpoint_group_size or 14
+    num_suffix_layers = len(SUFFIX_LAYER_TYPES)
+    effective_group = min(cfg.checkpoint_group_size or num_suffix_layers, num_suffix_layers)
     batch_tokens = cfg.micro_batch_size * cfg.max_seq_len
-    checkpoint_inputs_bytes = math.ceil(14 / effective_group) * batch_tokens * DORY2_ARCH["hidden_size"] * bytes_per_weight
+    checkpoint_inputs_bytes = math.ceil(num_suffix_layers / effective_group) * batch_tokens * DORY2_ARCH["hidden_size"] * bytes_per_weight
     # Multiplicador estático conservador: cobre projeções/estados intermediários do mixer
     # e temporários de backward por camada recomputada, sem pretender modelar workspaces de driver.
     recompute_working_bytes = effective_group * batch_tokens * DORY2_ARCH["hidden_size"] * 24
     vocab_slice_conversion_bytes = 4096 * DORY2_ARCH["hidden_size"] * 4
-    ce_chunk_bytes = cfg.ce_chunk_size * DORY2_ARCH["vocab_size"] * 8 + vocab_slice_conversion_bytes + cfg.ce_chunk_size * DORY2_ARCH["hidden_size"] * 4
+    effective_ce_chunk = min(cfg.ce_chunk_size, batch_tokens)
+    ce_chunk_bytes = effective_ce_chunk * DORY2_ARCH["vocab_size"] * 8 + vocab_slice_conversion_bytes + effective_ce_chunk * DORY2_ARCH["hidden_size"] * 4
     if cfg.backend_gdp == "torch":
-        group_size_for_gdp = cfg.checkpoint_group_size or 14
+        group_size_for_gdp = effective_group
         max_gdp_in_group = 0
         for start in range(0, len(SUFFIX_LAYER_TYPES), group_size_for_gdp):
             max_gdp_in_group = max(
