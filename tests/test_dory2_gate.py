@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from lib.dory2_gate import GatePolicy, audit_failures_from_rows, evaluate_gate
+from lib.dory2_gate import GatePolicy, audit_failures_from_rows, evaluate_gate, load_report_and_rows
 from lib.dory2_report import build_report_from_files, dumps_report_json
 from scripts import dory2_gate as cli
 
@@ -246,3 +246,42 @@ def test_cli_help_and_validation_error() -> None:
     assert "--min-token-savings" in proc.stdout
     assert "--pilot" in proc.stdout
     assert cli.main([]) == 2
+
+
+def test_gate_rejects_incomplete_unique_task_coverage_across_multiple_seeds(tmp_path: Path) -> None:
+    rows: list[dict[str, object]] = []
+    for seed in (42, 43):
+        for i in range(82):
+            for arm, tok in (("base", 200), ("cand", 100)):
+                rows.append(
+                    {
+                        "task_id": f"HumanEval/{i}",
+                        "benchmark": "humaneval+",
+                        "arm": arm,
+                        "seed": seed,
+                        "passed": True,
+                        "prompt_tokens": 50,
+                        "completion_tokens": tok,
+                        "reasoning_tokens": 40,
+                        "elapsed_s": 0.5,
+                        "truncated": False,
+                        "empty": False,
+                        "model": "dory",
+                        "loops": 2,
+                        "kv_mode": "per_loop",
+                        "max_tokens": 16384,
+                        "temperature": 1.0,
+                        "top_p": 0.95,
+                    }
+                )
+    p = tmp_path / "multi_seed.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    report, raw_rows = load_report_and_rows(jsonl_paths=[p], baseline="base", candidate="cand", n_boot=200)
+    res = evaluate_gate(report, policy=GatePolicy(required_benchmarks=("humaneval+",)), raw_rows=raw_rows)
+    bench = res["benchmarks"]["humaneval+"]
+    assert bench["n_pairs"] == 164
+    assert bench["n_unique_tasks"] == 82
+    assert bench["checks"]["coverage"] is False
+    assert bench["is_pilot"] is True
+    assert res["verdict"] == "PILOT_ONLY"
+    assert res["promoted"] is False

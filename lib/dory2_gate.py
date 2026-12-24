@@ -192,8 +192,14 @@ def _evaluate_benchmark(
     spec = BENCHMARK_SPECS.get(bench, {"expected_n": None, "expected_cap": None})
     bs, cs, paired = sec["baseline_summary"], sec["candidate_summary"], sec["paired"]
     n_pairs = int(paired["n_pairs"])
+    if paired.get("n_unique_tasks") is not None:
+        n_unique_tasks = int(paired["n_unique_tasks"])
+    elif bench_rows:
+        n_unique_tasks = len({str(r["task_id"]) for r in bench_rows if r.get("arm") == candidate and r.get("task_id") is not None})
+    else:
+        n_unique_tasks = n_pairs
     expected_n, expected_cap = spec.get("expected_n"), spec.get("expected_cap")
-    coverage_ok = expected_n is None or n_pairs >= expected_n
+    coverage_ok = expected_n is None or n_unique_tasks >= expected_n
     cap_ok = expected_cap is None or observed_cap is None or observed_cap >= expected_cap
     is_pilot = policy.pilot or (not coverage_ok) or (not cap_ok)
 
@@ -228,7 +234,7 @@ def _evaluate_benchmark(
     autofa = audit_failures_from_rows(bench_rows, arm=candidate) if bench_rows else _audit_failures_from_summary(cs, arm=candidate)
     return {
         "benchmark": bench, "present": True, "protocol": sec.get("protocol", "unknown"),
-        "is_pilot": is_pilot, "n_pairs": n_pairs, "expected_n": expected_n,
+        "is_pilot": is_pilot, "n_pairs": n_pairs, "n_unique_tasks": n_unique_tasks, "expected_n": expected_n,
         "observed_cap": observed_cap, "expected_cap": expected_cap,
         "baseline_pass_at_1": base_pass, "candidate_pass_at_1": cand_pass,
         "pass_at_1_delta": delta_est, "pass_at_1_delta_ci": delta_ci, "mcnemar_p": mcnemar_p,
@@ -279,7 +285,7 @@ def evaluate_gate(
     if "scicode" in by_bench:
         sc = by_bench["scicode"]
         sc_delta = sc["paired"].get("pass_at_1_delta", {}).get("estimate")
-        sc_n = int(sc["paired"]["n_pairs"])
+        sc_n = int(sc["paired"].get("n_unique_tasks", sc["paired"]["n_pairs"]))
         sc_ok = sc_n >= sc_spec["expected_n"] and sc_delta is not None and sc_delta >= -sc_spec["max_drop"]
         scicode_gap = {
             "status": "OK" if sc_ok else "REGRESSION_OR_INCOMPLETE", "present": True, "n_pairs": sc_n,

@@ -907,6 +907,7 @@ def compare_paired_records(
 
     paired = {
         "n_pairs": len(base_records),
+        "n_unique_tasks": len({r.task_id for r in base_records}),
         "mcnemar": mcnemar,
         "pass_at_1_delta": paired_bootstrap_ci(
             base_passed_f, cand_passed_f, stat_fn=_stat_mean_delta, n_boot=n_boot, ci_level=ci_level, seed=boot_seed
