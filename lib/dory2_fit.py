@@ -495,8 +495,14 @@ def classify_failure_text(*parts: str | None) -> str:
     lowered = text.lower()
     if any(pattern in lowered for pattern in OOM_PATTERNS):
         return ERROR_OOM
-    if "ggml_cuda" in lowered and ("alloc" in lowered or "memory" in lowered):
-        return ERROR_OOM
+    failure_tokens = ("fail", "error", "oom", "unable", "cannot", "insufficient")
+    for line in lowered.splitlines():
+        if (
+            "ggml_cuda" in line
+            and ("alloc" in line or "memory" in line)
+            and any(token in line for token in failure_tokens)
+        ):
+            return ERROR_OOM
     return ERROR_CONTRACT
 
 
