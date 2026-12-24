@@ -11,7 +11,9 @@ from lib.dory2_client import DEFAULT_BASE_URL, DEFAULT_MODEL
 from lib.dory2_eval import (
     DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, SUPPORTED_BENCHMARKS, VALID_KV_MODES, EvalConfig,
 )
-from lib.dory2_tree import TreeConfig, compare_tree_vs_linear, run_linear_eval, run_tree_eval
+from lib.dory2_tree import (
+    TreeConfig, compare_tree_vs_linear, run_linear_eval, run_tree_eval, validate_tree_log_path,
+)
 
 
 def _add_common(p: argparse.ArgumentParser) -> None:
@@ -27,6 +29,7 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     p.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE)
     p.add_argument("--top-p", type=float, default=DEFAULT_TOP_P)
+    p.add_argument("--no-thinking", action="store_true", help="Desativa <think> na etapa final (alinhado entre run e linear).")
     p.add_argument("--shard-index", type=int, default=0)
     p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--limit", type=int, default=None)
@@ -43,12 +46,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--select-budget", type=int, default=64)
     p_run.add_argument("--min-solve-budget", type=int, default=128)
     p_run.add_argument("--branch-thinking", action="store_true")
-    p_run.add_argument("--solve-thinking", action="store_true")
     p_run.add_argument("--tree-log", default=None)
 
     p_lin = sub.add_parser("linear", help="Executa controle linear sob o mesmo orcamento total.")
     _add_common(p_lin)
-    p_lin.add_argument("--no-thinking", action="store_true")
 
     p_cmp = sub.add_parser("compare", help="Compara JSONLs pareados de arvore vs controle linear.")
     p_cmp.add_argument("--tree", required=True)
@@ -57,10 +58,10 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _eval_cfg(args: argparse.Namespace, *, thinking: bool) -> EvalConfig:
+def _eval_cfg(args: argparse.Namespace) -> EvalConfig:
     return EvalConfig(
         benchmark=args.benchmark, arm=args.arm, seed=args.seed, loops=args.loops, kv_mode=args.kv_mode,
-        base_url=args.base_url, model=args.model, max_tokens=args.max_tokens, thinking=thinking,
+        base_url=args.base_url, model=args.model, max_tokens=args.max_tokens, thinking=not bool(args.no_thinking),
         temperature=args.temperature, top_p=args.top_p, shard_index=args.shard_index,
         num_shards=args.num_shards, limit=args.limit, max_retries=args.max_retries,
     )
@@ -69,15 +70,17 @@ def _eval_cfg(args: argparse.Namespace, *, thinking: bool) -> EvalConfig:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "run":
-        ec = _eval_cfg(args, thinking=bool(args.solve_thinking))
+        if args.tree_log:
+            validate_tree_log_path(args.out, args.tree_log)
+        ec = _eval_cfg(args)
         tc = TreeConfig(
             hyp_budget=args.hyp_budget, select_budget=args.select_budget,
             min_solve_budget=args.min_solve_budget, branch_thinking=bool(args.branch_thinking),
-            solve_thinking=bool(args.solve_thinking), loops=args.loops, kv_mode=args.kv_mode,
+            solve_thinking=ec.thinking, loops=args.loops, kv_mode=args.kv_mode,
         )
         res = run_tree_eval(ec, tc, args.out, tree_log_path=args.tree_log, tasks_file=args.tasks_file)
     elif args.command == "linear":
-        res = run_linear_eval(_eval_cfg(args, thinking=not bool(args.no_thinking)), args.out, tasks_file=args.tasks_file)
+        res = run_linear_eval(_eval_cfg(args), args.out, tasks_file=args.tasks_file)
     else:
         res = compare_tree_vs_linear(args.tree, args.linear, tree_log_path=args.tree_log)
     print(json.dumps(res, indent=2, ensure_ascii=False))
