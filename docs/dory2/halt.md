@@ -28,6 +28,8 @@ Cada linha representa um token com features extraídas pós-output e rótulo bin
 {"task_id": "HumanEval/0", "token_idx": 12, "features": [0.41, -0.12, ...], "label": 1}
 ```
 
+Contrato validado no carregamento: `task_id` não vazio, `label` estritamente binário (`0`/`1`, sem coerção de valores como `0.9`) e `features` como vetor numérico não vazio, finito e de dimensão consistente. Campos auxiliares/oráculo (`passed`, `ground_truth`, `target_token`, etc.) são preservados no registro, mas ignorados por treino, normalização, seleção de limiar e avaliação. Em `fit`, o split `test` deve ser não vazio; sem `test`, a CLI falha em vez de reportar métricas no próprio `val` usado para escolher o limiar.
+
 ## Uso via CLI
 
 Demo sintético em CPU (sem pesos nem GPU):

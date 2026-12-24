@@ -110,7 +110,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.checkpoint is not None:
             head.save(args.checkpoint)
-        eval_split = splits["test"] if splits["test"] else splits["val"]
+        if not splits["test"]:
+            parser.error("--mode fit requires a non-empty test split; use --test-frac > 0")
+        eval_split = splits["test"]
         payload = {
             "mode": args.mode,
             "splits": {k: len(v) for k, v in splits.items()},

@@ -97,18 +97,41 @@ class HaltHead:
         return cls(**json.loads(Path(path).read_text(encoding="utf-8")))
 
 
+def _valid_label(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value in (0, 1)
+
+
+def _validate_feature_vector(value: Any, *, where: str) -> list[float]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{where}: features must be a non-empty list of finite numbers")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in value):
+        raise ValueError(f"{where}: features must be a non-empty list of finite numbers")
+    return [float(v) for v in value]
+
+
 def load_traces_jsonl(path: str | Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    feature_dim: int | None = None
     with Path(path).open("r", encoding="utf-8") as fh:
         for line_no, raw in enumerate(fh, start=1):
             s = raw.strip()
             if not s:
                 continue
             obj = json.loads(s)
+            where = f"{path}:{line_no}"
             if "task_id" not in obj or "features" not in obj or "label" not in obj:
-                raise ValueError(f"{path}:{line_no}: require task_id, features, label")
-            if int(obj["label"]) not in (0, 1):
-                raise ValueError(f"{path}:{line_no}: label must be 0 or 1")
+                raise ValueError(f"{where}: require task_id, features, label")
+            if obj["task_id"] is None or str(obj["task_id"]) == "":
+                raise ValueError(f"{where}: task_id must be non-empty")
+            if not _valid_label(obj["label"]):
+                raise ValueError(f"{where}: label must be 0 or 1")
+            features = _validate_feature_vector(obj["features"], where=where)
+            if feature_dim is None:
+                feature_dim = len(features)
+            elif len(features) != feature_dim:
+                raise ValueError(f"{where}: inconsistent feature dimension")
+            obj["features"] = features
+            obj["label"] = int(obj["label"])
             rows.append(obj)
     return rows
 
@@ -153,10 +176,18 @@ def split_by_task(
 def _to_xy(records: Sequence[Mapping[str, Any]]) -> tuple[np.ndarray, np.ndarray]:
     if not records:
         raise ValueError("Empty record split")
-    x = np.asarray([r["features"] for r in records], dtype=np.float64)
-    y = np.asarray([int(r["label"]) for r in records], dtype=np.float64)
+    try:
+        x = np.asarray([r["features"] for r in records], dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Features must form a rectangular numeric matrix") from exc
     if x.ndim != 2 or x.shape[1] == 0:
         raise ValueError(f"Expected 2D non-empty feature matrix, got shape {x.shape}")
+    if not np.all(np.isfinite(x)):
+        raise ValueError("Features must be finite numbers")
+    labels = [r["label"] for r in records]
+    if any(not _valid_label(v) for v in labels):
+        raise ValueError("Labels must be 0 or 1")
+    y = np.asarray(labels, dtype=np.float64)
     return x, y
 
 

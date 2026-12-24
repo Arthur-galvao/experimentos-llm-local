@@ -142,3 +142,130 @@ class TestCliDemoFitEval:
         assert ev_data["eval"]["k_low"] == 1
         assert ev_data["eval"]["k_high"] == 4
         assert ev_data["eval"]["n_tokens"] == 360
+
+
+def _realistic_oracle_traces() -> list[dict]:
+    """Deterministic multi-task/token trace fixture with oracle fields outside features."""
+    rows = []
+    for task in range(12):
+        n_tokens = 6 + task % 4
+        for tok in range(n_tokens):
+            phase = tok % 5
+            entropy = 0.12 + 0.11 * phase + 0.015 * task
+            top_margin = 1.45 - 0.17 * phase + 0.04 * (task % 2)
+            h_norm = 3.0 + 0.2 * phase + 0.05 * task
+            confidence = max(0.0, min(1.0, 1.0 - entropy / 2.0))
+            pos_frac = tok / max(1, n_tokens - 1)
+            label = int(top_margin - 1.8 * entropy > 0.58)
+            rows.append(
+                {
+                    "task_id": f"HumanEval/{task}",
+                    "token_idx": tok,
+                    "token": ["def", " return", " print", "(", ")"][phase],
+                    "features": [entropy, top_margin, h_norm, confidence, pos_frac],
+                    "label": label,
+                    "passed": bool((task + tok) % 2),
+                    "ground_truth": f"def solution_{task}(x):\n    return x",
+                    "target_token": ["def", " return", " print", "(", ")"][phase],
+                }
+            )
+    return rows
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    with path.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+
+class TestRealisticTraceContract:
+    def test_oracle_fields_do_not_leak_into_fit_normalization_threshold_or_eval(self, tmp_path: Path) -> None:
+        rows = _realistic_oracle_traces()
+        fixture = tmp_path / "realistic_traces.jsonl"
+        _write_jsonl(fixture, rows)
+        loaded = halt.load_traces_jsonl(fixture)
+        assert all({"passed", "ground_truth", "target_token"} <= set(r) for r in loaded)
+
+        def fit_select_eval(records: list[dict]) -> tuple[halt.HaltHead, dict]:
+            splits = halt.split_by_task(records, val_frac=0.25, test_frac=0.25, seed=19)
+            task_sets = {name: {str(r["task_id"]) for r in split} for name, split in splits.items()}
+            assert task_sets["train"].isdisjoint(task_sets["val"])
+            assert task_sets["train"].isdisjoint(task_sets["test"])
+            assert task_sets["val"].isdisjoint(task_sets["test"])
+            head = halt.fit_halt_head(splits["train"], epochs=80)
+            head.threshold = halt.select_threshold(splits["val"], head, min_agreement=0.90)
+            return head, halt.evaluate_head(splits["test"], head)
+
+        head_a, eval_a = fit_select_eval([dict(r) for r in loaded])
+        train = halt.split_by_task(loaded, val_frac=0.25, test_frac=0.25, seed=19)["train"]
+        x_train = np.asarray([r["features"] for r in train], dtype=np.float64)
+        assert np.allclose(head_a.mean, x_train.mean(axis=0))
+        assert np.allclose(head_a.std, np.where(x_train.std(axis=0) < 1e-8, 1.0, x_train.std(axis=0)))
+
+        adversarial = []
+        for r in loaded:
+            q = dict(r)
+            q["passed"] = bool(q["label"])
+            q["ground_truth"] = str(q["label"])
+            q["target_token"] = str(q["label"])
+            adversarial.append(q)
+        head_b, eval_b = fit_select_eval(adversarial)
+        assert head_a.weights == head_b.weights
+        assert head_a.bias == head_b.bias
+        assert head_a.mean == head_b.mean
+        assert head_a.std == head_b.std
+        assert head_a.threshold == head_b.threshold
+        assert eval_a == eval_b
+
+        test_ids = {r["task_id"] for r in halt.split_by_task(loaded, val_frac=0.25, test_frac=0.25, seed=19)["test"]}
+        corrupted_test = [dict(r, label=1 - int(r["label"])) if r["task_id"] in test_ids else dict(r) for r in loaded]
+        head_c, _ = fit_select_eval(corrupted_test)
+        assert head_c.threshold == head_a.threshold
+        assert head_c.mean == head_a.mean
+        assert head_c.std == head_a.std
+
+    def test_input_contract_rejects_coerced_labels_and_nonfinite_or_ragged_features(self, tmp_path: Path) -> None:
+        base = _realistic_oracle_traces()[:6]
+
+        bad_label = [dict(r) for r in base]
+        bad_label[0]["label"] = 0.9
+        path = tmp_path / "bad_label.jsonl"
+        _write_jsonl(path, bad_label)
+        with pytest.raises(ValueError, match="label must be 0 or 1"):
+            halt.load_traces_jsonl(path)
+
+        nan_features = [dict(r) for r in base]
+        nan_features[0]["features"] = list(nan_features[0]["features"])
+        nan_features[0]["features"][0] = float("nan")
+        path = tmp_path / "nan_features.jsonl"
+        _write_jsonl(path, nan_features)
+        with pytest.raises(ValueError, match="finite numbers"):
+            halt.load_traces_jsonl(path)
+        with pytest.raises(ValueError, match="finite numbers"):
+            halt.fit_halt_head(nan_features[:3], epochs=2)
+
+        ragged = [dict(r) for r in base]
+        ragged[0]["features"] = list(ragged[0]["features"]) + [0.0]
+        path = tmp_path / "ragged.jsonl"
+        _write_jsonl(path, ragged)
+        with pytest.raises(ValueError, match="inconsistent feature dimension"):
+            halt.load_traces_jsonl(path)
+
+    def test_cli_fit_rejects_validation_only_evaluation_when_test_split_is_empty(self, tmp_path: Path) -> None:
+        fixture = tmp_path / "traces.jsonl"
+        _write_jsonl(fixture, _realistic_oracle_traces())
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "scripts.dory2_halt",
+                "--mode", "fit",
+                "--input", str(fixture),
+                "--test-frac", "0",
+                "--json",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        assert "non-empty test split" in proc.stderr
