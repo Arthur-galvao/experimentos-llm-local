@@ -167,7 +167,11 @@ def generate_guarded(
     if not isinstance(rendered, str) or not rendered:
         raise GuardError("`/apply-template` nao retornou string nao-vazia em `prompt`")
 
-    prefix_ids = post(f"{root}/tokenize", {"content": rendered, "add_special": True, "with_pieces": False}, cfg.timeout_s).get("tokens")
+    prefix_ids = post(
+        f"{root}/tokenize",
+        {"content": rendered, "add_special": True, "parse_special": True, "with_pieces": False},
+        cfg.timeout_s,
+    ).get("tokens")
     if not isinstance(prefix_ids, list) or not all(isinstance(t, int) for t in prefix_ids):
         raise GuardError("`/tokenize` nao retornou lista inteira em `tokens`")
 

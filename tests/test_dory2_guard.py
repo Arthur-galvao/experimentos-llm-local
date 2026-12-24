@@ -20,15 +20,65 @@ from lib.dory2_guard import (
 from lib.dory2_report import build_report_from_files
 from scripts import dory2_guard as cli
 
+BOS_ID = 1
+IM_START_ID = 10
+IM_END_ID = 11
+THINK_OPEN_ID = 12
 CLOSE_ID = 13
+SPECIAL_TOKEN_IDS = {
+    "<|im_start|>": IM_START_ID,
+    "<|im_end|>": IM_END_ID,
+    "<think>": THINK_OPEN_ID,
+    "</think>": CLOSE_ID,
+    "<s>": BOS_ID,
+}
+
+
+def tokenize_template_double(text: str, *, parse_special: bool) -> list[int]:
+    """Tokenizador minimo que preserva IDs especiais quando parse_special=true."""
+    ids: list[int] = []
+    plain_len = 0
+
+    def flush_plain() -> None:
+        nonlocal plain_len
+        if plain_len:
+            ids.append(100 + plain_len % 50)
+            plain_len = 0
+
+    pos = 0
+    specials = sorted(SPECIAL_TOKEN_IDS, key=len, reverse=True)
+    while pos < len(text):
+        matched = None
+        if parse_special:
+            matched = next((tok for tok in specials if text.startswith(tok, pos)), None)
+        if matched is None:
+            plain_len += 1
+            pos += 1
+        else:
+            flush_plain()
+            ids.append(SPECIAL_TOKEN_IDS[matched])
+            pos += len(matched)
+    flush_plain()
+    return ids
 
 
 class FakeLlamaServer:
     """Double em memoria para /apply-template, /tokenize e /completion do llama.cpp."""
 
-    def __init__(self, completions: list[dict[str, Any]], *, close_tokens: list[int] | None = None) -> None:
+    def __init__(
+        self,
+        completions: list[dict[str, Any]],
+        *,
+        close_tokens: list[int] | None = None,
+        emulate_template_tokens: bool = False,
+        add_bos_token: bool = False,
+        rendered_bos: bool = False,
+    ) -> None:
         self.completions = list(completions)
         self.close_tokens = [CLOSE_ID] if close_tokens is None else close_tokens
+        self.emulate_template_tokens = emulate_template_tokens
+        self.add_bos_token = add_bos_token
+        self.rendered_bos = rendered_bos
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def __call__(self, url: str, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
@@ -38,10 +88,21 @@ class FakeLlamaServer:
             msgs = payload["messages"]
             sys_txt = "".join(f"[SYS:{m['content']}]" for m in msgs if m["role"] == "system")
             usr_txt = "".join(m["content"] for m in msgs if m["role"] == "user")
-            return {"prompt": f"{sys_txt}<|im_start|>user\n{usr_txt}<|im_end|>\n<|im_start|>assistant\n<think>\n"}
+            prompt = f"{sys_txt}<|im_start|>user\n{usr_txt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            if self.rendered_bos:
+                prompt = "<s>" + prompt
+            if self.add_bos_token and prompt.startswith("<s>"):
+                # No fork pinado, apply-template remove o BOS literal quando a tokenizer metadata já o adiciona.
+                prompt = prompt[len("<s>"):]
+            return {"prompt": prompt}
         if endpoint == "/tokenize":
             if payload.get("content") == "</think>" and not payload.get("add_special", True):
                 return {"tokens": list(self.close_tokens)}
+            if self.emulate_template_tokens:
+                ids = tokenize_template_double(str(payload.get("content") or ""), parse_special=bool(payload.get("parse_special", True)))
+                if payload.get("add_special") and self.add_bos_token:
+                    ids.insert(0, BOS_ID)
+                return {"tokens": ids}
             return {"tokens": [101, 102, 103, 104]}
         if endpoint == "/completion":
             assert self.completions, "Sem respostas configuradas no FakeLlamaServer"
@@ -53,6 +114,49 @@ def test_normalize_native_url() -> None:
     assert normalize_native_url("http://127.0.0.1:8080/v1") == "http://127.0.0.1:8080"
     assert normalize_native_url("http://127.0.0.1:8080/v1/chat/completions") == "http://127.0.0.1:8080"
     assert normalize_native_url("http://127.0.0.1:8080/completion") == "http://127.0.0.1:8080"
+
+
+def test_prefix_tokenization_makes_parse_special_explicit_and_preserves_template_ids() -> None:
+    srv = FakeLlamaServer(
+        [{"content": "</think>\nok", "tokens": [CLOSE_ID, 200], "stopped_eos": True}],
+        emulate_template_tokens=True,
+    )
+    generate_guarded("hi", max_tokens=8, guard_config=GuardConfig(min_think_tokens=0), post_fn=srv)
+
+    tok_calls = [p for ep, p in srv.calls if ep == "/tokenize"]
+    prefix_call = next(p for p in tok_calls if p.get("content") != "</think>")
+    assert prefix_call["add_special"] is True
+    assert prefix_call["parse_special"] is True
+    assert prefix_call["with_pieces"] is False
+
+    comp_calls = [p for ep, p in srv.calls if ep == "/completion"]
+    prompt_ids = comp_calls[0]["prompt"]
+    assert IM_START_ID in prompt_ids
+    assert IM_END_ID in prompt_ids
+    assert THINK_OPEN_ID in prompt_ids
+    assert prompt_ids.count(BOS_ID) <= 1
+    assert not any(a == b == BOS_ID for a, b in zip(prompt_ids, prompt_ids[1:]))
+
+
+@pytest.mark.parametrize(("add_bos_token", "rendered_bos"), [(False, True), (True, False), (True, True)])
+def test_bos_is_never_duplicated_across_template_and_add_special(add_bos_token: bool, rendered_bos: bool) -> None:
+    srv = FakeLlamaServer(
+        [{"content": "</think>\nok", "tokens": [CLOSE_ID, 200], "stopped_eos": True}],
+        emulate_template_tokens=True,
+        add_bos_token=add_bos_token,
+        rendered_bos=rendered_bos,
+    )
+    generate_guarded("hi", max_tokens=8, guard_config=GuardConfig(min_think_tokens=0), post_fn=srv)
+
+    tok_calls = [p for ep, p in srv.calls if ep == "/tokenize"]
+    prefix_call = next(p for p in tok_calls if p.get("content") != "</think>")
+    assert prefix_call["add_special"] is True
+    assert prefix_call["parse_special"] is True
+
+    comp_calls = [p for ep, p in srv.calls if ep == "/completion"]
+    prompt_ids = comp_calls[0]["prompt"]
+    assert prompt_ids.count(BOS_ID) == 1
+    assert not any(a == b == BOS_ID for a, b in zip(prompt_ids, prompt_ids[1:]))
 
 
 def test_two_phase_guard16_continues_raw_ids_and_respects_budget() -> None:
