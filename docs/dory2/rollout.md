@@ -34,12 +34,13 @@ python -m scripts.dory2_rollout \
 - `--sft-output`: opcional; exporta Treino JSONL `{task_id, prompt, completion}` contendo apenas rollouts aprovados no sandbox, não truncados e não vazios (mantendo o mais curto por `task_id`). Use `--export-sft-only` para reexportar sem gerar novos rollouts.
 - `--shard-index` / `--num-shards`: divide deterministicamente as tarefas filtradas (`i % num_shards == shard_index`), permitindo rodar um shard por PC da lan house.
 - `--seed` / `--samples-per-task`: controla a semente base (com múltiplos rollouts por tarefa, usa `seed + k`).
-- **Resume automático**: chaves `(task_id, seed)` já presentes em `--output` são puladas; linhas truncadas de crash anterior são ignoradas com segurança. Use `--no-resume` para recomeçar do zero.
+- **Resume com validação de integridade**: chaves `(task_id, seed)` já concluídas em `--output` são puladas somente após validar compatibilidade de `model`, `arm`, `seed`, `loops`, `kv_mode`, `max_tokens`, `temperature`, `top_p`, `thinking`, `benchmark`, `shard_index`, `num_shards`, `prompt` e `tests_sha256`. Linhas corrompidas no meio do arquivo, linhas completas inválidas e duplicatas são recusadas (`RolloutIntegrityError`). Apenas um último registro interrompido sem `\n` final é truncado com segurança (`fsync`) e regerado. Cada registro gravado usa `flush()` + `os.fsync()`.
+- **Falhas de infraestrutura do sandbox**: exceções ou `error_type` de infraestrutura (`NoTests`, `InfraError`, `SandboxInfraError`, `SandboxError`, `RunnerError`) levantam `SandboxInfraError` sem gravar falso negativo `passed=False`.
 - **Anti-vazamento**: reutiliza `lib.f1a._overlap_checker` (13-gram, limiar padrão `0.3`) e `lib.f1a.MULTI_ANSWER_RE`. Aceita `--leakage-ref <arquivo.jsonl>` (repetível), `--exclude-ids <arquivo>`, `--check-builtin-benchmarks` (custom_bench + SciCode em cache) e `--check-hub-benchmarks` (`lib.f1a._bench_texts()`).
 
 ## Schemas de Saída
 
-- **Resultado JSONL (`--output`)**: `task_id`, `benchmark`, `arm`, `seed`, `passed`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens` (`null` se desconhecido), `elapsed_s`, `truncated`, `empty`, `model`, `loops`, `kv_mode`, além de `prompt`, `content`, `reasoning`, `completion`, `error_type`, `sandbox_elapsed_s`, `shard_index`, `num_shards`, `thinking`, `temperature`, `top_p`.
+- **Resultado JSONL (`--output`)**: `task_id`, `benchmark`, `arm`, `seed`, `passed`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens` (`null` se desconhecido), `elapsed_s`, `truncated`, `empty`, `model`, `loops`, `kv_mode`, `max_tokens`, `tests_sha256`, além de `prompt`, `content`, `reasoning`, `completion`, `error_type`, `sandbox_elapsed_s`, `shard_index`, `num_shards`, `thinking`, `temperature`, `top_p`.
 - **Treino JSONL (`--sft-output`)**: `{task_id, prompt, completion}` com `completion` no formato bruto `<think>...</think>\n<content>`.
 
 ## Testes (CPU)
