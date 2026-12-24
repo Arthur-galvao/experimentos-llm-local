@@ -688,18 +688,18 @@ def deterministic_split(
     }
 
 
-def _move_cross_language_shared_to_discovery(
-    split: Mapping[str, Sequence[str]], shared_documents: set[str]
+def _split_reserving_shared_for_discovery(
+    documents: Sequence[str], shared_documents: set[str], seed: str
 ) -> tuple[dict[str, list[str]], int]:
-    moved: list[str] = []
-    validation: list[str] = []
-    holdout: list[str] = []
-    for doc in split["validation"]:
-        (moved if doc in shared_documents else validation).append(doc)
-    for doc in split["holdout"]:
-        (moved if doc in shared_documents else holdout).append(doc)
-    discovery = list(dict.fromkeys(list(split["discovery"]) + moved))
-    return {"discovery": discovery, "validation": validation, "holdout": holdout}, len(moved)
+    unique_documents = dedupe_documents(documents)
+    shared = [doc for doc in unique_documents if doc in shared_documents]
+    exclusive = [doc for doc in unique_documents if doc not in shared_documents]
+    split = deterministic_split(exclusive, seed=seed)
+    split["discovery"] = sorted(
+        shared + split["discovery"],
+        key=lambda doc: hashlib.sha256((seed + "\0" + doc).encode("utf-8")).hexdigest(),
+    )
+    return split, len(shared)
 
 
 def _capped_bilingual_documents(
@@ -1259,17 +1259,19 @@ def run_bilingual_extension_experiment(
     if min_ptbr_improvement_ratio < 0:
         raise ValueError("min_ptbr_improvement_ratio deve ser >= 0.")
 
-    pt_split = deterministic_split(ptbr_documents, seed=seed + ":pt-BR")
-    en_split = deterministic_split(en_documents, seed=seed + ":en")
-    shared_documents = set(ptbr_documents).intersection(en_documents)
-    pt_split, pt_shared_moved = _move_cross_language_shared_to_discovery(pt_split, shared_documents)
-    en_split, en_shared_moved = _move_cross_language_shared_to_discovery(en_split, shared_documents)
+    shared_documents = set(dedupe_documents(ptbr_documents)).intersection(dedupe_documents(en_documents))
+    pt_split, pt_shared_in_discovery = _split_reserving_shared_for_discovery(
+        ptbr_documents, shared_documents, seed + ":pt-BR"
+    )
+    en_split, en_shared_in_discovery = _split_reserving_shared_for_discovery(
+        en_documents, shared_documents, seed + ":en"
+    )
     if not pt_split["discovery"] or not en_split["discovery"]:
         raise ValueError("Corpora PT-BR e EN precisam ter documentos após deduplicação.")
     for language, split in (("pt-BR", pt_split), ("en", en_split)):
         if not split["validation"] or not split["holdout"]:
             raise ValueError(
-                f"Corpus {language} precisa de ao menos 3 documentos únicos para discovery/validation/holdout."
+                f"Corpus {language} precisa de ao menos 3 documentos exclusivos para discovery/validation/holdout."
             )
 
     using_synthetic_reference_control = base_tokenizer is None
@@ -1504,7 +1506,7 @@ def run_bilingual_extension_experiment(
         },
         "cross_language_exact_overlap": {
             "shared_documents": len(shared_documents),
-            "moved_to_discovery": {"ptbr": pt_shared_moved, "en": en_shared_moved},
+            "assigned_to_discovery": {"ptbr": pt_shared_in_discovery, "en": en_shared_in_discovery},
         },
         "splits": {
             "ptbr": {

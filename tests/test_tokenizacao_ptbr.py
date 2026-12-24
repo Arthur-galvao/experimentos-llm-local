@@ -18,7 +18,7 @@ from lib.tokenizacao_ptbr import (
     _OccurrenceTokenCounter,
     _capped_bilingual_documents,
     _language_metric_pair,
-    _move_cross_language_shared_to_discovery,
+    _split_reserving_shared_for_discovery,
     ByteBPETokenizerAdapter,
     ByteTokenizerAdapter,
     CandidateToken,
@@ -366,14 +366,17 @@ def test_bilingual_reference_cap_keeps_en_and_cross_language_overlap_leaves_hold
         max_selection_chars=None,
     )
     assert report["cross_language_exact_overlap"]["shared_documents"] == 1
+    assert report["cross_language_exact_overlap"]["assigned_to_discovery"] == {"ptbr": 1, "en": 1}
     for split in (report["splits"]["ptbr"], report["splits"]["en"]):
         assert split["validation"]["documents"] > 0
         assert split["holdout"]["documents"] > 0
-    harmonized, moved = _move_cross_language_shared_to_discovery(
-        {"discovery": ["d"], "validation": [shared], "holdout": ["h"]}, {shared}
+    harmonized, assigned = _split_reserving_shared_for_discovery(
+        [shared, "exclusivo a", "exclusivo b", "exclusivo c"], {shared}, "seed-teste"
     )
-    assert moved == 1
+    assert assigned == 1
     assert shared in harmonized["discovery"]
+    assert len(harmonized["validation"]) == 1
+    assert len(harmonized["holdout"]) == 1
     assert shared not in harmonized["validation"] + harmonized["holdout"]
 
 
