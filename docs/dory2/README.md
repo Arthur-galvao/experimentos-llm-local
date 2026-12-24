@@ -19,7 +19,7 @@ Aliases por índice (`PC-01..PC-06`) substituem nomes repetidos; nenhum hostname
 | `PC-06` | Notebook GTX 1050 | `6.1` | 4 GB | 8 GB | `maintenance` | **Apenas controlador local** (CSV, planos, recolhimento JSONL, `dory2_report`, `dory2_gate`); **fora de workloads** |
 
 - **`PC-05` fica completamente fora** do inventário operacional e de qualquer experimento.
-- **VRAM de 8 GB (todos os workers):** o GGUF BF16 ocupa ~8 GB; `-ngl 999` estoura 8 GB VRAM. Use `llama.cpp` CUDA com offload parcial conservador (`--gpu-layers 24`, podendo calibrar até `28`), `--context 4096`, `--max-tokens 2048` e `--kv-mode last_loop` em `K>=3`. Em `vLLM`, BF16 (~7,67 GiB só de pesos) tende a OOM em 8 GB; em Blackwell (`PC-01`) o caminho a investigar é `NVFP4` (~3,5 GB). Um guia dedicado de 8 GB será entregue em PR à parte.
+- **VRAM de 8 GB (todos os workers):** o GGUF BF16 ocupa ~7,68 GiB; `-ngl 999` estoura 8 GB VRAM. Use `llama.cpp` CUDA com offload parcial conservador (`--gpu-layers 24`, podendo calibrar via `python -m scripts.dory2_fit`), `--context 4096`, `--max-tokens 2048` e `--kv-mode last_loop` em `K>=2`. Em `vLLM`, BF16 (~7,67 GiB só de pesos) tende a OOM em 8 GB; `NVFP4` (~3,26 GiB) via Marlin SM75+ é caminho de pesquisa a validar no Gate G0. Veja o conjunto dedicado de 8 GB: [8gb.md](8gb.md), [budget.md](budget.md), [fit.md](fit.md) e [suffix.md](suffix.md).
 - **RAM (24 GB vs 32 GB):** `PC-01` tem **24 GB RAM** (menos folga para `--cpu-offload` em treino); priorize `PC-03`/`PC-04` (**32 GB RAM**) para qualquer carga pesada em RAM.
 - **Windows / WSL2:** no Windows, prefira **WSL2 com driver NVIDIA CUDA atualizado** (mesmo fluxo Bash/CMake dos guias) mantendo repositórios e GGUF no filesystem Linux do WSL (`/home/...`, nunca `/mnt/c/...` para evitar gargalo de I/O). Em Windows nativo, adapte apenas os caminhos de `--gguf`/`--output` e o binário `--server`.
 - **Treino SFT LoRA (NeMo AutoModel):** Dory 2.0 **não** usa `AutoModel` do HF nem nGPT legado, e **QLoRA 4-bit BitsAndBytes não é suportado** (o script rejeita `--quantization 4bit`). Em 8 GB VRAM, só é viável com `--cpu-offload` (FSDP2) ou multi-GPU; nunca treinar sem validar antes o pipeline de dados.
@@ -167,6 +167,10 @@ Com o fluxo validado no `PC-03`, escale para os **3 workers ativos** (`PC-01`, `
 | Frente | [fathom.md](fathom.md) | `python -m scripts.dory2_fathom` | Fathom direto (`fathom_k2`) vs plano linear (`fathom_plan_k2`) |
 | Frente | [compress.md](compress.md) | `python -m scripts.dory2_compress` | Proxy CPU de compressão pós-decode (`1:1`, `2:1`, `2.5:1`, `4:1`) |
 | Frente | [tree.md](tree.md) | `python -m scripts.dory2_tree` | Lateralização em árvore sem Think-Guard (fluxo linear vs ramos) |
+| 8 GB | [8gb.md](8gb.md) | *(pesquisa / blueprint)* | Pesquisa quantitativa 8 GB VRAM (`5060 Ti 24 GB` / `4060 32 GB`) |
+| 8 GB | [budget.md](budget.md) | `python -m scripts.dory2_budget` | Calculadora analítica offline de VRAM/RAM (`-ngl` `0..53`, KV/GDP, LoRA) |
+| 8 GB | [fit.md](fit.md) | `python -m scripts.dory2_fit` | Planejador/verificador print-only de escada `-ngl` no `llama.cpp` CUDA |
+| 8 GB | [suffix.md](suffix.md) | `python -m scripts.dory2_suffix` | SFT LoRA 2-fases apenas no sufixo (`layers[38:52]`) com cache SSD v2 |
 | Piloto | [guard.md](guard.md) | `python -m scripts.dory2_guard` | Think-Guard em tempo de inferência (evitar `empty-CoT`) |
 | Piloto | [mix.md](mix.md) | `python -m scripts.dory2_mix` | Mistura SFT sem `nothink` prematuro |
 | Piloto | [phase.md](phase.md) | `python -m scripts.dory2_phase` | Roteamento assimétrico por fase (think vs código) |
