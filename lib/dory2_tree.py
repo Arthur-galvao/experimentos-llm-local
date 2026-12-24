@@ -20,7 +20,8 @@ from lib.dory2_eval import MAX_LOOPS, MIN_LOOPS, VALID_KV_MODES, EvalConfig, Gen
 from lib.dory2_router import layer_multiplier
 
 TREE_POLICY_VERSION = "tree_2x1_v2"
-_CHOICE_RE = re.compile(r"\b(?:CHOICE|SELECT|BRANCH|ESCOLHA)\s*[:=-]?\s*([AB])\b", re.IGNORECASE)
+_CHOICE_RE = re.compile(r"\b(?:CHOICE|SELECT|ESCOLHA)\s*[:=-]?\s*([AB])\b", re.IGNORECASE)
+_BRANCH_RE = re.compile(r"\bBRANCH\s*[:=-]?\s*([AB])\b", re.IGNORECASE)
 _LEAD_RE = re.compile(r"^\s*[\[\(\*]*([AB])[\]\)\*:\.\-\s]", re.IGNORECASE)
 _NORM_RE = re.compile(r"\s+")
 _PAIR_FIELDS = (
@@ -112,8 +113,8 @@ def validate_tree_log_path(output_path: str | Path, tree_log_path: str | Path) -
 def parse_selection(text: str) -> tuple[str, bool]:
     """Extrai escolha deterministica ('A' ou 'B') e sinaliza fallback."""
     s = (text or "").strip()
-    for rx in (_CHOICE_RE, _LEAD_RE):
-        m = rx.search(s) if rx is _CHOICE_RE else rx.match(s)
+    for rx in (_CHOICE_RE, _BRANCH_RE, _LEAD_RE):
+        m = rx.match(s) if rx is _LEAD_RE else rx.search(s)
         if m:
             return m.group(1).upper(), False
     return (s.upper(), False) if s.upper() in ("A", "B") else ("A", True)
@@ -242,14 +243,15 @@ def make_tree_generate_fn(
 
 
 def _read_jsonl(path: str | Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    with Path(path).open("r", encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
 
 
 def regenerate_tree_sidecar(jsonl_path: str | Path, sidecar_path: str | Path) -> int:
     """Reconstroi atomicamente o sidecar 1:1 a partir dos registros comitados com `meta`."""
     src, dst = Path(jsonl_path), Path(sidecar_path)
     validate_tree_log_path(src, dst)
-    records = _read_jsonl(src)
+    records = _read_jsonl(src) if src.exists() else []
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, int]] = set()
     for idx, rec in enumerate(records, start=1):
