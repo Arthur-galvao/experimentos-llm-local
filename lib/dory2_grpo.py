@@ -1,7 +1,7 @@
 """F1c-v2 básico: Dr. GRPO offline sobre rollouts TACO JSONL do Dory2.0.
 
-Constrói lotes de treino agrupados por `task_id` (múltiplas seeds de
-`scripts.dory2_rollout`), calcula recompensa de acerto com penalidade limitada
+Constrói lotes de treino agrupados por identidade isolada de tarefa/prompt/política
+(múltiplas seeds de `scripts.dory2_rollout`), calcula recompensa de acerto com penalidade limitada
 de comprimento/custo (`len_alpha=0.1` vs controle `len_alpha=0.0`) e recompensa
 fixa `0.0` para falhas, vantagens centradas por grupo sem normalização por
 desvio-padrão (Dr. GRPO) e objetivo PPO/GRPO mascarado em PyTorch (CPU/GPU)
@@ -10,6 +10,7 @@ sem inventar `old_logprobs`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections import defaultdict
@@ -32,6 +33,181 @@ DEFAULT_LEN_ALPHA = 0.1
 DEFAULT_L_REF = 1024.0
 DEFAULT_CLIP_EPS = 0.2
 MIN_PASS_REWARD = 1e-3
+GRPO_GROUP_SCHEMA = "dory2.grpo-group.v1"
+
+_TASK_IDENTITY_FIELDS = (
+    "benchmark",
+    "task_id",
+    "tests_sha256",
+    "task_sha256",
+    "eval_protocol",
+)
+_GENERATION_CONFIG_FIELDS = (
+    "loops",
+    "kv_mode",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "thinking",
+    "per_request_loops",
+)
+_POLICY_PROVENANCE_FIELDS = (
+    "model",
+    "base_model_id",
+    "base_model_revision",
+    "policy_version",
+    "adapter_id",
+    "adapter_revision",
+    "adapter_sha256",
+    "quantization",
+    "tokenizer_id",
+    "tokenizer_revision",
+    "prompt_template_version",
+)
+_PROVENANCE_OBJECT_FIELDS = ("policy", "generation_config")
+
+
+def _canonical_json_value(value: Any, *, field: str) -> Any:
+    """Canonicaliza metadados JSON-like sem coercion silenciosa de tipos."""
+    if value is None or isinstance(value, (str, bool)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Metadado {field!r} deve ser finito, recebido {value!r}.")
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_canonical_json_value(v, field=f"{field}[]") for v in value]
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError(f"Metadado {field!r} contém chave não-string.")
+        for key in sorted(value):
+            out[key] = _canonical_json_value(value[key], field=f"{field}.{key}")
+        return out
+    raise ValueError(
+        f"Metadado {field!r} deve ser JSON-like (string/número/bool/null/lista/objeto), "
+        f"recebido {type(value).__name__}."
+    )
+
+
+def _presence_value(row: Mapping[str, Any], field: str) -> dict[str, Any]:
+    """Presença explícita de metadado: campo ausente nunca equivale a presente/null/outro valor."""
+    if field not in row:
+        return {"present": False}
+    return {"present": True, "value": _canonical_json_value(row[field], field=field)}
+
+
+def stable_json_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_grpo_group_identity(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Identidade isolada de um grupo GRPO.
+
+    A vantagem nunca pode misturar tarefas/prompts/políticas/configurações diferentes.
+    Ausência de metadado é representada explicitamente e não colide com valor presente
+    (inclusive `null`).
+    """
+    prompt = row.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt vazio ou ausente ao construir identidade de grupo GRPO.")
+    task = {field: _presence_value(row, field) for field in _TASK_IDENTITY_FIELDS}
+    generation = {field: _presence_value(row, field) for field in _GENERATION_CONFIG_FIELDS}
+    policy = {field: _presence_value(row, field) for field in _POLICY_PROVENANCE_FIELDS}
+    objects = {field: _presence_value(row, field) for field in _PROVENANCE_OBJECT_FIELDS}
+    if "old_logprobs" not in row:
+        old_logprobs_mode = "absent"
+    elif row.get("old_logprobs") is None:
+        old_logprobs_mode = "present_null"
+    else:
+        old_logprobs_mode = "present_value"
+    return {
+        "schema": GRPO_GROUP_SCHEMA,
+        "task": task,
+        "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        "generation": generation,
+        "policy": policy,
+        "objects": objects,
+        "old_logprobs_mode": old_logprobs_mode,
+    }
+
+
+def grpo_group_key(row: Mapping[str, Any]) -> str:
+    return stable_json_sha256(build_grpo_group_identity(row))
+
+
+def default_grpo_cache_key(row: Mapping[str, Any], *, group_key: str) -> str:
+    benchmark = str(row.get("benchmark") or "taco")
+    task_id = str(row.get("task_id") or "").strip()
+    seed = row.get("seed")
+    return f"{benchmark}/{task_id}/group-{group_key[:16]}/seed-{seed}"
+
+
+def _validate_optional_int(row: Mapping[str, Any], field: str, *, minimum: int = 0) -> None:
+    if field not in row or row[field] is None:
+        return
+    value = row[field]
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"Campo {field!r} deve ser inteiro >= {minimum} quando presente, recebido {value!r}.")
+
+
+def _validate_optional_float(row: Mapping[str, Any], field: str) -> None:
+    if field not in row or row[field] is None:
+        return
+    value = row[field]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"Campo {field!r} deve ser número finito quando presente, recebido {value!r}.")
+
+
+def validate_grpo_rollout_metadata(row: Mapping[str, Any], *, task_id: str, seed: int) -> None:
+    """Valida tipos de proveniência sem preencher metadados ausentes com defaults invisíveis."""
+    for field in ("loops", "max_tokens", "prompt_tokens", "completion_tokens"):
+        _validate_optional_int(row, field, minimum=0)
+    for field in ("temperature", "top_p"):
+        _validate_optional_float(row, field)
+    for field in ("thinking", "per_request_loops"):
+        if field in row and row[field] is not None and not isinstance(row[field], bool):
+            raise ValueError(f"task_id={task_id} seed={seed}: campo {field!r} deve ser bool quando presente.")
+    for field in (
+        "benchmark",
+        "model",
+        "base_model_id",
+        "base_model_revision",
+        "policy_version",
+        "adapter_id",
+        "adapter_revision",
+        "adapter_sha256",
+        "quantization",
+        "tokenizer_id",
+        "tokenizer_revision",
+        "prompt_template_version",
+        "kv_mode",
+        "tests_sha256",
+        "task_sha256",
+        "eval_protocol",
+    ):
+        if field in row and row[field] is not None and not isinstance(row[field], str):
+            raise ValueError(f"task_id={task_id} seed={seed}: campo {field!r} deve ser string quando presente.")
+    for field in _PROVENANCE_OBJECT_FIELDS:
+        if field in row and row[field] is not None and not isinstance(row[field], Mapping):
+            raise ValueError(f"task_id={task_id} seed={seed}: campo {field!r} deve ser objeto quando presente.")
+
+
+def validate_recorded_logprobs(old_lp: Any, *, task_id: str, seed: int) -> list[float] | None:
+    """Valida logprobs gravados pelo amostrador sem aceitar NaN/inf ou probabilidade > 1."""
+    if old_lp is None:
+        return None
+    if not isinstance(old_lp, list) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in old_lp):
+        raise ValueError(f"task_id={task_id} seed={seed}: old_logprobs deve ser lista de floats ou null.")
+    out = [float(v) for v in old_lp]
+    if any(not math.isfinite(v) for v in out):
+        raise ValueError(f"task_id={task_id} seed={seed}: old_logprobs contém NaN/inf.")
+    if any(v > 1e-6 for v in out):
+        raise ValueError(f"task_id={task_id} seed={seed}: old_logprobs contém logprob positivo incompatível.")
+    return out
 
 
 @dataclass(frozen=True)
@@ -122,7 +298,7 @@ def build_grpo_dataset(
     drop_zero_variance: bool = False,
     require_binary_disagreement: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Agrupa rollouts por `task_id`, calcula recompensas/vantagens e diagnostica unanimidade por grupo.
+    """Agrupa rollouts por identidade isolada de tarefa/prompt/política/geração e diagnostica unanimidade.
 
     ``require_binary_disagreement`` é opt-in: quando ativo, mantém apenas grupos
     com pelo menos um acerto e uma falha. O padrão preserva grupos 100% corretos,
@@ -132,7 +308,9 @@ def build_grpo_dataset(
         raise ValueError("min_group_size deve ser >= 2 para estimar vantagens por grupo.")
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    group_identities: dict[str, dict[str, Any]] = {}
     seen_keys: set[tuple[str, int]] = set()
+    seen_cache_keys: set[str] = set()
     for row in rows:
         if arm is not None and row.get("arm") != arm:
             continue
@@ -142,11 +320,23 @@ def build_grpo_dataset(
         seed = row.get("seed")
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise ValueError(f"task_id={task_id}: campo 'seed' deve ser inteiro.")
-        if (task_id, seed) in seen_keys:
-            raise ValueError(f"Rollout duplicado para (task_id={task_id!r}, seed={seed}).")
-        seen_keys.add((task_id, seed))
 
-        prompt = str(row.get("prompt") or "")
+        validate_grpo_rollout_metadata(row, task_id=task_id, seed=seed)
+        prompt_raw = row.get("prompt")
+        if not isinstance(prompt_raw, str) or not prompt_raw.strip():
+            raise ValueError(f"task_id={task_id} seed={seed}: prompt vazio.")
+        prompt = prompt_raw
+
+        identity = build_grpo_group_identity(row)
+        group_key = stable_json_sha256(identity)
+        if (group_key, seed) in seen_keys:
+            raise ValueError(
+                f"Rollout duplicado para a mesma identidade isolada de grupo "
+                f"(group_key={group_key[:12]}..., seed={seed})."
+            )
+        seen_keys.add((group_key, seed))
+        group_identities[group_key] = identity
+
         reasoning_raw = row.get("reasoning")
         content_raw = row.get("content")
         if reasoning_raw is not None and not isinstance(reasoning_raw, str):
@@ -157,8 +347,14 @@ def build_grpo_dataset(
 
         is_empty = bool(row.get("empty"))
         passed = bool(row.get("passed")) and not is_empty
+        if "completion_tokens" not in row or row.get("completion_tokens") is None:
+            raise ValueError(f"task_id={task_id} seed={seed}: completion_tokens ausente.")
         raw_comp_tokens = row.get("completion_tokens")
-        completion_tokens = max(0, int(raw_comp_tokens or 0))
+        if isinstance(raw_comp_tokens, bool) or not isinstance(raw_comp_tokens, int) or raw_comp_tokens < 0:
+            raise ValueError(
+                f"task_id={task_id} seed={seed}: completion_tokens deve ser inteiro >= 0, recebido {raw_comp_tokens!r}."
+            )
+        completion_tokens = raw_comp_tokens
 
         supplied_completion = row.get("completion")
         if supplied_completion not in (None, ""):
@@ -189,41 +385,69 @@ def build_grpo_dataset(
         if not passed and not canonical_reasoning.strip() and not parsed_content.strip():
             completion = ""
 
-        if not prompt.strip():
-            raise ValueError(f"task_id={task_id} seed={seed}: prompt vazio.")
         if passed and (not completion.strip() or not parsed_content.strip()):
             raise ValueError(f"task_id={task_id} seed={seed}: rollout aprovado com completion ou content vazio.")
+        if completion_tokens == 0 and completion.strip():
+            raise ValueError(
+                f"task_id={task_id} seed={seed}: completion_tokens=0 incompatível com completion não vazia."
+            )
+        if completion_tokens > 0 and not completion.strip():
+            raise ValueError(
+                f"task_id={task_id} seed={seed}: completion_tokens>0 incompatível com completion vazia."
+            )
 
         has_trainable_completion = (
             bool(completion.strip())
             and bool(canonical_reasoning.strip() or parsed_content.strip())
-            and (raw_comp_tokens is None or completion_tokens > 0)
+            and completion_tokens > 0
         )
 
-        old_lp = row.get("old_logprobs")
-        if old_lp is not None:
-            if not isinstance(old_lp, list) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in old_lp):
-                raise ValueError(f"task_id={task_id} seed={seed}: old_logprobs deve ser lista de floats ou null.")
-            old_lp = [float(v) for v in old_lp]
+        old_lp = validate_recorded_logprobs(row.get("old_logprobs"), task_id=task_id, seed=seed)
+        cache_key_raw = row.get("cache_key") or row.get("rollout_key")
+        if cache_key_raw is not None and not isinstance(cache_key_raw, str):
+            raise ValueError(f"task_id={task_id} seed={seed}: cache_key/rollout_key deve ser string quando presente.")
+        cache_key = (
+            cache_key_raw.strip()
+            if isinstance(cache_key_raw, str) and cache_key_raw.strip()
+            else default_grpo_cache_key(row, group_key=group_key)
+        )
+        if cache_key in seen_cache_keys:
+            raise ValueError(f"cache_key duplicada entre rollouts: {cache_key!r}.")
+        seen_cache_keys.add(cache_key)
 
-        grouped[task_id].append(
+        example: dict[str, Any] = {
+            "task_id": task_id,
+            "benchmark": str(row.get("benchmark") or "taco"),
+            "arm": str(row.get("arm") or "unknown"),
+            "seed": seed,
+            "prompt": prompt,
+            "completion": completion,
+            "has_trainable_completion": has_trainable_completion,
+            "passed": passed,
+            "truncated": bool(row.get("truncated")),
+            "empty": is_empty,
+            "completion_tokens": completion_tokens,
+            "loops": max(1, int(row.get("loops") or 1)),
+            "old_logprobs": old_lp,
+            "reward": compute_grpo_reward(row, reward_cfg),
+            "group_key": group_key,
+            "prompt_sha256": identity["prompt_sha256"],
+            "cache_key": cache_key,
+            "isolation_schema": GRPO_GROUP_SCHEMA,
+        }
+        for field in _TASK_IDENTITY_FIELDS + _GENERATION_CONFIG_FIELDS + _POLICY_PROVENANCE_FIELDS + _PROVENANCE_OBJECT_FIELDS:
+            if field in row:
+                example[field] = row[field]
+        example["generation_config_sha256"] = stable_json_sha256(identity["generation"])
+        example["policy_key"] = stable_json_sha256(
             {
-                "task_id": task_id,
-                "benchmark": str(row.get("benchmark") or "taco"),
-                "arm": str(row.get("arm") or "unknown"),
-                "seed": seed,
-                "prompt": prompt,
-                "completion": completion,
-                "has_trainable_completion": has_trainable_completion,
-                "passed": passed,
-                "truncated": bool(row.get("truncated")),
-                "empty": is_empty,
-                "completion_tokens": completion_tokens,
-                "loops": max(1, int(row.get("loops") or 1)),
-                "old_logprobs": old_lp,
-                "reward": compute_grpo_reward(row, reward_cfg),
+                "policy": identity["policy"],
+                "generation": identity["generation"],
+                "objects": identity["objects"],
+                "old_logprobs_mode": identity["old_logprobs_mode"],
             }
         )
+        grouped[group_key].append(example)
 
     examples: list[dict[str, Any]] = []
     skipped_small = 0
@@ -242,8 +466,8 @@ def build_grpo_dataset(
     binary_filtered_all_wrong_groups = 0
     binary_filtered_all_correct_groups = 0
 
-    for task_id in sorted(grouped):
-        grp = sorted(grouped[task_id], key=lambda r: r["seed"])
+    for group_key in sorted(grouped):
+        grp = sorted(grouped[group_key], key=lambda r: r["seed"])
         if len(grp) < min_group_size:
             skipped_small += 1
             continue
@@ -290,6 +514,9 @@ def build_grpo_dataset(
     n = len(examples)
     n_with_old_lp = sum(1 for e in examples if e["old_logprobs"] is not None)
     n_zero_trainable = sum(1 for e in examples if not e["has_trainable_completion"])
+    n_zero_completion_tokens = sum(1 for e in examples if e["completion_tokens"] == 0)
+    distinct_policy_keys = len({e["policy_key"] for e in examples})
+    distinct_prompt_keys = len({(e["task_id"], e["prompt_sha256"]) for e in examples})
     drop_group_frac = (binary_filter_would_drop_groups / eligible_groups) if eligible_groups else 0.0
     drop_rollout_frac = (binary_filter_would_drop_rollouts / eligible_rollouts) if eligible_rollouts else 0.0
     summary = {
@@ -330,6 +557,10 @@ def build_grpo_dataset(
         "mean_reward": (sum(e["reward"] for e in examples) / n) if n else 0.0,
         "mean_completion_tokens": (sum(e["completion_tokens"] for e in examples) / n) if n else 0.0,
         "zero_trainable_completion_rollouts": n_zero_trainable,
+        "zero_completion_token_rollouts": n_zero_completion_tokens,
+        "isolation_schema": GRPO_GROUP_SCHEMA,
+        "distinct_policy_keys": distinct_policy_keys,
+        "distinct_task_prompt_keys": distinct_prompt_keys,
         "recorded_old_logprobs_count": n_with_old_lp,
         "has_all_recorded_old_logprobs": n > 0 and n_with_old_lp == n,
         "len_alpha": reward_cfg.len_alpha,
@@ -347,6 +578,28 @@ def write_grpo_jsonl(examples: Sequence[Mapping[str, Any]], output_path: str | P
     with dst.open("w", encoding="utf-8", newline="\n") as fh:
         for ex in examples:
             fh.write(json.dumps(dict(ex), ensure_ascii=False) + "\n")
+    return dst
+
+
+def write_suffix_cache_input_jsonl(examples: Sequence[Mapping[str, Any]], output_path: str | Path) -> Path:
+    """Exporta `{task_id,prompt,completion}` com `task_id=cache_key` para gerar cache de sufixo por rollout.
+
+    O pipeline de Fase A existente exige IDs únicos; `cache_key` é a identidade por
+    `(tarefa/prompt/política/seed)` usada no casamento estrito do update GRPO.
+    Rollouts sem completion treinável são omitidos porque não têm tokens supervisionados.
+    """
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with dst.open("w", encoding="utf-8", newline="\n") as fh:
+        for ex in examples:
+            if not ex.get("has_trainable_completion"):
+                continue
+            row = {
+                "task_id": str(ex["cache_key"]),
+                "prompt": str(ex["prompt"]),
+                "completion": str(ex["completion"]),
+            }
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     return dst
 
 

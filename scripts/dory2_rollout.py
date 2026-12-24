@@ -70,6 +70,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Semente base de amostragem.")
     p.add_argument("--base-url", type=str, default=DEFAULT_BASE_URL, help="Endpoint OpenAI-compatível do servidor Dory2.0.")
     p.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Identificador do modelo no servidor (ex.: dory).")
+    p.add_argument("--base-model-id", type=str, default=None, help="ID real do checkpoint base servido; gravado como proveniência.")
+    p.add_argument("--base-model-revision", type=str, default=None, help="Revisão/commit real do checkpoint base servido.")
+    p.add_argument("--policy-version", type=str, default=None, help="Versão externa da política/serviço gerador definida pelo operador.")
+    p.add_argument("--adapter-id", type=str, default=None, help="ID do adapter da política geradora (use 'base' para política sem adapter).")
+    p.add_argument("--adapter-revision", type=str, default=None, help="Revisão/versão do adapter da política geradora.")
+    p.add_argument("--adapter-sha256", type=str, default=None, help="SHA-256 do arquivo de adapter inicial, quando houver.")
+    p.add_argument("--quantization", type=str, default=None, help="Quantização real da política geradora (ex.: none); não é presumida.")
+    p.add_argument("--tokenizer-id", type=str, default=None, help="ID real do tokenizer usado pela política geradora.")
+    p.add_argument("--tokenizer-revision", type=str, default=None, help="Revisão real do tokenizer usado pela política geradora.")
+    p.add_argument("--prompt-template-version", type=str, default=None, help="Versão do template/chat formatador de prompt, quando controlada externamente.")
     p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="Limite máximo de tokens gerados por rollout.")
 
     p.add_argument("--shard-index", type=int, default=0, help="Índice deste shard (0 <= shard-index < num-shards).")
@@ -176,6 +186,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_path=args.output,
         base_url=args.base_url,
         model=args.model,
+        base_model_id=args.base_model_id,
+        base_model_revision=args.base_model_revision,
+        policy_version=args.policy_version,
+        adapter_id=args.adapter_id,
+        adapter_revision=args.adapter_revision,
+        adapter_sha256=args.adapter_sha256,
+        quantization=args.quantization,
+        tokenizer_id=args.tokenizer_id,
+        tokenizer_revision=args.tokenizer_revision,
+        prompt_template_version=args.prompt_template_version,
         loops=args.loops,
         per_request_loops=args.per_request_loops,
         kv_mode=args.kv_mode,

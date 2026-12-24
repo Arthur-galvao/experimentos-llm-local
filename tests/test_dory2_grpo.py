@@ -132,7 +132,7 @@ def test_dr_grpo_group_advantages_no_std_bias() -> None:
 
 def test_all_wrong_group_has_exactly_zero_advantages() -> None:
     rows = [
-        _rollout("taco/all-wrong", seed=1, passed=False, completion_tokens=10),
+        _rollout("taco/all-wrong", seed=1, passed=False, completion_tokens=10, loops=4),
         _rollout("taco/all-wrong", seed=2, passed=False, completion_tokens=100_000, loops=4, truncated=True),
     ]
     examples, summary = build_grpo_dataset(
@@ -230,6 +230,119 @@ def test_build_grpo_dataset_grouping_and_no_fake_logprobs() -> None:
     # Duplicate (task_id, seed) rejected
     with pytest.raises(ValueError, match="duplicado"):
         build_grpo_dataset([_rollout("taco/1", seed=1), _rollout("taco/1", seed=1)])
+
+
+def test_grouping_isolates_prompt_generation_policy_and_presence() -> None:
+    rows = []
+    for seed, passed in ((1, True), (2, False)):
+        rows.append(_rollout("taco/iso", seed=seed, passed=passed))
+    prompt_variant = dict(_rollout("taco/iso", seed=1, passed=True))
+    prompt_variant["prompt"] = "Solve problem X with a different prompt."
+    rows.append(prompt_variant)
+    prompt_variant2 = dict(prompt_variant)
+    prompt_variant2["seed"] = 2
+    prompt_variant2["passed"] = False
+    rows.append(prompt_variant2)
+
+    examples, summary = build_grpo_dataset(rows)
+    assert summary["n_groups"] == 2
+    assert len({ex["group_key"] for ex in examples}) == 2
+    assert all(ex["group_size"] == 2 for ex in examples)
+
+    cfg_rows = []
+    for extra in ({}, {"temperature": 1.0}, {"adapter_revision": "a1"}, {"adapter_revision": "a2"}):
+        for seed, passed in ((1, True), (2, False)):
+            row = _rollout("taco/iso-cfg", seed=seed, passed=passed)
+            row.update(extra)
+            cfg_rows.append(row)
+    examples, summary = build_grpo_dataset(cfg_rows)
+    assert summary["n_groups"] == 4
+    assert len({ex["group_key"] for ex in examples}) == 4
+    assert summary["distinct_policy_keys"] == 4
+    assert len({ex["cache_key"] for ex in examples}) == len(examples)
+
+    dup_cache = [dict(x) for x in cfg_rows[:2]]
+    dup_cache[0]["cache_key"] = "dup-key"
+    dup_cache[1]["cache_key"] = "dup-key"
+    dup_cache[1]["seed"] = 99
+    with pytest.raises(ValueError, match="cache_key duplicada"):
+        build_grpo_dataset(dup_cache)
+
+    # A mesma seed pode existir em políticas isoladas; duplicata é rejeitada apenas na mesma identidade.
+    a = _rollout("taco/dup", seed=7)
+    b = _rollout("taco/dup", seed=7, passed=False)
+    b["adapter_revision"] = "a1"
+    examples, _ = build_grpo_dataset([a, b], min_group_size=2)
+    assert examples == []  # cada política isolada fica com grupo pequeno, sem acusar duplicata
+    with pytest.raises(ValueError, match="mesma identidade isolada"):
+        build_grpo_dataset([a, dict(a)])
+
+
+def test_grouping_does_not_mix_absent_and_present_logprobs_or_quantization() -> None:
+    rows = []
+    for extra in ({}, {"quantization": "none"}, {"quantization": None}):
+        for seed, passed in ((1, True), (2, False)):
+            row = _rollout("taco/presence", seed=seed, passed=passed)
+            row.update(extra)
+            rows.append(row)
+    examples, _ = build_grpo_dataset(rows)
+    assert len({ex["group_key"] for ex in examples}) == 3
+
+    lp_rows = []
+    for mode in ("absent", "null", "recorded"):
+        for seed, passed in ((1, True), (2, False)):
+            row = _rollout("taco/lp-presence", seed=seed, passed=passed)
+            if mode == "null":
+                row["old_logprobs"] = None
+            elif mode == "recorded":
+                row["old_logprobs"] = [-0.2, -0.3]
+            lp_rows.append(row)
+    examples, _ = build_grpo_dataset(lp_rows)
+    assert len({ex["group_key"] for ex in examples}) == 3
+
+
+def test_rollout_token_and_metadata_validation_errors() -> None:
+    base = [_rollout("taco/err", seed=1), _rollout("taco/err", seed=2, passed=False)]
+
+    missing = dict(base[0])
+    missing.pop("completion_tokens")
+    with pytest.raises(ValueError, match="completion_tokens ausente"):
+        build_grpo_dataset([missing, base[1]])
+
+    bad_zero = dict(base[0])
+    bad_zero["completion_tokens"] = 0
+    with pytest.raises(ValueError, match="completion_tokens=0"):
+        build_grpo_dataset([bad_zero, base[1]])
+
+    bad_lp = dict(base[0])
+    bad_lp["old_logprobs"] = [-0.1, float("nan")]
+    with pytest.raises(ValueError, match="NaN/inf"):
+        build_grpo_dataset([bad_lp, base[1]])
+
+    bad_positive_lp = dict(base[0])
+    bad_positive_lp["old_logprobs"] = [0.5]
+    with pytest.raises(ValueError, match="logprob positivo"):
+        build_grpo_dataset([bad_positive_lp, base[1]])
+
+    bad_temp = dict(base[0])
+    bad_temp["temperature"] = float("inf")
+    with pytest.raises(ValueError, match="temperature"):
+        build_grpo_dataset([bad_temp, base[1]])
+
+    zero_empty = dict(base[0])
+    zero_empty.update(
+        {
+            "passed": False,
+            "empty": True,
+            "completion_tokens": 0,
+            "reasoning": "",
+            "content": "",
+            "completion": "",
+        }
+    )
+    examples, summary = build_grpo_dataset([zero_empty, base[1]])
+    assert summary["zero_completion_token_rollouts"] == 1
+    assert summary["zero_trainable_completion_rollouts"] == 1
 
 
 def test_build_grpo_dataset_rejects_malformed_or_leaked_completion() -> None:
@@ -369,6 +482,7 @@ def test_cli_build_batch_and_smoke_cpu(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     out_batch = tmp_path / "grpo_batch.jsonl"
+    cache_input = tmp_path / "cache_input.jsonl"
 
     proc = subprocess.run(
         [
@@ -380,6 +494,8 @@ def test_cli_build_batch_and_smoke_cpu(tmp_path: Path) -> None:
             "0.1",
             "-o",
             str(out_batch),
+            "--cache-input-output",
+            str(cache_input),
             str(rollouts),
         ],
         capture_output=True,
@@ -391,6 +507,11 @@ def test_cli_build_batch_and_smoke_cpu(tmp_path: Path) -> None:
     assert summary["n_groups"] == 1
     assert summary["n_rollouts"] == 2
     assert out_batch.is_file()
+    cache_rows = [json.loads(ln) for ln in cache_input.read_text(encoding="utf-8").splitlines()]
+    assert len(cache_rows) == 2
+    assert {row["task_id"] for row in cache_rows} == {
+        json.loads(ln)["cache_key"] for ln in out_batch.read_text(encoding="utf-8").splitlines()
+    }
 
     proc_smoke = subprocess.run(
         [sys.executable, "-m", "scripts.dory2_grpo", "smoke-cpu", "--steps", "2", "--kl-beta", "0.01"],

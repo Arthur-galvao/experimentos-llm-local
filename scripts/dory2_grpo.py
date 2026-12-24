@@ -32,7 +32,11 @@ from lib.dory2_grpo import (
     dr_grpo_step,
     load_rollout_jsonl,
     write_grpo_jsonl,
+    write_suffix_cache_input_jsonl,
 )
+from lib.dory2_grpo_suffix import GrpoSuffixUpdateConfig, run_suffix_grpo_update
+from lib.dory2_suffix import DEFAULT_TARGETS
+from lib.dory2_train import DORY2_HF_REVISION, DORY2_MODEL_ID
 
 
 class _TinyCausalLM(nn.Module):
@@ -68,6 +72,9 @@ def _cmd_build_batch(args: argparse.Namespace) -> int:
     if args.output is not None:
         write_grpo_jsonl(examples, args.output)
         summary["output"] = str(args.output)
+    if args.cache_input_output is not None:
+        write_suffix_cache_input_jsonl(examples, args.cache_input_output)
+        summary["cache_input_output"] = str(args.cache_input_output)
     sys.stdout.write(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     return 0
 
@@ -119,6 +126,46 @@ def _cmd_smoke_cpu(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_suffix_update(args: argparse.Namespace) -> int:
+    cfg = GrpoSuffixUpdateConfig(
+        batch_path=str(args.batch),
+        cache_dir=str(args.cache_dir),
+        adapter_output=str(args.adapter_output),
+        model_path=str(args.model_path) if args.model_path else None,
+        model_id=args.model_id,
+        revision=args.revision,
+        tokenizer_id=args.tokenizer_id,
+        tokenizer_revision=args.tokenizer_revision,
+        policy_version=args.policy_version,
+        adapter_id=args.adapter_id,
+        adapter_revision=args.adapter_revision,
+        initial_adapter=str(args.initial_adapter) if args.initial_adapter else None,
+        quantization=args.quantization,
+        num_loops=args.num_loops,
+        max_seq_len=args.max_seq_len,
+        system_prompt=args.system_prompt,
+        normalize_missing_think=args.normalize_missing_think,
+        dtype=args.dtype,
+        backend_gdp=args.backend_gdp,
+        device=args.device,
+        micro_batch_size=args.micro_batch_size,
+        updates=args.updates,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        clip_eps=args.clip_eps,
+        max_grad_norm=args.max_grad_norm,
+        ce_chunk_size=args.ce_chunk_size,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        lora_dropout=args.lora_dropout,
+        target_modules=tuple(args.target_modules),
+        checkpoint_group_size=args.checkpoint_group_size,
+    )
+    result = run_suffix_grpo_update(cfg)
+    sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m scripts.dory2_grpo",
@@ -129,13 +176,19 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("build-batch", help="Gera lote JSONL Dr. GRPO com recompensas e vantagens por grupo.")
     b.add_argument("inputs", nargs="+", help="Arquivos JSONL de rollouts de scripts.dory2_rollout.")
     b.add_argument("-o", "--output", type=Path, default=None, help="JSONL de saída do lote Dr. GRPO.")
+    b.add_argument(
+        "--cache-input-output",
+        type=Path,
+        default=None,
+        help="JSONL auxiliar {task_id,prompt,completion} com task_id=cache_key para gerar cache de sufixo por rollout.",
+    )
     b.add_argument("--arm", type=str, default=None, help="Filtra apenas registros deste braço.")
     b.add_argument("--len-alpha", type=float, default=DEFAULT_LEN_ALPHA, help="Peso da penalidade de comprimento (0.0 = controle).")
     b.add_argument("--l-ref", type=float, default=DEFAULT_L_REF, help="Comprimento de referência em tokens.")
     b.add_argument("--free-tokens", type=int, default=0, help="Tokens gratuitos antes da penalidade.")
     b.add_argument("--loop-cost-scale", type=float, default=0.0, help="Fator de custo extra por loop adicional (L-1).")
     b.add_argument("--truncated-penalty", type=float, default=0.0, help="Penalidade fixa adicional em rollouts truncados.")
-    b.add_argument("--min-group-size", type=int, default=2, help="Mínimo de seeds distintas por task_id.")
+    b.add_argument("--min-group-size", type=int, default=2, help="Mínimo de seeds distintas por identidade isolada de grupo.")
     b.add_argument("--normalize-std", action="store_true", help="Divide vantagens por std (ablation GRPO clássico).")
     b.add_argument("--drop-zero-variance", action="store_true", help="Descarta grupos com vantagem zero.")
     b.add_argument(
@@ -152,6 +205,44 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--clip-eps", type=float, default=DEFAULT_CLIP_EPS, help="Epsilon de clipping PPO/GRPO.")
     s.add_argument("--kl-beta", type=float, default=0.0, help="Coeficiente KL contra pi_old.")
     s.set_defaults(func=_cmd_smoke_cpu)
+
+    u = sub.add_parser(
+        "suffix-update",
+        help="Opt-in estrito: update offline real no sufixo LoRA Dory2 via cache validado (sem geração online).",
+    )
+    u.add_argument("--batch", type=Path, required=True, help="JSONL produzido por build-batch com metadados de isolamento/proveniência.")
+    u.add_argument("--cache-dir", type=Path, required=True, help="Cache de sufixo v2 torch-pt/npz correspondente aos rollouts.")
+    u.add_argument("--adapter-output", type=Path, required=True, help="Destino do adapter LoRA de sufixo (.pt).")
+    u.add_argument("--model-path", type=Path, default=None, help="Checkout local do checkpoint Dory2; nunca baixa implicitamente.")
+    u.add_argument("--model-id", type=str, default=DORY2_MODEL_ID)
+    u.add_argument("--revision", type=str, default=DORY2_HF_REVISION)
+    u.add_argument("--tokenizer-id", type=str, required=True, help="ID do tokenizer que gerou/tokenizou os rollouts.")
+    u.add_argument("--tokenizer-revision", type=str, required=True, help="Revisão do tokenizer que gerou/tokenizou os rollouts.")
+    u.add_argument("--policy-version", type=str, required=True, help="Versão externa da política geradora; deve coincidir com o batch.")
+    u.add_argument("--adapter-id", type=str, default="base", help="ID do adapter da política geradora ('base' sem adapter).")
+    u.add_argument("--adapter-revision", type=str, default="none", help="Revisão do adapter da política geradora ('none' sem adapter).")
+    u.add_argument("--initial-adapter", type=Path, default=None, help="Adapter LoRA inicial da política geradora, quando adapter-id não for base.")
+    u.add_argument("--quantization", type=str, default="none", help="Somente 'none' é aceito; quantização altera logprobs e é rejeitada.")
+    u.add_argument("--num-loops", type=int, default=2)
+    u.add_argument("--max-seq-len", type=int, default=1024)
+    u.add_argument("--system-prompt", type=str, default="")
+    u.add_argument("--normalize-missing-think", action="store_true")
+    u.add_argument("--dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    u.add_argument("--backend-gdp", choices=("fla", "torch"), default="fla")
+    u.add_argument("--device", type=str, default="cuda")
+    u.add_argument("--micro-batch-size", type=int, default=1)
+    u.add_argument("--updates", type=int, default=1, help="Número de updates offline sobre o mesmo batch; não é geração online.")
+    u.add_argument("--lr", type=float, default=1e-4)
+    u.add_argument("--weight-decay", type=float, default=0.0)
+    u.add_argument("--clip-eps", type=float, default=DEFAULT_CLIP_EPS)
+    u.add_argument("--max-grad-norm", type=float, default=1.0)
+    u.add_argument("--ce-chunk-size", type=int, default=256)
+    u.add_argument("--lora-r", type=int, default=16)
+    u.add_argument("--lora-alpha", type=int, default=32)
+    u.add_argument("--lora-dropout", type=float, default=0.0)
+    u.add_argument("--target-modules", nargs="+", default=list(DEFAULT_TARGETS))
+    u.add_argument("--checkpoint-group-size", type=int, default=1)
+    u.set_defaults(func=_cmd_suffix_update)
     return p
 
 
