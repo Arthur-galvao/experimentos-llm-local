@@ -157,25 +157,25 @@ Em cada PC:
 ```bash
 python -m scripts.dory2_fleet \
   --diagnose-local \
-  --host-alias lan-pc-01 \
-  --output diag_lan-pc-01.json \
-  --diagnose-csv row_lan-pc-01.csv
+  --host-alias PC-01 \
+  --output diag_PC-01.json \
+  --diagnose-csv row_PC-01.csv
 ```
 
-Junte as linhas em `inventario_lan.csv` e gere o plano:
+Parta do inventário anonimizado `lab/dory2_inventory_lan.csv` (3 workers online: `PC-01`, `PC-03`, `PC-04`; `PC-02` offline, `PC-06` em `maintenance` e `PC-05` fora) e gere o plano para 3 shards:
 
 ```bash
 python -m scripts.dory2_fleet \
-  --inventory inventario_lan.csv \
+  --inventory lab/dory2_inventory_lan.csv \
   --output shard_plan.json \
-  --shards 4
+  --shards 3
 ```
 
 Use `shard_index`/`num_shards` do plano apenas como particionamento determinístico. A partição por `idx % num_shards == shard_index` é a mesma para todos os braços, preservando os mesmos `task_id`s em cada comparação pareada.
 
 #### 5.2 Comandos exatos — gate LAN com teto total `N=2048`
 
-Exemplo para `shard_index=0` de `num_shards=4` e `custom_v4`, dimensionado para `--ctx-size 4096` com margem para prompt/template/handoff. Repetir o mesmo trio em cada PC, trocando apenas `--shard-index` e os caminhos de saída. Para outro benchmark (`humaneval+`, `mbpp+`, `custom_v4_full`), troque `--benchmark` igualmente nos três braços.
+Exemplo para `PC-01` (`shard_index=0` de `num_shards=3`) e `custom_v4`, dimensionado para `--ctx-size 4096` com margem para prompt/template/handoff. Repita exatamente o mesmo trio nos outros dois workers online do inventário (`PC-03` com `--shard-index 1`, `PC-04` com `--shard-index 2`, trocando apenas `--shard-index` e `ARM_OUT=results/fathom_lan/shard{0,1,2}`). Para outro benchmark (`humaneval+`, `mbpp+`, `custom_v4_full`), troque `--benchmark` igualmente nos três braços.
 
 ```bash
 ARM_OUT=results/fathom_lan/shard0
@@ -194,7 +194,7 @@ python -m scripts.dory2_fathom \
   --seed 42 \
   --max-tokens 2048 \
   --shard-index 0 \
-  --num-shards 4
+  --num-shards 3
 
 python -m scripts.dory2_fathom \
   --benchmark custom_v4 \
@@ -209,7 +209,7 @@ python -m scripts.dory2_fathom \
   --seed 42 \
   --max-tokens 2048 \
   --shard-index 0 \
-  --num-shards 4
+  --num-shards 3
 
 python -m scripts.dory2_fathom \
   --benchmark custom_v4 \
@@ -226,7 +226,7 @@ python -m scripts.dory2_fathom \
   --plan-max-tokens 256 \
   --phase-log "$ARM_OUT/fathom_plan_k2_phases.jsonl" \
   --shard-index 0 \
-  --num-shards 4
+  --num-shards 3
 ```
 
 Para smoke LAN com teto total `N=256`, use os mesmos comandos trocando somente os orçamentos e, se desejado, adicionando `--limit`:
@@ -246,16 +246,19 @@ Para smoke LAN com teto total `N=256`, use os mesmos comandos trocando somente o
 
 ### 6. Coleta pareada e análise
 
-Depois de copiar/reunir os JSONLs de todos os shards em um diretório comum, sem alterar seu conteúdo, rode comparações separadas por candidato. Exemplo de layout:
+Depois de copiar/reunir os JSONLs de **todos os 3 shards** (`PC-01` -> `shard0`, `PC-03` -> `shard1`, `PC-04` -> `shard2`) em um diretório comum, sem alterar seu conteúdo, rode comparações separadas por candidato. Exemplo de layout completo (3 shards × 3 braços):
 
 ```text
 results/fathom_lan/all/
   baseline_k2_shard0.jsonl
   baseline_k2_shard1.jsonl
+  baseline_k2_shard2.jsonl
   fathom_k2_shard0.jsonl
   fathom_k2_shard1.jsonl
+  fathom_k2_shard2.jsonl
   fathom_plan_k2_shard0.jsonl
   fathom_plan_k2_shard1.jsonl
+  fathom_plan_k2_shard2.jsonl
 ```
 
 Como todos os braços usam o mesmo `--max-tokens N` no `EvalConfig`, os registros têm protocolo compatível e o pareamento estrito não rejeita a comparação quando a divisão interna é `N = P + fase2`.

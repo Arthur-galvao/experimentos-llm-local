@@ -44,6 +44,8 @@ def _eval_config(args: argparse.Namespace, arm: str) -> EvalConfig:
         num_shards=args.num_shards, limit=args.limit, max_retries=args.max_retries,
     )
 def _extra_meta(fcfg: FathomConfig) -> dict[str, Any]:
+    if fcfg.phases == 1:
+        return {}
     return {
         "fathom_mode": fcfg.mode,
         "plan_max_tokens": fcfg.plan_max_tokens,

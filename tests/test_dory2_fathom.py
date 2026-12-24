@@ -409,3 +409,20 @@ def test_phase_log_rejects_output_and_meta_sidecar_collisions(tmp_path: Path) ->
                 "--benchmark", "custom_v4", "--arm", "fathom_plan_k2", "--output", str(out),
                 "--phase-log", str(bad), "--max-tokens", "128", "--plan-max-tokens", "32",
             ], base_generate_fn=Recorder(), tasks=[task()])
+
+
+def test_single_phase_extra_meta_ignores_plan_knobs_and_preserves_legacy_resume(tmp_path: Path) -> None:
+    assert cli._extra_meta(FathomConfig("baseline_k2", plan_max_tokens=16, max_plan_chars=99)) == {}
+    assert cli._extra_meta(FathomConfig("fathom_k2", plan_max_tokens=64, require_anchor=True)) == {}
+    out = tmp_path / "legacy_fathom.jsonl"
+    cfg = eval_cfg(tmp_path, "fathom_k2")
+    run_eval(
+        cfg, out, tasks=[task()],
+        generate_fn=make_generate_fn(FathomConfig("fathom_k2"), base_generate_fn=Recorder()),
+    )
+    resumed = run_eval(
+        cfg, out, tasks=[task()],
+        generate_fn=make_generate_fn(FathomConfig("fathom_k2", plan_max_tokens=99), base_generate_fn=Recorder()),
+        extra_meta=cli._extra_meta(FathomConfig("fathom_k2", plan_max_tokens=99)),
+    )
+    assert resumed["resumed"] == 1 and resumed["newly_evaluated"] == 0
