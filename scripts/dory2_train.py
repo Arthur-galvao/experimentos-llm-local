@@ -18,7 +18,6 @@ import sys
 from typing import Sequence
 
 from lib.dory2_train import (
-    DEFAULT_EXCLUDE_MODULES,
     DORY2_HF_REVISION,
     DORY2_MODEL_ID,
     LORA_TARGET_PRESETS,
@@ -66,14 +65,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-modules",
         default=None,
         help="Lista separada por virgula sobrescrevendo --lora-preset.",
-    )
-    p.add_argument(
-        "--exclude-modules",
-        default=None,
-        help=(
-            "Lista separada por virgula para exclude_modules. Passe valor vazio para desativar; "
-            "necessario ao usar --target-modules porque o Automodel rejeita target+exclude juntos."
-        ),
     )
     p.add_argument(
         "--no-memory-efficient-lora",
@@ -135,11 +126,6 @@ def config_from_args(args: argparse.Namespace) -> Dory2TrainConfig:
         if args.target_modules
         else None
     )
-    exclude_modules = (
-        tuple(m.strip() for m in args.exclude_modules.split(",") if m.strip())
-        if args.exclude_modules is not None
-        else DEFAULT_EXCLUDE_MODULES
-    )
     return Dory2TrainConfig(
         data_path=args.data,
         output_dir=args.output_dir,
@@ -156,7 +142,6 @@ def config_from_args(args: argparse.Namespace) -> Dory2TrainConfig:
         lora_dropout=args.lora_dropout,
         lora_preset=args.lora_preset,
         target_modules=target_modules,
-        exclude_modules=exclude_modules,
         use_memory_efficient_lora=not args.no_memory_efficient_lora,
         use_triton_lora=args.use_triton_lora,
         lr=args.lr,

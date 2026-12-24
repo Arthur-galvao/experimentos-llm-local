@@ -198,7 +198,7 @@ class Dory2TrainConfig:
     lora_dropout: float = 0.0
     lora_preset: str = "attn_gdp_mlp"
     target_modules: tuple[str, ...] | None = None
-    exclude_modules: tuple[str, ...] = DEFAULT_EXCLUDE_MODULES
+    exclude_modules: tuple[str, ...] | None = ()
     use_memory_efficient_lora: bool = True
     use_triton_lora: bool = False
     # Optimization (Dory2 recipe: Adam betas=(0.9, 0.95), wd=0, cosine to 0)
@@ -244,25 +244,25 @@ class Dory2TrainConfig:
             )
         return LORA_TARGET_PRESETS[self.lora_preset]
 
-    def resolved_peft_modules(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Return target/exclude modules in the mutually exclusive form required by Automodel."""
+    def resolved_peft_target_modules(self) -> tuple[str, ...]:
+        """Return target_modules after validating Automodel's mutual exclusion with exclude_modules."""
         targets = self.resolved_target_modules()
-        excludes = tuple(self.exclude_modules)
+        excludes = tuple(self.exclude_modules or ())
         if not excludes:
-            return targets, ()
-        if excludes != DEFAULT_EXCLUDE_MODULES:
+            return targets
+        if not self.target_modules and excludes == DEFAULT_EXCLUDE_MODULES:
+            # Built-in presets are self-contained and already omit lm_head/embed_tokens; preserve
+            # compatibility with legacy callers that still pass DEFAULT_EXCLUDE_MODULES explicitly.
+            return targets
+        if self.target_modules and excludes == DEFAULT_EXCLUDE_MODULES:
             raise ValueError(
-                "target_modules e exclude_modules sao mutuamente exclusivos no ModuleMatcher do Automodel. "
-                "Nao combine exclude_modules personalizados com target_modules ou lora_preset."
+                "target_modules explicitos nao podem ser combinados com exclude_modules. "
+                "Use exclude_modules=() ou None com uma lista autocontida em target_modules."
             )
-        if self.target_modules:
-            raise ValueError(
-                "target_modules explicitos nao podem ser combinados com o exclude_modules padrao. "
-                "Use exclude_modules=() ou ajuste target_modules para uma lista autocontida."
-            )
-        # The built-in presets are self-contained and already omit lm_head/embed_tokens, so the
-        # built-in default exclusion tuple is redundant there and can be omitted safely.
-        return targets, ()
+        raise ValueError(
+            "target_modules e exclude_modules sao mutuamente exclusivos no ModuleMatcher do Automodel. "
+            "Nao combine exclude_modules personalizados com target_modules ou lora_preset."
+        )
 
     def validate(self) -> None:
         if self.quantization not in SUPPORTED_QUANTIZATION:
@@ -311,8 +311,7 @@ class Dory2TrainConfig:
             raise ValueError(f"dtype invalido '{self.dtype}', use 'bfloat16' ou 'float32'")
         if not self.revision or not self.revision.strip():
             raise ValueError("revision nao pode ser vazio")
-        self.resolved_peft_modules()
-        for target in self.resolved_target_modules():
+        for target in self.resolved_peft_target_modules():
             _expand_lora_target_for_estimate(target)
 
 
@@ -328,31 +327,45 @@ LORA_MIXER_PROJECTION_NAMES: tuple[str, ...] = (
     "up_proj",
     "down_proj",
 )
+LORA_LOOP_ADAPTER_TARGETS: tuple[str, ...] = (
+    "loop_conditioning.up_proj",
+    "loop_conditioning.down_proj",
+)
+LORA_ESTIMABLE_EXACT_TARGETS: frozenset[str] = frozenset(
+    LORA_MIXER_PROJECTION_NAMES
+    + tuple(f"mixer.{name}" for name in LORA_MIXER_PROJECTION_NAMES)
+    + LORA_LOOP_ADAPTER_TARGETS
+)
 
 
 def _expand_lora_target_for_estimate(target: str) -> tuple[str, ...]:
-    """Expand the wildcard forms that can be budgeted exactly for Dory2's finite projection set."""
+    """Validate and expand LoRA targets against Dory2's finite estimable projection set."""
+    if not isinstance(target, str) or not target or any(ch in target for ch in "?[]"):
+        raise ValueError(
+            f"target_modules '{target}' nao possui estimativa estatica segura para Dory2. "
+            "Use sufixos exatos conhecidos (ex.: mixer.up_proj), '*.mixer.*' ou '*_proj'."
+        )
     if target == "*.mixer.*":
         return tuple(f"mixer.{name}" for name in LORA_MIXER_PROJECTION_NAMES)
     if target == "*_proj":
         mixer_targets = tuple(f"mixer.{name}" for name in LORA_MIXER_PROJECTION_NAMES)
         return mixer_targets + ("up_proj", "down_proj")
     if "*" not in target:
-        return (target,)
+        if target in LORA_ESTIMABLE_EXACT_TARGETS:
+            return (target,)
+        raise ValueError(
+            f"target_modules '{target}' nao e um alvo estimavel conhecido para Dory2. "
+            "Use sufixos exatos conhecidos (ex.: mixer.up_proj, loop_conditioning.up_proj), '*.mixer.*' ou '*_proj'."
+        )
     if target.count("*") == 1 and target.startswith("*"):
         candidate = target[1:]
         if candidate.startswith("."):
             candidate = candidate[1:]
-        candidate_is_mixer = (
-            candidate.startswith("mixer.") and candidate.removeprefix("mixer.") in LORA_MIXER_PROJECTION_NAMES
-        )
-        candidate_is_plain = candidate in LORA_MIXER_PROJECTION_NAMES
-        candidate_is_loop_adapter = candidate in {"loop_conditioning.up_proj", "loop_conditioning.down_proj"}
-        if candidate_is_mixer or candidate_is_plain or candidate_is_loop_adapter:
+        if candidate in LORA_ESTIMABLE_EXACT_TARGETS:
             return (candidate,)
     raise ValueError(
         f"target_modules wildcard '{target}' nao possui estimativa estatica segura para Dory2. "
-        "Use sufixos exatos como mixer.up_proj, '*.mixer.*' ou '*_proj'."
+        "Use sufixos exatos conhecidos (ex.: mixer.up_proj), '*.mixer.*' ou '*_proj'."
     )
 
 
@@ -918,7 +931,7 @@ def build_nemo_automodel_recipe_template(cfg: Dory2TrainConfig) -> dict[str, Any
     else:
         model_section["n_recurrent_loops"] = cfg.num_loops
 
-    target_modules, exclude_modules = cfg.resolved_peft_modules()
+    target_modules = cfg.resolved_peft_target_modules()
     peft_section: dict[str, Any] = {
         "_target_": "nemo_automodel.components._peft.lora.PeftConfig",
         "target_modules": list(target_modules),
@@ -928,8 +941,6 @@ def build_nemo_automodel_recipe_template(cfg: Dory2TrainConfig) -> dict[str, Any
         "use_memory_efficient_lora": cfg.use_memory_efficient_lora,
         "use_triton": cfg.use_triton_lora,
     }
-    if exclude_modules:
-        peft_section["exclude_modules"] = list(exclude_modules)
 
     return {
         "template_status": "REFERENCE_ONLY_ADD_DATASET_AND_DATALOADER_BEFORE_AUTOMODEL_CLI",
@@ -1238,18 +1249,15 @@ def load_real_dory2_model_and_tokenizer(
         model.config.n_recurrent_loops = cfg.num_loops
         model.config.use_cache = False
 
-    target_modules, exclude_modules = cfg.resolved_peft_modules()
-    peft_kwargs: dict[str, Any] = {
-        "target_modules": list(target_modules),
-        "dim": cfg.lora_r,
-        "alpha": cfg.lora_alpha,
-        "dropout": cfg.lora_dropout,
-        "use_memory_efficient_lora": cfg.use_memory_efficient_lora,
-        "use_triton": cfg.use_triton_lora,
-    }
-    if exclude_modules:
-        peft_kwargs["exclude_modules"] = list(exclude_modules)
-    peft_cfg = PeftConfig(**peft_kwargs)
+    target_modules = cfg.resolved_peft_target_modules()
+    peft_cfg = PeftConfig(
+        target_modules=list(target_modules),
+        dim=cfg.lora_r,
+        alpha=cfg.lora_alpha,
+        dropout=cfg.lora_dropout,
+        use_memory_efficient_lora=cfg.use_memory_efficient_lora,
+        use_triton=cfg.use_triton_lora,
+    )
     matched = apply_lora_to_linear_modules(model, peft_cfg)
     if matched == 0:
         raise RuntimeError(
