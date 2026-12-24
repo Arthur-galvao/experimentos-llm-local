@@ -499,6 +499,22 @@ def test_generate_length_without_reasoning_or_tags_is_truncated_draft(fake_serve
     assert res["reasoning"] == "draft reasoning stopped at the token budget"
 
 
+def test_generate_final_continuation_length_keeps_final_content(fake_server: FakeDoryServer) -> None:
+    fake_server.mode = "implicit_length_no_tags"
+    res = generate(
+        "p",
+        base_url=fake_server.base_url,
+        model="dory",
+        max_tokens=32,
+        seed=1,
+        extra_body={"add_generation_prompt": False, "continue_final_message": "content"},
+    )
+    assert res["finish_reason"] == "length"
+    assert res["content"] == "draft reasoning stopped at the token budget"
+    assert res["reasoning"] == ""
+    assert res["empty"] is False
+
+
 def test_generate_multiple_close_uses_final_close_and_preserves_fenced_literal(
     fake_server: FakeDoryServer,
 ) -> None:

@@ -261,9 +261,15 @@ def generate(
         raw_content,
         reasoning_field=reasoning_field,
     )
+    final_continuation = bool(
+        extra_body
+        and extra_body.get("add_generation_prompt") is False
+        and extra_body.get("continue_final_message") == "content"
+    )
     if (
         thinking
         and finish_reason == "length"
+        and not final_continuation
         and not reasoning
         and content
         and "<think>" not in raw_content
