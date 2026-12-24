@@ -111,6 +111,41 @@ def test_chat_formatting_and_assistant_only_mask() -> None:
     assert enc_stats["skipped_zero_supervised"] == 1
 
 
+def test_truncated_think_is_discarded_not_partially_supervised() -> None:
+    tok = SimpleHashTokenizer()
+    rec = SFTTrainingRecord(
+        "trunc-think",
+        "Solve 17 * 23.",
+        "<think>\n17*20=340, 17*3=51, total 391.\n</think>391",
+    )
+    full = encode_sft_example(rec, tok, max_seq_len=512)
+    assert full.truncated is False
+    assert tok.eos_token_id in full.labels[full.prompt_tokens :]
+
+    # Mantém tokens do assistente, mas corta antes de </think>, resposta e terminador.
+    partial_limit = full.prompt_tokens + 2
+    partial = encode_sft_example(rec, tok, max_seq_len=partial_limit)
+    assert partial.truncated is True
+    assert partial.supervised_tokens > 0
+    assert tok.eos_token_id not in partial.labels[partial.prompt_tokens :]
+
+    kept, stats = encode_dataset([rec], tok, max_seq_len=partial_limit)
+    assert kept == []
+    assert stats["input_records"] == 1
+    assert stats["encoded"] == 0
+    assert stats["truncated"] == 1
+    assert stats["skipped_truncated_incomplete"] == 1
+    assert stats["skipped_zero_supervised"] == 0
+    assert stats["discarded_total"] == 1
+
+    complete_limit = len(full.input_ids)
+    kept_complete, complete_stats = encode_dataset([rec], tok, max_seq_len=complete_limit)
+    assert len(kept_complete) == 1
+    assert complete_stats["discarded_total"] == 0
+    assert complete_stats["kept_truncated"] == 0
+    assert tok.eos_token_id in kept_complete[0].labels[kept_complete[0].prompt_tokens :]
+
+
 def test_collate_microbatch_pads_ids_mask_and_labels() -> None:
     tok = SimpleHashTokenizer()
     e1 = encode_sft_example(SFTTrainingRecord("a", "short", "<think>x</think>1"), tok, max_seq_len=128)
@@ -402,6 +437,29 @@ def test_resume_continues_data_cursor_and_respects_max_steps(tmp_path: Path) -> 
     assert s3["training"]["end_step"] == 4
     assert s3["training"]["steps_executed"] == 0
     assert s3["training"]["seen_task_ids"] == []
+
+
+def test_run_training_fails_loudly_when_entire_train_split_is_discarded(tmp_path: Path) -> None:
+    tok = SimpleHashTokenizer()
+    rec = SFTTrainingRecord(
+        "only-row",
+        "pergunta com alguns tokens",
+        "<think>raciocínio longo que não cabe</think>resposta",
+    )
+    full = encode_sft_example(rec, tok, max_seq_len=512)
+    data_path = _write_jsonl(
+        tmp_path / "train.jsonl",
+        [{"task_id": rec.task_id, "prompt": rec.prompt, "completion": rec.completion}],
+    )
+    cfg = Dory2TrainConfig(
+        data_path=str(data_path),
+        output_dir=str(tmp_path / "out"),
+        val_ratio=0.0,
+        max_seq_len=full.prompt_tokens + 2,
+        dry_run=True,
+    )
+    with pytest.raises(ValueError, match="truncated_incomplete=1"):
+        run_training(cfg)
 
 
 def test_lora_targets_use_mixer_suffixes_and_official_layer_counts() -> None:

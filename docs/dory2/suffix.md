@@ -19,7 +19,7 @@ hidden[..., :-1, :] contra labels[..., 1:]
 ignore_index=-100
 ```
 
-Labels de prompt e padding permanecem ignorados; apenas tokens assistant são supervisionados.
+Labels de prompt e padding permanecem ignorados; apenas tokens assistant são supervisionados. A supervisão é tudo-ou-nada por exemplo: se `max_seq_len` cortar qualquer parte do completion, a amostra é descartada em vez de treinar um `<think>` aberto sem `</think>`, resposta ou `<|im_end|>`/EOS. Os contadores `skipped_truncated_incomplete`, `skipped_zero_supervised`, `skipped_missing_terminator` e `discarded_total` aparecem no resumo; um dataset/split totalmente descartado falha explicitamente.
 
 ## Backend GDP/FLA
 
@@ -57,7 +57,7 @@ A Fase B nunca começa antes da descarga da Fase A. Essa ordem é implementada p
 3. LoRA é aplicada apenas a projeções lineares dentro de `mixer.*` em `layers[38:52]`. `loop_conditioning.up_proj/down_proj`, `lm_head`, `norm_f` e todos os pesos base permanecem congelados.
 4. Os parâmetros `lora_A`/`lora_B` são FP32 para evitar estagnação de AdamW por ULP de BF16; o delta é convertido de volta ao dtype da ativação no forward.
 5. `checkpoint_group_size` controla checkpointing por grupo no sufixo.
-6. A cross-entropy é calculada em chunks FP32 por uma `torch.autograd.Function`, sem manter backward de logits `[B,T,V]` completo.
+6. A cross-entropy é calculada em chunks FP32 por uma `torch.autograd.Function`, sem manter backward de logits `[B,T,V]` completo. Forward e backward liberam explicitamente cada bloco antes de materializar o próximo; o backward recomputa logits por chunk e usa workspaces `[chunk, hidden]` reutilizados por fatia do vocabulário.
 7. Entradas de cache são carregadas do SSD sob demanda por microbatch, evitando manter todo o cache na RAM.
 
 ## Alvos de hardware
@@ -76,7 +76,7 @@ python -m scripts.dory2_suffix --data train.jsonl --hardware-profile rtx4060-32g
 
 Sem `--execute`, a CLI é sempre dry-run: valida dados/configuração, calcula identidade/preflight e não baixa pesos, não acessa LAN e não executa treino.
 
-O preflight estima Fase A, Fase B, pesos, LoRA/otimizador, entradas de checkpoint, recomputação, chunk de CE e cache. As estimativas de ativação são um orçamento estático conservador de planejamento, não uma prova de ausência de OOM: kernels CUDA/Triton, fragmentação e workspaces do driver só aparecem na medição real. A execução real registra RSS máximo do processo e `torch.cuda.max_memory_allocated()` por fase em `metrics.jsonl`.
+O preflight estima Fase A, Fase B, pesos, LoRA/otimizador, entradas de checkpoint, recomputação, chunk de CE e cache. O breakdown `ce_chunk_memory_breakdown_gib` contabiliza explicitamente duas matrizes FP32 `[chunk, vocab]` (`logits` + softmax/log-softmax), a conversão FP32 da fatia do `lm_head`, workspaces `[chunk, hidden]`, os hidden supervisionados retidos para recomputação e as cópias de gradiente em dtype de ativação. Como os lifetimes foram corrigidos, não há uma terceira matriz `probs` do chunk anterior viva durante o softmax seguinte; em `chunk=3328`, cada matriz `[chunk, vocab]` FP32 tem 1,625 GiB e o par logits+probs tem 3,25 GiB antes dos workspaces menores. As estimativas de ativação são um orçamento estático conservador de planejamento, não uma prova de ausência de OOM: kernels CUDA/Triton, fragmentação e workspaces do driver só aparecem na medição real. A execução real registra RSS máximo do processo e `torch.cuda.max_memory_allocated()` por fase em `metrics.jsonl`.
 
 ## Execução real na LAN
 
@@ -189,7 +189,7 @@ A implementação usa autograd customizado por chunk e recomputa logits no backw
 - **Limite de RAM padrão no WSL2 (50% da RAM do Windows):** por padrão, o WSL2 expõe apenas ~50% da RAM física do host (~12 GiB em PCs de 24 GB como RTX 5060 Ti e ~16 GiB em PCs de 32 GB como RTX 4060). Como `phase_a`/`all` exigem ~15,8 GiB de RAM efetiva (incluindo pico de carregamento de shard `safetensors`), o preflight em `--execute` respeita a RAM efetivamente visível em `/proc/meminfo` e bloqueará execuções subdimensionadas. Ajuste `%UserProfile%\.wslconfig` antes de rodar `--execute` no WSL2 (ex.: `memory=18GB`–`20GB` em PCs de 24 GB RAM; `memory=24GB`–`28GB` em PCs de 32 GB RAM).
 - O caminho Torch real é implementação estática revisada contra o upstream, mas não foi validado nesta sessão com GPU, pesos reais ou dependências CUDA.
 - A compatibilidade confirmada estaticamente é a interface upstream (`gated_delta_product="fla"`, `fla-core >= 0.5.2`, CUDA/BF16). Suporte operacional específico de Triton/FLA às arquiteturas RTX 4060 e RTX 5060 Ti só pode ser comprovado no primeiro run real.
-- Os doubles offline NumPy cobrem o contrato matemático de separação prefixo/sufixo, shift causal, padding, CE chunked e gradientes LoRA em modelo minúsculo; eles não substituem validação no hardware final.
+- Os doubles offline NumPy cobrem o contrato matemático de separação prefixo/sufixo, shift causal, padding, CE chunked e gradientes LoRA em modelo minúsculo; quando `torch` está instalado, os testes CPU também comparam diretamente loss e gradientes da CE chunked e de `suffix_logprobs_interface` contra `torch.nn.functional.cross_entropy`/`log_softmax` com máscara e múltiplos tamanhos de chunk. Eles não substituem validação no hardware final.
 - A construção upstream ainda instancia temporariamente a arquitetura completa em CPU antes do descarte do prefixo. A Fase B isolada evita carregar os pesos do prefixo dos shards, mas o RSS de pico inicial pode refletir essa instanciação.
 - Em modo `all`, o carregamento completo em CPU continua necessário para a Fase A; o prefixo só é liberado depois do cache e da transição.
 - O cache em SSD pode ser grande: aproximadamente `hidden_size * bytes_por_valor * max_seq_len` por exemplo no pior caso, fora labels/máscaras e overhead de arquivos.

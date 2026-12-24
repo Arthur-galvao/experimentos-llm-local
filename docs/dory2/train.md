@@ -29,6 +29,7 @@ JSONL padrão, um objeto por linha:
 
 - `completion` é texto bruto do assistente no formato canônico `<think>...</think>` (sem reabrir `<think>` e sem quebra extra entre `</think>` e a resposta).
 - Todos os tokens de sistema, usuário e `<|im_start|>assistant\n` recebem `label = -100`.
+- Somente sequências assistant **completas** entram no treino: o exemplo precisa caber em `--max-seq-len` até `<|im_end|>`/EOS. Exemplos cortados no meio de `<think>`, sem resposta ou sem terminador são descartados, nunca parcialmente supervisionados; o resumo reporta `skipped_truncated_incomplete`, `skipped_zero_supervised`, `skipped_missing_terminator` e `discarded_total`. Se todo o split de treino for descartado, a execução falha explicitamente com esse breakdown.
 - Micro-batches (`--micro-batch-size`) aplicam right-padding (`pad_token_id`, `attention_mask=0`, `labels=-100`).
 - Grupos parciais no final da época são executados com escala `1 / len(grupo)` (sem descarte).
 - `--resume` restaura `(step, epoch, next_group_idx)` e continua no próximo dado não visto da permutação determinística da época, respeitando `--max-steps`.
@@ -71,5 +72,5 @@ python -m scripts.dory2_train \
 
 ## 5. O que foi testado em CPU vs. o que permanece pendente de GPU
 
-- **Testado em CPU (`pytest tests/test_dory2_train.py`):** schema JSONL, `<think>...</think>`, máscara assistant-only, `collate_microbatch` com padding, execução do último grupo parcial, continuidade de cursor em `--resume` e limite `--max-steps`, extração de `loss` e fallback por `logits`, repasse de `num_loops` e `revision`, verificação de base congelada e salvamento exclusivo de `lora_*`, rejeição de `--quantization 4bit` e preflight de VRAM na inicialização (< 8.67 GiB recusado).
+- **Testado em CPU (`pytest tests/test_dory2_train.py`):** schema JSONL, `<think>...</think>`, máscara assistant-only, descarte de `<think>`/completion truncado sem supervisão parcial e falha explícita quando todo o treino é descartado, `collate_microbatch` com padding, execução do último grupo parcial, continuidade de cursor em `--resume` e limite `--max-steps`, extração de `loss` e fallback por `logits`, repasse de `num_loops` e `revision`, verificação de base congelada e salvamento exclusivo de `lora_*`, rejeição de `--quantization 4bit` e preflight de VRAM na inicialização (< 8.67 GiB recusado).
 - **Não testado (exige GPU CUDA >= 16 GB + Python >= 3.11 + `nemo-automodel`):** download/carga real dos pesos BF16, kernels `fla` e convergência/pico real de VRAM em hardware.

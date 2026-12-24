@@ -758,6 +758,37 @@ class SimpleHashTokenizer:
         return ids
 
 
+def supervised_terminator_token_ids(tokenizer: TokenizerLike) -> set[int]:
+    """IDs that close an assistant turn (`<|im_end|>` and/or EOS) for supervision validation."""
+    ids: set[int] = set()
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is not None:
+        ids.add(int(eos_id))
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        try:
+            im_end_id = convert(IM_END)
+        except Exception:
+            im_end_id = None
+        if isinstance(im_end_id, int) and im_end_id >= 0:
+            ids.add(im_end_id)
+    else:
+        encoded_end = tokenizer.encode(IM_END, add_special_tokens=False)
+        if len(encoded_end) == 1:
+            ids.add(int(encoded_end[0]))
+    return ids
+
+
+def encoding_discard_message(summary: dict[str, Any]) -> str:
+    """Compact discard breakdown used when a dataset/split is fully filtered out."""
+    return (
+        "descartes: "
+        f"zero_supervision={summary.get('skipped_zero_supervised', 0)}, "
+        f"truncated_incomplete={summary.get('skipped_truncated_incomplete', 0)}, "
+        f"missing_terminator={summary.get('skipped_missing_terminator', 0)}"
+    )
+
+
 def encode_dataset(
     records: Iterable[SFTTrainingRecord],
     tokenizer: TokenizerLike,
@@ -766,14 +797,24 @@ def encode_dataset(
     system_prompt: str = "",
     normalize_missing_think: bool = False,
 ) -> tuple[list[EncodedSFTExample], dict[str, Any]]:
-    """Encode records and drop any sample whose assistant tokens were fully truncated."""
+    """Encode records, keeping only complete assistant sequences terminated by EOS/`<|im_end|>`.
+
+    A sample that exceeds `max_seq_len` is discarded rather than trained partially: keeping a
+    prefix of the completion can supervise an open `<think>` without `</think>`, an answer or
+    a turn terminator. Discard counters are deliberately disjoint and sum to `discarded_total`.
+    """
     examples: list[EncodedSFTExample] = []
+    input_count = 0
     skipped_zero_supervised = 0
+    skipped_truncated_incomplete = 0
+    skipped_missing_terminator = 0
     truncated_count = 0
     total_prompt_tokens = 0
     total_supervised_tokens = 0
+    terminator_ids = supervised_terminator_token_ids(tokenizer)
 
     for rec in records:
+        input_count += 1
         ex = encode_sft_example(
             rec,
             tokenizer,
@@ -781,19 +822,33 @@ def encode_dataset(
             system_prompt=system_prompt,
             normalize_missing_think=normalize_missing_think,
         )
+        if ex.truncated:
+            truncated_count += 1
         if ex.supervised_tokens == 0:
             skipped_zero_supervised += 1
             continue
         if ex.truncated:
-            truncated_count += 1
+            skipped_truncated_incomplete += 1
+            continue
+        supervised = [tok for tok in ex.labels if tok != IGNORE_INDEX]
+        if not terminator_ids or not any(tok in terminator_ids for tok in supervised):
+            skipped_missing_terminator += 1
+            continue
         total_prompt_tokens += ex.prompt_tokens
         total_supervised_tokens += ex.supervised_tokens
         examples.append(ex)
 
+    discarded_total = skipped_zero_supervised + skipped_truncated_incomplete + skipped_missing_terminator
     summary = {
+        "input_records": input_count,
         "encoded": len(examples),
+        "discarded_total": discarded_total,
         "skipped_zero_supervised": skipped_zero_supervised,
+        "skipped_truncated_incomplete": skipped_truncated_incomplete,
+        "skipped_missing_terminator": skipped_missing_terminator,
+        # Diagnostic count of over-length inputs. They are never kept partially supervised.
         "truncated": truncated_count,
+        "kept_truncated": 0,
         "total_prompt_tokens": total_prompt_tokens,
         "total_supervised_tokens": total_supervised_tokens,
         "mean_seq_len": (
@@ -1735,7 +1790,11 @@ def run_training(
             normalize_missing_think=cfg.normalize_missing_think,
         )
         if not train_examples:
-            raise ValueError("Nenhum exemplo de treino restou apos tokenizacao/truncamento (supervised_tokens == 0)")
+            raise ValueError(
+                "Nenhum exemplo de treino restou apos tokenizacao/filtragem de sequencias incompletas ("
+                + encoding_discard_message(train_enc_stats)
+                + ")"
+            )
         loop_result = _run_dry_run_via_unified_loop(cfg, train_examples, val_examples, resume_ckpt)
     else:
         import torch
@@ -1757,7 +1816,11 @@ def run_training(
             normalize_missing_think=cfg.normalize_missing_think,
         )
         if not train_examples:
-            raise ValueError("Nenhum exemplo de treino restou apos tokenizacao/truncamento (supervised_tokens == 0)")
+            raise ValueError(
+                "Nenhum exemplo de treino restou apos tokenizacao/filtragem de sequencias incompletas ("
+                + encoding_discard_message(train_enc_stats)
+                + ")"
+            )
         loop_result = _run_real_gpu_via_unified_loop(
             cfg, model, real_tok, train_examples, val_examples, resume_ckpt
         )
