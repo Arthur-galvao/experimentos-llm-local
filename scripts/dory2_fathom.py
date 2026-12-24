@@ -81,6 +81,10 @@ def demo_generate(prompt: str, **kw: Any) -> dict[str, Any]:
     completion = 34 if compressed else 118
     return _response(f"```python\n{code}```", reasoning, prompt, system, completion)
 def run_demo(args: argparse.Namespace, *, base_generate_fn: Any = None) -> dict[str, Any]:
+    if args.plan_max_tokens >= args.max_tokens:
+        raise SystemExit(
+            f"plan_max_tokens ({args.plan_max_tokens}) deve ser menor que max_tokens ({args.max_tokens}) no modo de 2 fases"
+        )
     parent = Path(args.output) if args.output else None
     if parent:
         parent.mkdir(parents=True, exist_ok=True)
@@ -113,6 +117,10 @@ def main(argv: Sequence[str] | None = None, *, base_generate_fn: Any = None, tas
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
     fcfg = FathomConfig(arm=args.arm, plan_max_tokens=args.plan_max_tokens)
+    if fcfg.phases == 2 and fcfg.plan_max_tokens >= args.max_tokens:
+        raise SystemExit(
+            f"plan_max_tokens ({fcfg.plan_max_tokens}) deve ser menor que max_tokens ({args.max_tokens}) no modo de 2 fases"
+        )
     phase_log: list[dict[str, Any]] = []
     gen = make_generate_fn(fcfg, base_generate_fn=base_generate_fn, phase_log=phase_log,
                            phase_log_path=Path(args.phase_log) if args.phase_log else None)

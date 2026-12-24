@@ -238,7 +238,11 @@ def load_jsonl_samples(
             if not line.strip():
                 continue
             rec = json.loads(line)
-            text, _ = split_completion(str(rec["completion"])) if "completion" in rec else (str(rec.get("think") or rec.get("cot") or rec.get("reasoning") or ""), "")
+            raw_comp = rec.get("completion")
+            if isinstance(raw_comp, str) and raw_comp.strip():
+                text, _ = split_completion(raw_comp)
+            else:
+                text = str(rec.get("think") or rec.get("cot") or rec.get("reasoning") or "")
             try:
                 vec = embed_think_text(text, dim, seed + line_no)
             except ValueError as exc:
