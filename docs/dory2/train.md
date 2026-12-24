@@ -10,12 +10,12 @@ Pipeline de SFT com LoRA para **`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`** 
 - **Revisão fixada:** `revision` é passado explicitamente tanto para `AutoTokenizer.from_pretrained` quanto para `NeMoAutoModelForCausalLM.from_pretrained`.
 - **4-bit não suportado:** confirmado em `nemo_automodel/_transformers/model_init.py` — passar `BitsAndBytesConfig` desativa o loader customizado de `Dory2ForCausalLM` e cai no HF `AutoModel`, que falha. `--quantization 4bit` é rejeitado explicitamente.
 
-## 2. Limites reais de 8 GB VRAM (RTX 4060 / 5060 Ti 8GB + 32 GB RAM)
+## 2. Limites reais de 8 GB VRAM (RTX 4060 8GB/32GB RAM; RTX 5060 Ti 8GB/24GB RAM)
 
 - Os pesos BF16 em `model.safetensors.index.json` somam **7.67 GiB** (8,232,405,632 bytes) sozinhos.
 - No carregamento single-GPU (`NeMoAutoModelForCausalLM.from_pretrained`), o modelo inteiro é materializado em `cuda:0` na inicialização — **não cabe em 1 GPU de 8 GB VRAM** (~7.3–7.5 GiB utilizáveis). Por isso `load_real_dory2_model_and_tokenizer` executa preflight de VRAM e recusa iniciar antes do OOM.
 - **Experimento pendente (não implementado nem prometido):** offload por bloco/CPU em 8 GB VRAM exigiria inicializar `torch.distributed` + `DeviceMesh` + `meta` init + FSDP2 `CPUOffloadPolicy` *antes* da carga dos pesos. Esse caminho não está implementado aqui.
-- **Caminho viável para treino real:** GPU com **>= 16 GB VRAM** (ex.: RTX 5060 Ti **16 GB**, L4 24 GB, A100) ou FSDP2 multi-GPU. Mesmo em 16 GB, o consumo real depende de `max_seq_len`, `num_loops` e `checkpoint_group_size` e ainda não foi medido em GPU neste ambiente.
+- **Caminho viável para treino real sem novos patches:** GPU com **>= 16 GB VRAM** (ex.: RTX 5060 Ti **16 GB**, L4 24 GB, A100) ou FSDP2 multi-GPU. Mesmo em 16 GB, o consumo real depende de `max_seq_len`, `num_loops` e `checkpoint_group_size` e ainda não foi medido em GPU neste ambiente. As rotas QLoRA NF4, CE chunked e CPU offload para 8 GB estão classificadas como dependentes de patch na revisão estática [8gb-training.md](8gb-training.md), não implementadas neste CLI.
 
 ## 3. Formato de entrada (`--data`) e máscara assistant-only
 

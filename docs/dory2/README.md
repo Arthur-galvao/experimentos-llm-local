@@ -1,14 +1,14 @@
 # Dory 2.0 — Índice Operacional (Lan House)
 
-Índice operacional do pipeline **NVIDIA-Nemotron-Labs-Dory2.0-4B** (`Dory2ForCausalLM`, híbrido Gated DeltaProduct + atenção, 52 camadas: 14 entrada + 24 recorrentes em `K=1..4` + 14 saída) para execução local em PCs de lan house (**32 GB RAM + 8 GB VRAM**, RTX 4060 / 5060 Ti).
+Índice operacional do pipeline **NVIDIA-Nemotron-Labs-Dory2.0-4B** (`Dory2ForCausalLM`, híbrido Gated DeltaProduct + atenção, 52 camadas: 14 entrada + 24 recorrentes em `K=1..4` + 14 saída) para execução local em PCs de lan house com **8 GB VRAM**: RTX 4060 (**32 GB RAM**, `sm_89`) e RTX 5060 Ti (**24 GB RAM**, `sm_120`).
 
 ---
 
-## 1. Limites de hardware (8 GB VRAM + 32 GB RAM)
+## 1. Limites de hardware (8 GB VRAM; 24–32 GB RAM)
 
 - **Inferência (`llama.cpp` CUDA, padrão em 8 GB VRAM):** o GGUF BF16 ocupa ~8 GB; `-ngl 999` estoura 8 GB VRAM. Usar offload parcial (`--ngl 24..28`), contexto moderado (`--ctx-size 4096`) e `--kv-mode last_loop` em `K>=3` para manter o KV cache no tamanho de 1 loop.
 - **Inferência (`vLLM` Dory2):** pesos BF16 (~7,67 GiB) tendem a OOM em 8 GB VRAM; em Blackwell (RTX 5060 Ti) testar variante `NVFP4` (~3,5 GB). `num_loops` por requisição (`vllm_xargs`) é exclusivo do vLLM.
-- **Treino SFT LoRA (NeMo AutoModel):** Dory 2.0 não usa `AutoModel` do HF nem nGPT legado. **QLoRA 4-bit BitsAndBytes não é suportado** (desativa o loader customizado do Dory2 e falha). Em 8 GB VRAM + 32 GB RAM, usar `--cpu-offload` (FSDP2 `CPUOffloadPolicy`) ou multi-GPU FSDP2; em GPU de 16 GB VRAM (ex.: 5060 Ti 16 GB), roda direto em 1 GPU.
+- **Treino SFT LoRA (NeMo AutoModel):** Dory 2.0 não usa `AutoModel` do HF nem nGPT legado. **QLoRA 4-bit BitsAndBytes não é suportado hoje** (desativa o loader customizado do Dory2 e falha). Em 8 GB VRAM, não existe `--cpu-offload` implementado no CLI local: a rota FSDP2 `CPUOffloadPolicy` é upstream, mas depende de patch de integração; ver a matriz estática em [8gb.md](8gb.md) e [8gb-training.md](8gb-training.md). Em GPU de 16 GB VRAM (ex.: 5060 Ti 16 GB), a rota BF16 direta é mais simples.
 - **Protocolo:** nunca misturar gates dev censurados (cap baixo) com gates OOD oficiais, nem comparar execuções com `temperature`/`top_p`/`seed` diferentes (padrão oficial Dory 2.0: `temperature=1.0`, `top_p=0.95`, `seed=42`).
 
 ---
@@ -52,7 +52,7 @@
      --baseline k1 --candidate k2 \
      results/dory2_matrix/k1-*.jsonl results/dory2_matrix/k2-*.jsonl
    ```
-6. **Curadoria do JSONL de treino e dry-run SFT LoRA (CPU, sem baixar pesos)** ([data.md](data.md), [train.md](train.md))
+6. **Curadoria do JSONL de treino, dry-run SFT LoRA (CPU, sem baixar pesos) e matriz 8 GB** ([data.md](data.md), [train.md](train.md), [8gb.md](8gb.md))
    ```bash
    python -m scripts.dory2_data --help
    python -m scripts.dory2_train \
@@ -73,7 +73,8 @@
 | `lcb` | [lcb.md](lcb.md) | `python -m scripts.dory2_lcb` | Avaliação LiveCodeBench v6 / quick |
 | `rollout` | [rollout.md](rollout.md) | `python -m scripts.dory2_rollout` | Coleta de rollouts verificados em TACO |
 | `data` | [data.md](data.md) | `python -m scripts.dory2_data` | Filtragem, deduplicação e montagem do JSONL de treino (`<think>`) |
-| `train` | [train.md](train.md) | `python -m scripts.dory2_train` | SFT LoRA via NeMo AutoModel (`--dry-run`, `--cpu-offload`) |
+| `train` | [train.md](train.md) | `python -m scripts.dory2_train` | SFT LoRA via NeMo AutoModel (`--dry-run`) |
+| `8gb` | [8gb.md](8gb.md) / [8gb-training.md](8gb-training.md) | — | Matriz treino/RL/pós-treino para 8 GB VRAM, com fontes e limites |
 | `report` | [report.md](report.md) | `python -m scripts.dory2_report` | Bootstrap pareado, McNemar e curva acerto × tokens (Pareto) |
 | `router` | [router.md](router.md) | `python -m scripts.dory2_router` | Roteamento de loops / orçamento por tarefa |
 

@@ -1,6 +1,6 @@
 # Dory2.0 — Coleta de Rollouts sobre TACO Local (`dory2_rollout`)
 
-Módulo para coletar rollouts de treino verificados em sandbox sobre problemas TACO locais, pronto para distribuição por shards nos PCs da lan house (ex.: 32 GB RAM / 8 GB VRAM, RTX 4060 ou 5060 Ti).
+Módulo para coletar rollouts de treino verificados em sandbox sobre problemas TACO locais, pronto para distribuição por shards nos PCs da lan house com 8 GB VRAM (RTX 4060 com 32 GB RAM ou RTX 5060 Ti com 24 GB RAM).
 
 ## Arquitetura e Referência Oficial
 

@@ -14,10 +14,10 @@ Consulte todos os pins em JSON com `python -m scripts.dory2_serve --action pins`
 | `llama.cpp` CUDA | `https://github.com/shan18/llama.cpp.git` (`nemotron-academia`, PR `#32766`) | `c7a2009584dce855eb7dece379010e89f1ceb521` (`HF_UI_VERSION=b12110`) |
 | `vLLM` Dory2 | `https://github.com/fladhak/vllm.git` (`dory2-rebase-20261103`, PR `#69214`) | `ff70447f1857821d232112f52091037130156fb5` (wheel `0b5a44fe08c86883a71223ec2920865ca5c1a227`) |
 
-## Perfil 8 GB VRAM + 32 GB RAM (RTX 4060 / 5060 Ti)
+## Perfil 8 GB VRAM + 24–32 GB RAM (RTX 4060 / 5060 Ti)
 
 - **Arquitetura**: `Dory2ForCausalLM` (`model_type="dory2"`), 52 camadas (14 entrada + 24 recorrentes + 14 saída), `K=1..4`, contexto validado até 256K.
-- **llama.cpp CUDA (recomendado para 8 GB VRAM)**: o GGUF BF16 tem ~8 GB, portanto `-ngl 999` estoura 8 GB de VRAM. O padrão do CLI usa offload parcial configurável (`--ngl 28`) e contexto reduzido (`--ctx-size 4096`), mantendo o restante nos 32 GB de RAM. Para `K=3` ou `K=4`, prefira `--kv-mode last_loop` para manter o KV cache no tamanho de 1 loop.
+- **llama.cpp CUDA (recomendado para 8 GB VRAM)**: o GGUF BF16 tem ~8 GB, portanto `-ngl 999` estoura 8 GB de VRAM. O padrão do CLI usa offload parcial configurável (`--ngl 28`) e contexto reduzido (`--ctx-size 4096`), mantendo o restante na RAM host (32 GB na RTX 4060; 24 GB na RTX 5060 Ti). Para `K=3` ou `K=4`, prefira `--kv-mode last_loop` para manter o KV cache no tamanho de 1 loop.
 - **vLLM Dory2**: suporta `K=1..4`, `per_loop`/`last_loop` e self-speculative decoding (`--loop-draft`). Em GPUs de 8 GB, o checkpoint BF16 (~8 GB só de pesos) tende a dar OOM no vLLM; em Blackwell (ex.: RTX 5060 Ti) é possível testar `--model-variant nvfp4` (~3,5 GB).
 
 ## Exemplos de uso
