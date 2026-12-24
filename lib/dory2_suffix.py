@@ -1364,12 +1364,10 @@ def run_real_suffix_pipeline(cfg: Dory2SuffixConfig, *, mode: str = "all") -> di
             tmp_manifest.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
             tmp_manifest.replace(root / "manifest.json")
             for old in root.iterdir():
-                if old.name in {run_subdir, "manifest.json"}:
+                if old.name == run_subdir:
                     continue
                 if old.is_dir() and old.name.startswith("entries_"):
                     shutil.rmtree(old, ignore_errors=True)
-                elif old.is_file() and old.suffix == ".pt":
-                    old.unlink(missing_ok=True)
         memory["phase_a"] = probe.result()
         return {"examples": len(examples), "cache_dir": str(root)}
 
