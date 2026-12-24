@@ -209,6 +209,23 @@ def test_matrix_print_only_allows_planned_gguf_path_before_download(tmp_path, ca
         matrix.main(["--gguf", str(missing), "--output", str(tmp_path / "run"), "--run"])
 
 
+def test_matrix_preview_uses_unknown_git_sha_without_repository(tmp_path, capsys, monkeypatch):
+    weights = tmp_path / "model.gguf"
+    weights.write_bytes(b"model")
+
+    def missing_git(*args, **kwargs):
+        raise matrix.subprocess.CalledProcessError(128, args[0] if args else ["git"])
+
+    monkeypatch.setattr(matrix.subprocess, "check_output", missing_git)
+    matrix.main(["--gguf", str(weights), "--arms", "k2", "--output", str(tmp_path / "preview")])
+    captured = capsys.readouterr()
+    assert "--git-sha unknown" in captured.out
+    assert "scripts.dory2_eval" in captured.out
+
+    with pytest.raises(matrix.subprocess.CalledProcessError):
+        matrix.main(["--gguf", str(weights), "--output", str(tmp_path / "run"), "--run"])
+
+
 def test_matrix_rejects_invalid_kv_cache_type(tmp_path):
     weights = tmp_path / "model.gguf"
     weights.write_bytes(b"model")

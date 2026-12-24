@@ -117,9 +117,18 @@ def valid_host_alias(host: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", host))
 
 
-def current_git_sha() -> str:
+def current_git_sha(*, allow_unknown: bool = False) -> str:
     """SHA git único usado no manifesto e propagado aos JSONLs de eval."""
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        if allow_unknown:
+            return "unknown"
+        raise
 
 
 def pin_run(args, shards, *, git_sha: str, gguf_sha256: str):
@@ -241,7 +250,7 @@ def main(argv=None):
     if args.run and not gguf_available:
         parser.error(f"GGUF não encontrado para execução: {args.gguf}")
     gguf_sha256 = file_digest(args.gguf) if gguf_available else None
-    git_sha = current_git_sha()
+    git_sha = current_git_sha(allow_unknown=not args.run)
     telemetry: dict[str, object] = {
         "git_sha": git_sha,
         "gguf_sha256": gguf_sha256,
