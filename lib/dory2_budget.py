@@ -737,7 +737,11 @@ def estimate_training(inputs: TrainingInputs) -> dict[str, Any]:
 
     exec_layers = effective_layers(inputs.num_loops)
     tokens = inputs.micro_batch_size * inputs.max_seq_len
-    free_layers = min(inputs.checkpoint_free_layers, exec_layers)
+    phys_free = min(inputs.checkpoint_free_layers, NUM_HIDDEN_LAYERS)
+    free_input = min(phys_free, N_INPUT_LAYERS)
+    free_recurrent = max(0, min(phys_free, N_INPUT_LAYERS + N_RECURRENT_LAYERS) - N_INPUT_LAYERS)
+    free_output = max(0, phys_free - (N_INPUT_LAYERS + N_RECURRENT_LAYERS))
+    free_layers = free_input + free_recurrent * inputs.num_loops + free_output
     ckpt_layers = exec_layers - free_layers
     if inputs.checkpoint_group_size > 0 and ckpt_layers > 0:
         n_saved = math.ceil(ckpt_layers / inputs.checkpoint_group_size)
