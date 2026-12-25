@@ -13,16 +13,20 @@ De acordo com o card oficial de `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16` (`
 
 ## Splits e protocolo (`lcb_official_all_tests_v2`)
 
+O identificador oficial precisa ser completo e canônico: `lcb_official_all_tests_v<N>` com `N` inteiro decimal sem zeros à esquerda e `N >= 2`. `v1`, `vX`, `v02`, versão ausente ou sufixos não são aceitos no fluxo oficial.
+
 | Split | Benchmark | Seleção de tarefas | Cache local |
 | :--- | :--- | :--- | :--- |
 | `quick` | `lcb_v6_quick` | 200 problemas mais recentes ordenados por `(contest_date, question_id)` decrescente | `data/lcb_quick.json` (schema v2) |
 | `full` | `lcb_v6_full` | Todos os problemas de `release_v6` (`test.jsonl` a `test6.jsonl`) | Cache do Hugging Face Hub |
 
 Detalhes de correção:
-- **Todos os testes:** concatena testes públicos e privados (decodificando `base64 -> zlib -> pickle -> JSON`), sem truncar o número de casos.
+- **Todos os testes:** concatena testes públicos e privados (decodificando `base64 -> zlib -> pickle -> JSON`), sem truncar o número de casos. Payload corrompido, malformado ou sem testes válidos falha fechado com `LCBIntegrityError` no pipeline oficial; não vira avaliação oficial com lista vazia nem com selo de protocolo completo. A exportação CLI exige testes por padrão (`--no-require-tests` é apenas inspeção forense) e valida todas as tarefas antes de substituir um arquivo existente.
 - **Dois modos de execução:** `stdin/stdout` (`fn_name=None`) e funcional/LeetCode (`fn_name` extraído de `metadata.func_name`).
+- **Pickle restrito:** a decodificação nunca resolve classes/globals de pickle; somente estruturas simples de dados são aceitas. Pickles com `GLOBAL`/`REDUCE` são rejeitados antes de executar código.
 - **Sandbox isolada (`lib.sandbox.check_solution`):** timeout de `6.0 s` por teste, `RLIMIT_AS` de `4096 MB`, ambiente limpo sem variáveis de segredo e proteção anti-forja.
 - **Tratamento de `<think>...</think>`:** somente o texto após o último `</think>` é avaliado; CoT truncada (com `<think>` sem `</think>`) conta como resposta vazia e falha (`EmptyCode`).
+- **Correção fail-closed de predições:** `score_predictions_jsonl` exige exatamente uma predição por tarefa exportada. Predição ausente, duplicada, estranha ao conjunto de tarefas, malformada ou marcada como falha de infraestrutura aborta sem gravar resultado. `elapsed_s` precisa ser tempo de geração medido fora da sandbox; o tempo de execução dos testes é exportado separadamente como `eval_elapsed_s` e nunca é usado como substituto. Metadados de protocolo, caps (`max_tokens`/`max_new_tokens`, inclusive aninhados e sem contradições), runtime e flags `synthetic`/`pilot_only`/`dry_run`/`demo` são preservados, mas `task_id`, `benchmark`, `protocol_id` e `passed` são sempre reemitidos pela tarefa/sandbox e não podem ser sobrescritos pela predição.
 
 ## Uso no runner central (`lib.dory2_lcb`)
 
@@ -64,4 +68,5 @@ Para testes offline sem baixar do Hugging Face Hub, passe `--source-jsonl caminh
 
 - O download inicial de `release_v6` requer `huggingface_hub` instalado e acesso ao dataset `livecodebench/code_generation_lite` (ou um arquivo local via `--source-jsonl`).
 - Este módulo realiza apenas seleção de tarefas e avaliação em CPU na sandbox; inferência e provisão de GPU ficam a cargo do runner central e do servidor vLLM/llama.cpp.
+- O cache quick é revalidado por schema, quantidade canônica e presença de testes decodificáveis; cache inválido/incompleto é descartado e recriado a partir da fonte restrita.
 - `RLIMIT_AS` atua apenas em sistemas POSIX (Linux); em Windows vale o timeout de processo.
