@@ -17,6 +17,7 @@ from lib.dory2_grpo import GrpoRewardConfig, build_grpo_dataset
 from lib.dory2_grpo_suffix import (
     GrpoSuffixUpdateConfig,
     GrpoSuffixValidationError,
+    load_validated_grpo_cache,
     run_suffix_grpo_update,
 )
 from lib.dory2_suffix import CACHE_SCHEMA_VERSION, write_prefix_cache_npz
@@ -103,10 +104,11 @@ def _write_batch(path: Path, examples: list[dict[str, Any]]) -> Path:
     return path
 
 
-def _cache_identity(num_examples: int) -> dict[str, Any]:
+def _cache_identity(num_examples: int, checkpoint_fingerprint: str | None = None) -> dict[str, Any]:
     return {
         "schema": CACHE_SCHEMA_VERSION,
         "model_id": DORY2_MODEL_ID,
+        "checkpoint_fingerprint": checkpoint_fingerprint,
         "revision": DORY2_HF_REVISION,
         "automodel_revision": NEMO_AUTOMODEL_REVISION,
         "num_loops": 2,
@@ -122,7 +124,14 @@ def _cache_identity(num_examples: int) -> dict[str, Any]:
     }
 
 
-def _write_cache(cache_dir: Path, examples: list[dict[str, Any]], tokenizer: SimpleHashTokenizer, *, corrupt_tokens: bool = False) -> None:
+def _write_cache(
+    cache_dir: Path,
+    examples: list[dict[str, Any]],
+    tokenizer: SimpleHashTokenizer,
+    *,
+    corrupt_tokens: bool = False,
+    checkpoint_fingerprint: str | None = None,
+) -> None:
     entries = []
     trainable = [row for row in examples if row.get("has_trainable_completion")]
     for idx, row in enumerate(trainable):
@@ -146,7 +155,7 @@ def _write_cache(cache_dir: Path, examples: list[dict[str, Any]], tokenizer: Sim
                 "cond": np.full((4,), 0.2, dtype=np.float32),
             }
         )
-    write_prefix_cache_npz(cache_dir, _cache_identity(len(entries)), entries)
+    write_prefix_cache_npz(cache_dir, _cache_identity(len(entries), checkpoint_fingerprint), entries)
 
 
 def _cfg(tmp_path: Path, batch: Path, cache: Path, **overrides: Any) -> GrpoSuffixUpdateConfig:
@@ -202,6 +211,43 @@ def test_suffix_grpo_update_tiny_cpu_computes_update_and_saves_adapter(tmp_path:
     payload = torch.load(result["adapter_output"], map_location="cpu")
     assert sorted(payload["tensors"]) == ["lora_A", "lora_B"]
     assert payload["metadata"]["model_id"] == DORY2_MODEL_ID
+
+
+def test_cache_validation_is_lazy_and_checks_real_checkpoint_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    examples, batch, cache, tokenizer = _fixture(tmp_path)
+    model_dir = tmp_path / "local-checkpoint"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type":"dory2"}\n', encoding="utf-8")
+    (model_dir / "pytorch_model.bin").write_bytes(b"tiny-local-weights")
+    fingerprint = grpo_suffix._local_checkpoint_fingerprint(str(model_dir))
+    assert fingerprint
+
+    with pytest.raises(GrpoSuffixValidationError, match="checkpoint_fingerprint"):
+        load_validated_grpo_cache(_cfg(tmp_path, batch, cache, model_path=str(model_dir)))
+
+    cache_fp = tmp_path / "cache-with-fingerprint"
+    _write_cache(cache_fp, examples, tokenizer, checkpoint_fingerprint=fingerprint)
+    calls: list[str] = []
+    original_load = grpo_suffix._load_npz_cache_entry
+
+    def counting_load(cache_root: str | Path, item: dict[str, Any]) -> dict[str, Any]:
+        calls.append(str(item["task_id"]))
+        return original_load(cache_root, item)
+
+    monkeypatch.setattr(grpo_suffix, "_load_npz_cache_entry", counting_load)
+    cfg = _cfg(tmp_path, batch, cache_fp, model_path=str(model_dir))
+    _manifest, refs = load_validated_grpo_cache(cfg)
+    assert len(refs) == 2
+    assert calls == []
+
+    entry = refs[0].load()
+    assert calls == [refs[0].task_id]
+    assert entry["task_id"] == refs[0].task_id
+    assert entry["state"].shape[1] == HIDDEN
+
+    (model_dir / "pytorch_model.bin").write_bytes(b"changed-local-weights")
+    with pytest.raises(GrpoSuffixValidationError, match="diverge do checkpoint local real"):
+        load_validated_grpo_cache(cfg)
 
 
 def test_suffix_grpo_update_rejects_incompatible_provenance_quantization_and_tokens(tmp_path: Path) -> None:

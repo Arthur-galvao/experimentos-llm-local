@@ -30,10 +30,10 @@ from lib.dory2_suffix import (
     Dory2SuffixConfig,
     SuffixValidationError,
     TorchSuffixOnlyModule,
+    _local_checkpoint_fingerprint,
     apply_lora_to_suffix,
     collate_suffix_cache_entries,
     load_dory2_cpu_model,
-    load_prefix_cache_npz,
     load_real_tokenizer,
     load_torch_cache_entry,
     load_torch_suffix_adapter,
@@ -220,8 +220,52 @@ def _identity_field(identity: Mapping[str, Any], field: str) -> Any:
     return identity.get(field)
 
 
-def load_validated_grpo_cache(cfg: GrpoSuffixUpdateConfig) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Carrega cache NPZ/torch-pt com digest estrito e compara campos de proveniência."""
+def _load_npz_cache_entry(cache_root: str | Path, item: Mapping[str, Any]) -> dict[str, Any]:
+    """Carrega uma entrada NPZ sob demanda e valida shape/digest do manifesto."""
+    path = Path(cache_root) / str(item["file"])
+    if not path.exists():
+        raise CacheMismatchError(f"arquivo de cache ausente: {path}")
+    with np.load(path) as data:
+        entry: dict[str, Any] = {k: data[k].copy() for k in data.files}
+    for key in ("state", "cond", "labels", "attention_mask", "input_ids"):
+        if key not in entry:
+            raise CacheMismatchError(f"tensor obrigatório ausente no cache {path}: {key}")
+        array = np.asarray(entry[key])
+        shape_key = f"{key}_shape"
+        digest_key = f"{key}_sha256"
+        if shape_key not in item or digest_key not in item:
+            raise CacheMismatchError(f"manifesto de cache incompleto para {path}: {key}")
+        digest = hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
+        if list(array.shape) != list(item[shape_key]) or digest != item[digest_key]:
+            raise CacheMismatchError(f"arquivo de cache corrompido ou trocado: {path} ({key})")
+    return entry
+
+
+@dataclass(frozen=True)
+class GrpoCacheEntryRef:
+    """Referência manifesto→arquivo que adia a leitura dos tensores grandes."""
+
+    cache_root: Path
+    item: Mapping[str, Any]
+    fmt: str
+
+    @property
+    def task_id(self) -> str:
+        return str(self.item.get("task_id") or "")
+
+    def load(self) -> dict[str, Any]:
+        if self.fmt == "torch-pt":
+            payload = load_torch_cache_entry(self.cache_root, self.item)
+        elif self.fmt == "npz":
+            payload = _load_npz_cache_entry(self.cache_root, self.item)
+        else:
+            raise CacheMismatchError(f"formato de cache não suportado para GRPO: {self.fmt!r}")
+        payload["task_id"] = self.task_id
+        return payload
+
+
+def load_validated_grpo_cache(cfg: GrpoSuffixUpdateConfig) -> tuple[dict[str, Any], list[GrpoCacheEntryRef]]:
+    """Valida manifesto/proveniência e indexa entradas sem carregar os tensores em RAM."""
     root = Path(cfg.cache_dir)
     path = root / "manifest.json"
     if not path.is_file():
@@ -252,6 +296,15 @@ def load_validated_grpo_cache(cfg: GrpoSuffixUpdateConfig) -> tuple[dict[str, An
             raise GrpoSuffixValidationError(f"cache incompatível em identity[{field!r}]: {got!r} != {want!r}")
     if identity.get("quantization", "none") != "none":
         raise GrpoSuffixValidationError("cache marcado com quantização incompatível")
+    if cfg.model_path:
+        expected_fingerprint = _local_checkpoint_fingerprint(cfg.model_path)
+        cache_fingerprint = identity.get("checkpoint_fingerprint")
+        if expected_fingerprint is None:
+            raise GrpoSuffixValidationError(f"model_path não permite fingerprint real de checkpoint: {cfg.model_path}")
+        if not cache_fingerprint:
+            raise GrpoSuffixValidationError("cache sem checkpoint_fingerprint obrigatório no fluxo real")
+        if cache_fingerprint != expected_fingerprint:
+            raise GrpoSuffixValidationError("checkpoint_fingerprint do cache diverge do checkpoint local real")
 
     try:
         manifest = read_validated_cache_manifest(root, identity)
@@ -259,19 +312,15 @@ def load_validated_grpo_cache(cfg: GrpoSuffixUpdateConfig) -> tuple[dict[str, An
         raise GrpoSuffixValidationError(str(exc)) from exc
 
     fmt = manifest.get("format")
-    entries: list[dict[str, Any]] = []
-    try:
-        if fmt == "torch-pt":
-            entries = [load_torch_cache_entry(root, item) for item in manifest.get("entries", [])]
-        elif fmt == "npz":
-            entries = [dict(e) for e in load_prefix_cache_npz(root, identity)]
-        else:
-            raise GrpoSuffixValidationError(f"formato de cache não suportado para GRPO: {fmt!r}")
-    except (CacheMismatchError, SuffixValidationError) as exc:
-        raise GrpoSuffixValidationError(str(exc)) from exc
-    if not entries:
+    if fmt not in ("torch-pt", "npz"):
+        raise GrpoSuffixValidationError(f"formato de cache não suportado para GRPO: {fmt!r}")
+    items = manifest.get("entries")
+    if not isinstance(items, list) or not items:
         raise GrpoSuffixValidationError("cache de sufixo não contém entradas")
-    return manifest, entries
+    refs = [GrpoCacheEntryRef(root, item, str(fmt)) for item in items if isinstance(item, Mapping)]
+    if len(refs) != len(items) or any(not ref.task_id for ref in refs):
+        raise GrpoSuffixValidationError("entrada de cache sem task_id/cache_key ou manifesto inválido")
+    return manifest, refs
 
 
 def _tensor_list(value: Any) -> list[int]:
@@ -439,17 +488,19 @@ def _move_batch_tensors(batch: Mapping[str, Any], device: str) -> dict[str, Any]
 
 def _prepare_microbatch(
     suffix_module: Any,
-    micro: Sequence[tuple[Mapping[str, Any], Mapping[str, Any]]],
+    micro: Sequence[tuple[Mapping[str, Any], GrpoCacheEntryRef]],
     *,
     device: str,
     chunk_size: int,
     recorded_old: bool,
     old_logprobs_override: torch.Tensor | None = None,
 ) -> dict[str, Any]:
-    entries = [entry for _row, entry in micro]
+    entries = []
     try:
+        for _row, ref in micro:
+            entries.append(ref.load())
         collated = collate_suffix_cache_entries(entries, torch_module=torch)
-    except CacheMismatchError as exc:
+    except (CacheMismatchError, SuffixValidationError) as exc:
         raise GrpoSuffixValidationError(str(exc)) from exc
     batch = _move_batch_tensors(collated, device)
     cond = torch.as_tensor(entries[0]["cond"]).to(device)
@@ -496,29 +547,34 @@ def run_suffix_grpo_update(
         raise GrpoSuffixValidationError("micro_batch_size/updates/max_seq_len/ce_chunk_size inválidos")
     rows = _load_jsonl(cfg.batch_path)
     provenance = validate_grpo_batch_provenance(rows, cfg)
-    _manifest, cache_entries = load_validated_grpo_cache(cfg)
+    _manifest, cache_refs = load_validated_grpo_cache(cfg)
 
-    entries_by_key: dict[str, dict[str, Any]] = {}
-    for entry in cache_entries:
-        key = str(entry.get("task_id") or "")
-        if not key:
-            raise GrpoSuffixValidationError("entrada de cache sem task_id/cache_key")
+    entries_by_key: dict[str, GrpoCacheEntryRef] = {}
+    for ref in cache_refs:
+        key = ref.task_id
         if key in entries_by_key:
             raise GrpoSuffixValidationError(f"entrada de cache duplicada para {key}")
-        entries_by_key[key] = entry
+        entries_by_key[key] = ref
 
     if tokenizer is None:
         tokenizer = load_real_tokenizer(make_suffix_cfg(cfg))
     encoded_rows, zero_token = encode_rows_for_cache(rows, tokenizer, cfg)
 
-    paired: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+    paired: list[tuple[Mapping[str, Any], GrpoCacheEntryRef]] = []
+    active_lens: dict[str, int] = {}
     for row, encoded in encoded_rows:
         key = str(row["cache_key"])
-        entry = entries_by_key.get(key)
-        if entry is None:
+        ref = entries_by_key.get(key)
+        if ref is None:
             raise GrpoSuffixValidationError(f"cache_key sem entrada de sufixo correspondente: {key}")
+        try:
+            entry = ref.load()
+        except (CacheMismatchError, SuffixValidationError) as exc:
+            raise GrpoSuffixValidationError(str(exc)) from exc
         validate_cache_entry_tokens(entry, encoded, cache_key=key, dtype=cfg.dtype)
-        paired.append((row, entry))
+        active_lens[key] = sum(1 for token in encoded.labels[1:] if token != IGNORE_INDEX)
+        paired.append((row, ref))
+        del entry
 
     if suffix_module is None:
         suffix_module, suffix_cfg = build_real_suffix_module(cfg)
@@ -532,11 +588,7 @@ def run_suffix_grpo_update(
 
     micros = [paired[i : i + cfg.micro_batch_size] for i in range(0, len(paired), cfg.micro_batch_size)]
 
-    def active_len(entry: Mapping[str, Any]) -> int:
-        labels = torch.as_tensor(entry["labels"])
-        return int((labels[1:] != IGNORE_INDEX).sum().item())
-
-    max_completion_len = max(active_len(entry) for _row, entry in paired)
+    max_completion_len = max(active_lens[str(row["cache_key"])] for row, _ref in paired)
     if max_completion_len <= 0:
         raise GrpoSuffixValidationError("nenhum token ativo na completion_mask")
 
@@ -617,9 +669,9 @@ def run_suffix_grpo_update(
         "updates": updates,
         "trainable_rollouts": len(paired),
         "zero_token_rollouts_skipped": zero_token,
-        "cache_entries_total": len(cache_entries),
+        "cache_entries_total": len(cache_refs),
         "cache_entries_used": len(paired),
-        "cache_entries_unused": len(cache_entries) - len(paired),
+        "cache_entries_unused": len(cache_refs) - len(paired),
         "provenance": provenance,
         "behavior_logprobs_source": (
             "recorded_by_sampler" if provenance["recorded_old_logprobs"] else "computed_from_verified_initial_policy"
