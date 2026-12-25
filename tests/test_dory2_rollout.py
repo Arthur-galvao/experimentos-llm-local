@@ -683,6 +683,38 @@ def test_script_complies_with_test_critical_ast_guard() -> None:
     assert has_main_def and has_main_guard
 
 
+def test_rollout_provenance_written_and_resume_rejects_presence_mismatch(tmp_path: Path) -> None:
+    tasks = [_make_task("taco/prov", "P provenance")]
+    fake_gen, _ = _fake_generate_factory()
+    out_path = tmp_path / "rollouts.jsonl"
+    provenance = dict(
+        base_model_id="base/dory2",
+        base_model_revision="rev1",
+        policy_version="policy-v1",
+        adapter_id="base",
+        adapter_revision="none",
+        quantization="none",
+        tokenizer_id="tokenizer/x",
+        tokenizer_revision="tokrev",
+    )
+    run_rollouts(tasks, output_path=out_path, max_tokens=2048, generate_fn=fake_gen, **provenance)
+    row = json.loads(out_path.read_text(encoding="utf-8").strip())
+    for key, value in provenance.items():
+        assert row[key] == value
+
+    # Mesma proveniência retoma sem regerar.
+    stats = run_rollouts(tasks, output_path=out_path, max_tokens=2048, generate_fn=fake_gen, **provenance)
+    assert stats["skipped"] == 1 and stats["generated"] == 0
+
+    # Ausente/presente não se mistura na retomada.
+    with pytest.raises(RolloutIntegrityError, match="ausente/presente"):
+        run_rollouts(tasks, output_path=out_path, max_tokens=2048, generate_fn=fake_gen)
+
+    changed = {**provenance, "quantization": "int4"}
+    with pytest.raises(RolloutIntegrityError, match="proveniência incompatível"):
+        run_rollouts(tasks, output_path=out_path, max_tokens=2048, generate_fn=fake_gen, **changed)
+
+
 def test_invalid_loops_and_kv_mode_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         run_rollouts([], output_path=tmp_path / "o.jsonl", loops=5)
