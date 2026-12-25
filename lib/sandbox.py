@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from lib.thinking import split_thinking_final
+
 # Cercas markdown, analisadas linha a linha: uma cerca de fechamento (```) nunca é tratada como abertura.
 _FENCE_OPEN_RE = re.compile(r"^\s*```([a-zA-Z0-9_+-]*)\s*$")
 _FENCE_CLOSE_RE = re.compile(r"^\s*```\s*$")
@@ -67,9 +69,10 @@ def extract_python_code(text: str, entry_point: str | None = None) -> str:
     """
     if not text:
         return ""
-    if "</think>" in text:
-        text = text.split("</think>", 1)[1]
-    elif "<think>" in text:
+    final_text, _reasoning, closed = split_thinking_final(text)
+    if closed:
+        text = final_text
+    elif final_text != text:
         # Unclosed think block -> no final answer produced
         return ""
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import socket
 import subprocess
@@ -196,6 +197,86 @@ def test_custom_ladder_is_strictly_descending(contract_files) -> None:
     assert parse_ngl_ladder("32,28,24") == (32, 28, 24)
     plan = build_fit_plan(make_config(model, server, ladder=(8, 4, 0)))
     assert [item["ngl"] for item in plan["attempts"]] == [8, 4, 0]
+
+
+def test_rtx2060s_profile_is_conservative_gguf_partial_offload() -> None:
+    config = FitConfig(profile="8gb_rtx2060s")
+    assert validate_fit_config(config) == (20, 16, 12, 8)
+    plan = build_fit_plan(config)
+    assert [item["ngl"] for item in plan["attempts"]] == [20, 16, 12, 8]
+    assert all(item["ngl"] > 0 for item in plan["attempts"])
+    assert all(item["memory_estimate"]["fits_static_vram_budget"] for item in plan["attempts"])
+    assert all(item["memory_estimate"]["fits_static_ram_budget"] for item in plan["attempts"])
+
+    manifest = base_manifest(config, print_only=True)
+    assert any("SM80+" in item and "Turing" in item for item in manifest["limitations"])
+
+
+def test_vulkan_fit_plan_uses_vk_env_and_no_cuda(contract_files) -> None:
+    model, server = contract_files
+    config = replace(
+        make_config(model, server),
+        llama_gpu_backend="vulkan",
+        build_dir="build-vulkan",
+    )
+    plan = build_fit_plan(config)
+
+    assert plan["protocol"]["llama_gpu_backend"] == "vulkan"
+    for item in plan["attempts"]:
+        assert item["env"]["GGML_VK_VISIBLE_DEVICES"] == "0"
+        assert "CUDA_VISIBLE_DEVICES" not in item["env"]
+        assert "GGML_VK_VISIBLE_DEVICES=0" in item["shell"]
+        assert "CUDA_VISIBLE_DEVICES" not in item["shell"]
+    manifest = base_manifest(config, print_only=True)
+    assert any("Vulkan" in item and "draft/pendente" in item for item in manifest["limitations"])
+
+    bad = replace(make_config(model, server), llama_gpu_backend="metal")
+    with pytest.raises(ValueError, match="llama_gpu_backend"):
+        validate_fit_config(bad)
+
+
+def test_vulkan_execute_has_no_cuda_env_or_default_nvidia_probe(contract_files) -> None:
+    model, server = contract_files
+    config = replace(make_config(model, server), llama_gpu_backend="vulkan")
+    popen = FakePopenFactory()
+
+    manifest = execute_fit(
+        config,
+        popen_factory=popen,
+        list_models_fn=ready_models,
+        generate_fn=valid_generate,
+        ram_sampler_factory=ram_sampler_factory,
+    )
+
+    assert manifest["status"] == "success"
+    assert manifest["attempts"][0]["gpu_peak_mib"] is None
+    assert any("sonda NVIDIA" in item for item in manifest["limitations"])
+    assert popen.envs
+    assert "GGML_VK_VISIBLE_DEVICES" in popen.envs[0]
+    assert "CUDA_VISIBLE_DEVICES" not in popen.envs[0]
+
+
+def test_cli_vulkan_defaults_build_dir_and_preserves_cuda_default(contract_files) -> None:
+    model, server = contract_files
+    parser = fit_cli.build_parser()
+    args = parser.parse_args(
+        [
+            "--model-path",
+            str(model),
+            "--server",
+            str(server),
+            "--llama-gpu-backend",
+            "vulkan",
+        ]
+    )
+    config = fit_cli.config_from_args(args)
+    assert config.llama_gpu_backend == "vulkan"
+    assert config.build_dir == "build-vulkan"
+
+    cuda_args = parser.parse_args(["--model-path", str(model), "--server", str(server)])
+    cuda_config = fit_cli.config_from_args(cuda_args)
+    assert cuda_config.llama_gpu_backend == "cuda"
+    assert cuda_config.build_dir == "build-cuda"
 
 
 def test_oom_fallback_reduces_ngl_preserves_protocol_and_records_peaks(contract_files) -> None:

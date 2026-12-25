@@ -20,6 +20,7 @@ from lib.dory2_serve import (
     MODEL_GGUF_FILE,
     VALID_BACKENDS,
     VALID_KV_MODES,
+    VALID_LLAMA_GPU_BACKENDS,
     VALID_VLLM_VARIANTS,
     ServeConfig,
     SetupConfig,
@@ -127,8 +128,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Tokens especulativos por passo em loop_draft (1..16; padrao: 3).",
     )
 
-    # Opcoes llama.cpp CUDA
-    llama_grp = parser.add_argument_group("llama.cpp CUDA")
+    # Opcoes llama.cpp CUDA/Vulkan
+    llama_grp = parser.add_argument_group("llama.cpp CUDA/Vulkan")
     llama_grp.add_argument(
         "--llama-dir",
         default="./llama.cpp-dory",
@@ -136,8 +137,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     llama_grp.add_argument(
         "--build-dir",
-        default="build-cuda",
-        help="Subdiretorio de build CMake CUDA (padrao: build-cuda).",
+        default=None,
+        help="Subdiretorio de build CMake (padrao: build-cuda para CUDA, build-vulkan para Vulkan).",
+    )
+    llama_grp.add_argument(
+        "--llama-gpu-backend",
+        choices=VALID_LLAMA_GPU_BACKENDS,
+        default="cuda",
+        help="Backend GPU do llama.cpp: cuda (padrao, preservado) ou vulkan (explicito, experimental).",
+    )
+    llama_grp.add_argument(
+        "--server",
+        default=None,
+        help=(
+            "Executável llama-server customizado (ex.: llama-server.exe precompilado no Windows); "
+            "padrao: binário do build configurado."
+        ),
     )
     llama_grp.add_argument(
         "--model-path",
@@ -233,6 +248,9 @@ def main(
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    build_dir = args.build_dir or (
+        "build-vulkan" if args.llama_gpu_backend == "vulkan" else "build-cuda"
+    )
 
     if args.action == "pins":
         print(json.dumps(get_pins(), indent=2, ensure_ascii=False))
@@ -244,7 +262,8 @@ def main(
             setup_cfg = SetupConfig(
                 backend=args.backend,
                 llama_dir=args.llama_dir,
-                build_dir=args.build_dir,
+                build_dir=build_dir,
+                llama_gpu_backend=args.llama_gpu_backend,
                 cuda_arch=args.cuda_arch,
                 parallel_jobs=args.parallel_jobs,
                 pin_vllm_commit=not args.use_vllm_branch,
@@ -264,7 +283,9 @@ def main(
                 draft_loops=args.draft_loops,
                 num_speculative_tokens=args.num_speculative_tokens,
                 llama_dir=args.llama_dir,
-                build_dir=args.build_dir,
+                build_dir=build_dir,
+                llama_gpu_backend=args.llama_gpu_backend,
+                server=args.server,
                 model_path=args.model_path,
                 n_gpu_layers=args.n_gpu_layers,
                 parallel=args.parallel,

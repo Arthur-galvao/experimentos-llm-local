@@ -1,12 +1,18 @@
 """Gerador e executor de comandos de setup e serve local para Dory2.0-4B.
 
-Suporta os dois backends oficiais documentados no model card da NVIDIA:
-- llama.cpp CUDA oficial (branch nemotron-academia, commit pinado) com GGUF BF16
-  e offload parcial configuravel (-ngl) + contexto reduzido para GPUs de 8 GB VRAM.
+Suporta os backends vLLM e llama.cpp usados no setup local do model card da NVIDIA:
+- llama.cpp do fork shan18/llama.cpp (branch nemotron-academia, commit pinado,
+  suporte Dory2 ainda draft upstream) com GGUF BF16, backend CUDA padrao ou Vulkan
+  explicito/experimental e offload parcial configuravel (-ngl) para GPUs de 8 GB VRAM.
 - vLLM oficial Dory2 (branch dory2-rebase-20261103) com K=1..4, per_loop/last_loop
   e self-speculative decoding (loop_draft).
 
 Nao baixa pesos, nao assume AutoModel HF, nao usa nGPT legado e nao inclui cliente HTTP.
+
+Os comandos de build do fork sao gerados para Linux/WSL (Bash/CMake). Windows nativo
+nao e um caminho de build validado aqui: use WSL2 ou informe um `server`
+`llama-server.exe` precompilado que incorpore o suporte draft Dory2. Binarios upstream
+sem esse patch nao servem como caminho Dory2.
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ DORY2_OUTPUT_LAYERS = 14
 DORY2_MAX_CONTEXT = 262144
 
 VALID_BACKENDS = ("llama", "vllm")
+VALID_LLAMA_GPU_BACKENDS = ("cuda", "vulkan")
 VALID_LOOPS = (1, 2, 3, 4)
 VALID_KV_MODES = ("per_loop", "last_loop")
 VALID_CACHE_TYPES = ("f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1")
@@ -67,6 +74,29 @@ DEFAULT_CTX_8GB = {"llama": 4096, "vllm": 8192}
 DEFAULT_LLAMA_NGL_8GB = 28
 
 _CUDA_ARCH_RE = re.compile(r"^[0-9]{2,3}(;[0-9]{2,3})*$")
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
+def _executable_path(path: str) -> str:
+    """Acrescenta `.exe` em Windows quando o executável não tem extensão."""
+    basename = re.split(r"[/\\]", path)[-1]
+    if _is_windows() and not Path(basename).suffix:
+        return f"{path}.exe"
+    return path
+
+
+def _shared_library_env(bin_dir: str) -> dict[str, str]:
+    """`LD_LIBRARY_PATH` só existe no contrato POSIX usado pelo build Linux/WSL."""
+    if _is_posix():
+        return {"LD_LIBRARY_PATH": bin_dir}
+    return {}
 
 
 def get_pins() -> dict[str, Any]:
@@ -129,6 +159,25 @@ class CommandSpec:
             return f"(cd {shlex.quote(self.cwd)} && {cmd})"
         return cmd
 
+    def to_powershell(self) -> str:
+        """Formata o comando para PowerShell em Windows nativo."""
+        def quote(value: str) -> str:
+            # PowerShell trata apóstrofos tipográficos como delimitadores.
+            for single_quote in "'‘’‚‛":
+                value = value.replace(single_quote, single_quote * 2)
+            return f"'{value}'"
+
+        invocation = "& " + " ".join(quote(part) for part in self.argv)
+        if self.env:
+            assignments = "; ".join(f"$env:{key}={quote(val)}" for key, val in self.env.items())
+            invocation = f"{assignments}; {invocation}"
+        if self.cwd:
+            return (
+                f"Push-Location {quote(self.cwd)}; "
+                f"try {{ {invocation} }} finally {{ Pop-Location }}"
+            )
+        return invocation
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "description": self.description,
@@ -146,6 +195,7 @@ class SetupConfig:
     backend: str
     llama_dir: str = "./llama.cpp-dory"
     build_dir: str = "build-cuda"
+    llama_gpu_backend: str = "cuda"
     cuda_arch: str | None = None
     parallel_jobs: int | None = None
     pin_vllm_commit: bool = True
@@ -167,9 +217,11 @@ class ServeConfig:
     draft_loops: int = 1
     num_speculative_tokens: int = 3
 
-    # Opcoes especificas do llama.cpp CUDA
+    # Opcoes especificas do llama.cpp (CUDA ou Vulkan)
     llama_dir: str = "./llama.cpp-dory"
     build_dir: str = "build-cuda"
+    llama_gpu_backend: str = "cuda"
+    server: str | None = None
     model_path: str = f"./{MODEL_GGUF_FILE}"
     n_gpu_layers: int = DEFAULT_LLAMA_NGL_8GB
     parallel: int = 1
@@ -232,10 +284,18 @@ def validate_setup_config(cfg: SetupConfig) -> None:
         raise ValueError("llama_dir nao pode ser vazio")
     if not cfg.build_dir or not cfg.build_dir.strip():
         raise ValueError("build_dir nao pode ser vazio")
-    if cfg.cuda_arch is not None and not _CUDA_ARCH_RE.match(cfg.cuda_arch):
+    if cfg.llama_gpu_backend not in VALID_LLAMA_GPU_BACKENDS:
         raise ValueError(
-            f"cuda_arch invalido: {cfg.cuda_arch!r} (ex.: '89', '120', '89;120')"
+            f"llama_gpu_backend deve ser um de {VALID_LLAMA_GPU_BACKENDS}, "
+            f"recebido: {cfg.llama_gpu_backend!r}"
         )
+    if cfg.cuda_arch is not None:
+        if cfg.llama_gpu_backend != "cuda":
+            raise ValueError("cuda_arch so se aplica a llama_gpu_backend='cuda'")
+        if not _CUDA_ARCH_RE.match(cfg.cuda_arch):
+            raise ValueError(
+                f"cuda_arch invalido: {cfg.cuda_arch!r} (ex.: '89', '120', '89;120')"
+            )
     if cfg.parallel_jobs is not None:
         if not _is_strict_int(cfg.parallel_jobs) or cfg.parallel_jobs < 1:
             raise ValueError(
@@ -259,6 +319,11 @@ def validate_serve_config(cfg: ServeConfig) -> None:
         raise ValueError(
             f"kv_mode deve ser um de {VALID_KV_MODES}, recebido: {cfg.kv_mode!r}"
         )
+    if cfg.llama_gpu_backend not in VALID_LLAMA_GPU_BACKENDS:
+        raise ValueError(
+            f"llama_gpu_backend deve ser um de {VALID_LLAMA_GPU_BACKENDS}, "
+            f"recebido: {cfg.llama_gpu_backend!r}"
+        )
 
     port = cfg.resolved_port()
     if not _is_strict_int(port) or not (1 <= port <= 65535):
@@ -280,6 +345,8 @@ def validate_serve_config(cfg: ServeConfig) -> None:
             raise ValueError(
                 "loop_draft nao e suportado no backend 'llama'; use --backend vllm."
             )
+        if cfg.server is not None and not cfg.server.strip():
+            raise ValueError("server nao pode ser vazio no backend 'llama'")
         if not cfg.model_path or not cfg.model_path.strip():
             raise ValueError("model_path nao pode ser vazio no backend 'llama'")
         if not _is_strict_int(cfg.n_gpu_layers) or not (0 <= cfg.n_gpu_layers <= 999):
@@ -361,6 +428,12 @@ def collect_hardware_warnings(cfg: ServeConfig) -> list[str]:
     ctx_size = cfg.resolved_ctx_size()
 
     if cfg.backend == "llama":
+        if _is_windows():
+            warnings.append(
+                "Windows nativo: o build do fork gerado aqui e Linux/WSL; use WSL2 ou "
+                "server apontando para llama-server.exe precompilado com o patch Dory2. "
+                "Binarios upstream sem o PR draft nao sao caminho Dory2 validado."
+            )
         if cfg.n_gpu_layers > 40:
             warnings.append(
                 f"n_gpu_layers={cfg.n_gpu_layers} pode exceder 8 GB de VRAM com GGUF BF16 (~8 GB totais); "
@@ -395,6 +468,7 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
     validate_setup_config(cfg)
 
     if cfg.backend == "llama":
+        gpu_backend = cfg.llama_gpu_backend
         cmake_argv = [
             "cmake",
             "-S",
@@ -402,16 +476,22 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
             "-B",
             cfg.build_dir,
             "-DCMAKE_BUILD_TYPE=Release",
-            "-DGGML_CUDA=ON",
-            "-DGGML_CUDA_GRAPHS=ON",
-            "-DGGML_NATIVE=OFF",
-            "-DLLAMA_BUILD_SERVER=ON",
-            "-DLLAMA_BUILD_TESTS=OFF",
-            "-DLLAMA_BUILD_EXAMPLES=OFF",
-            "-DLLAMA_BUILD_APP=OFF",
-            "-DLLAMA_BUILD_UI=OFF",
-            "-DLLAMA_USE_PREBUILT_UI=ON",
         ]
+        if gpu_backend == "cuda":
+            cmake_argv.extend(["-DGGML_CUDA=ON", "-DGGML_CUDA_GRAPHS=ON"])
+        else:
+            cmake_argv.extend(["-DGGML_CUDA=OFF", "-DGGML_VULKAN=ON"])
+        cmake_argv.extend(
+            [
+                "-DGGML_NATIVE=OFF",
+                "-DLLAMA_BUILD_SERVER=ON",
+                "-DLLAMA_BUILD_TESTS=OFF",
+                "-DLLAMA_BUILD_EXAMPLES=OFF",
+                "-DLLAMA_BUILD_APP=OFF",
+                "-DLLAMA_BUILD_UI=OFF",
+                "-DLLAMA_USE_PREBUILT_UI=ON",
+            ]
+        )
         if cfg.cuda_arch:
             cmake_argv.append(f"-DCMAKE_CUDA_ARCHITECTURES={cfg.cuda_arch}")
 
@@ -428,7 +508,7 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
             build_argv.append(str(cfg.parallel_jobs))
 
         bin_dir = str(Path(cfg.build_dir) / "bin")
-        server_bin = str(Path(".") / cfg.build_dir / "bin" / "llama-server")
+        server_bin = str(Path(".") / cfg.build_dir / "bin" / _executable_path("llama-server"))
         return [
             CommandSpec(
                 argv=[
@@ -439,29 +519,33 @@ def build_setup_commands(cfg: SetupConfig) -> list[CommandSpec]:
                     LLAMA_CPP_REPO,
                     cfg.llama_dir,
                 ],
-                description="Clonar fork oficial llama.cpp com suporte a Dory2.0",
+                description=(
+                    "Clonar fork shan18/llama.cpp com suporte draft a Dory2.0 "
+                    "(build gerado para Linux/WSL; Windows nativo requer WSL2 ou "
+                    "llama-server.exe precompilado compatível com o patch)"
+                ),
             ),
             CommandSpec(
                 argv=["git", "checkout", "--detach", LLAMA_CPP_COMMIT],
                 cwd=cfg.llama_dir,
-                description="Fixar commit oficial pinado do llama.cpp para Dory2.0",
+                description="Fixar commit pinado do fork llama.cpp para Dory2.0",
             ),
             CommandSpec(
                 argv=cmake_argv,
                 env={"HF_UI_VERSION": LLAMA_CPP_UI_VERSION},
                 cwd=cfg.llama_dir,
-                description="Configurar build CUDA do llama-server com UI prebuilt",
+                description=f"Configurar build {gpu_backend.upper()} do llama-server com UI prebuilt",
             ),
             CommandSpec(
                 argv=build_argv,
                 cwd=cfg.llama_dir,
-                description="Compilar llama-server e llama-quantize com CUDA",
+                description=f"Compilar llama-server e llama-quantize com {gpu_backend.upper()}",
             ),
             CommandSpec(
                 argv=[server_bin, "--list-devices"],
-                env={"LD_LIBRARY_PATH": bin_dir},
+                env=_shared_library_env(bin_dir),
                 cwd=cfg.llama_dir,
-                description="Verificar deteccao da GPU NVIDIA pelo llama-server",
+                description=f"Verificar deteccao de dispositivos {gpu_backend.upper()} pelo llama-server",
             ),
         ]
 
@@ -491,8 +575,12 @@ def build_serve_command(cfg: ServeConfig) -> CommandSpec:
     ctx_size = cfg.resolved_ctx_size()
 
     if cfg.backend == "llama":
-        bin_dir = str(Path(cfg.llama_dir) / cfg.build_dir / "bin")
-        server_bin = str(Path(bin_dir) / "llama-server")
+        if cfg.server:
+            server_bin = _executable_path(cfg.server)
+            bin_dir = os.path.dirname(server_bin) or None
+        else:
+            bin_dir = str(Path(cfg.llama_dir) / cfg.build_dir / "bin")
+            server_bin = str(Path(bin_dir) / _executable_path("llama-server"))
         override_kv = (
             f"dory2.num_loops=int:{cfg.loops},"
             f"dory2.recurrent_kv_cache_mode=str:{cfg.kv_mode}"
@@ -542,10 +630,11 @@ def build_serve_command(cfg: ServeConfig) -> CommandSpec:
         ]
         return CommandSpec(
             argv=argv,
-            env={"LD_LIBRARY_PATH": bin_dir},
+            env=_shared_library_env(bin_dir) if bin_dir else {},
             description=(
-                f"Subir llama-server CUDA Dory2.0 (alias={cfg.alias}, K={cfg.loops}, "
-                f"kv={cfg.kv_mode}, ngl={cfg.n_gpu_layers}, ctx={ctx_size})"
+                f"Subir llama-server {cfg.llama_gpu_backend.upper()} Dory2.0 "
+                f"(alias={cfg.alias}, K={cfg.loops}, kv={cfg.kv_mode}, "
+                f"ngl={cfg.n_gpu_layers}, ctx={ctx_size})"
             ),
         )
 
@@ -615,12 +704,13 @@ def build_serve_command(cfg: ServeConfig) -> CommandSpec:
 
 
 def render_shell_script(commands: Sequence[CommandSpec]) -> str:
-    """Formata uma sequencia de CommandSpec como bloco shell copiavel."""
-    lines = ["set -euo pipefail"]
+    """Formata uma sequencia de CommandSpec como bloco copiavel do shell da plataforma."""
+    windows = _is_windows()
+    lines = [] if windows else ["set -euo pipefail"]
     for spec in commands:
         if spec.description:
             lines.append(f"# {spec.description}")
-        lines.append(spec.to_shell())
+        lines.append(spec.to_powershell() if windows else spec.to_shell())
     return "\n".join(lines)
 
 
@@ -637,8 +727,8 @@ def execute_commands(
         merged_env = dict(env_source)
         for key, val in spec.env.items():
             if key == "LD_LIBRARY_PATH" and merged_env.get("LD_LIBRARY_PATH"):
-                if val not in merged_env["LD_LIBRARY_PATH"].split(":"):
-                    merged_env[key] = f"{val}:{merged_env['LD_LIBRARY_PATH']}"
+                if val not in merged_env["LD_LIBRARY_PATH"].split(os.pathsep):
+                    merged_env[key] = f"{val}{os.pathsep}{merged_env['LD_LIBRARY_PATH']}"
             else:
                 merged_env[key] = val
         result = runner(spec.argv, cwd=spec.cwd, env=merged_env, check=False)

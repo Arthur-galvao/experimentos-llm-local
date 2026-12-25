@@ -67,17 +67,17 @@ Verificado em `fladhak/vllm@ff70447f` (`vllm/model_executor/models/dory2.py:1372
 
 ---
 
-## 3. Inferência em 8 GB VRAM (presumida) — Descoberta Crítica sobre vLLM NVFP4 (Marlin SM75+)
+## 3. Inferência em 8 GB VRAM (presumida) — vLLM NVFP4 exige SM80+ na prática
 
 ### 3.1 Descoberta verificada no código de `fladhak/vllm@ff70447f`
 
 Embora o model card do `Dory2.0-4B-NVFP4` liste apenas **Blackwell e Hopper** como microarquiteturas oficialmente testadas, a inspeção direta do código-fonte de inferência revela:
 
 - `vllm/model_executor/models/dory2.py:84-138` carrega pesos quantizados por matriz usando `Dory2NvFp4Method` (**`MarlinNvFp4LinearKernel`**, GEMM weight-only **W4A16**) e `Dory2MxFp8Method` (**`MarlinMxfp8LinearKernel`**, GEMM weight-only **W8A16**).
-- `vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py:34-35`: `is_fp4_marlin_supported()` exige `current_platform.is_cuda() and current_platform.has_device_capability(75)` (**SM75+**).
-- `vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py:30-31`: `is_fp8_marlin_supported()` exige `current_platform.has_device_capability(75)` (**SM75+**).
+- `vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py:34-35` e `marlin_utils_fp8.py:30-31` têm um piso de compile/capability **SM75+** para os kernels Marlin isolados.
+- Esse piso **não** torna Turing um caminho operacional do checkpoint Dory2 NVFP4: as ativações do checkpoint são BF16 e o caminho efetivo exige **SM80+**. Portanto RTX 2060 SUPER (`sm_75`) fica fora do vLLM NVFP4; no laboratório o caminho é GGUF/`llama.cpp` CUDA com offload parcial.
 
-**Implicação prática:** o checkpoint oficial **`Dory2.0-4B-NVFP4` (`3,26 GiB`)** tem caminho de execução via Marlin W4A16/W8A16 no código para **AMBAS** as GPUs da lan house — **RTX 4060 (`sm_89`)** e **RTX 5060 Ti (`sm_120`)** — mantendo **100% dos pesos em VRAM** com **~3,5 GiB livres** para KV cache, estados GDP e concorrência (sujeito a validação de fumaça no **Gate G0** em `sm_89`, pois não foi testado pela NVIDIA no model card).
+**Implicação prática:** o checkpoint oficial **`Dory2.0-4B-NVFP4` (`3,26 GiB`)** tem caminho de execução via Marlin W4A16/W8A16 no código para as GPUs SM80+ da lan house — **RTX 4060 (`sm_89`)** e **RTX 5060 Ti (`sm_120`)** — mantendo **100% dos pesos em VRAM** com **~3,5 GiB livres** para KV cache, estados GDP e concorrência (sujeito a validação de fumaça no **Gate G0** em `sm_89`, pois não foi testado pela NVIDIA no model card).
 
 ### 3.2 Alternativas priorizadas de inferência em 8 GB VRAM
 
@@ -105,7 +105,7 @@ Embora o model card do `Dory2.0-4B-NVFP4` liste apenas **Blackwell e Hopper** co
 | **RAM do host** | **32 GB** (~20–21 GiB livres após carga BF16 CPU + SO) | **24 GB** (~12–13 GiB livres após carga BF16 CPU + SO) | **5060 Ti é o gargalo de RAM:** cache de Fase A deve ir para SSD sob demanda; FSDP2 `CPUOffloadPolicy` (~14–18 GiB) fica apertado em 24 GB (preferir 4060 32 GB se usado) |
 | **Largura de banda VRAM** | **272 GB/s** | **448 GB/s** (+65%) | Decode token-a-token é memory-bandwidth-bound: 5060 Ti ~1,5–1,65x mais rápida em NVFP4 100% GPU |
 | **Interface PCIe** | PCIe 4.0 x8 (~12–14 GB/s efetivos) | PCIe 5.0 x8 (~24–28 GB/s efetivos em placa-mãe Gen5; ~12–14 GB/s em Gen4) | Determina custo de offload CPU↔GPU; em placa Gen4 ambas ficam em ~12–14 GB/s |
-| **NVFP4 (`3,26 GiB`)** | Marlin W4A16/W8A16 (`SM75+`, não testado pela NVIDIA — validar G0) | Suporte oficial Blackwell + Marlin | 5060 Ti é referência primária para vLLM NVFP4 |
+| **NVFP4 (`3,26 GiB`)** | Marlin W4A16/W8A16 em SM80+ (`sm_89`; não testado pela NVIDIA — validar G0) | Suporte oficial Blackwell + Marlin | Turing `sm_75` fica fora por ativações BF16; 5060 Ti é referência primária para vLLM NVFP4 |
 | **Flash/GDP kernels (`fla`)** | Triton `sm_89` maduro | Triton `sm_120` (requer PyTorch/CUDA 12.8+) | Em treino, verificar compatibilidade CUDA/Triton da 5060 Ti antes de instalar |
 
 ### 4.2 1 PC isolado vs. 2–4 PCs na LAN (24 GB ou 32 GB RAM/PC, Ethernet 1 Gbps = 125 MB/s)
@@ -182,7 +182,7 @@ Quando for necessário adaptar também `layers[14:37]` (bloco recorrente) em **1
 - `lib/dory2_budget.py`, `scripts/dory2_budget.py`, `docs/dory2/budget.md` *(já presentes no Lote 3)*:
   - Calculadora analítica offline de orçamento VRAM/RAM para `rtx5060ti-24gb` (8 GB VRAM presumida / 24 GB RAM) e `rtx4060-32gb` (8 GB VRAM presumida / 32 GB RAM), cobrindo inferência GGUF (`per_loop`/`last_loop`, `f16`/`q8_0`/`q4_0`, `--ngl`) e hipóteses de treino SFT LoRA sem baixar pesos nem executar GPU.
 - `lib/dory2_fit.py`, `scripts/dory2_fit.py`, `docs/dory2/fit.md` *(já presentes no Lote 3)*:
-  - Planejador e verificador de escada `-ngl` para **llama.cpp CUDA + GGUF BF16 local** em 8 GB VRAM presumida (`8gb_rtx5060ti` 24 GB RAM, `8gb_rtx4060` 32 GB RAM, `8gb_balanced`, `8gb_safe`, `cpu_only`), padrão print-only com fallback estrito apenas em evidência de OOM CUDA/GGML.
+  - Planejador e verificador de escada `-ngl` para **llama.cpp CUDA + GGUF BF16 local** em 8 GB VRAM presumida (`8gb_rtx5060ti` 24 GB RAM, `8gb_rtx4060` 32 GB RAM, `8gb_rtx2060s` orçamento conservador de 8 GB RAM/offload parcial, `8gb_balanced`, `8gb_safe`, `cpu_only`), padrão print-only com fallback estrito apenas em evidência de OOM CUDA/GGML.
 - `lib/dory2_train.py` & `scripts/dory2_train.py`:
   - Futura extensão para Opção B (`qlora_nf4`) e Opção C (`fsdp_offload`), mantendo a recusa de BF16 residente em 8 GB.
 - `lib/dory2_grpo.py` & `scripts/dory2_grpo.py`:

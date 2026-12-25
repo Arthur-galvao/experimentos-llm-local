@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import lib.dory2_serve as serve_lib
 from lib.dory2_serve import (
     DEFAULT_ALIAS,
     DEFAULT_LLAMA_NGL_8GB,
@@ -69,6 +71,8 @@ def test_setup_llama_cuda_commands() -> None:
     )
     assert len(cmds) == 5
     assert cmds[0].argv[:4] == ["git", "clone", "--branch", LLAMA_CPP_BRANCH]
+    assert "Windows nativo requer WSL2" in cmds[0].description
+    assert "llama-server.exe precompilado" in cmds[0].description
     assert cmds[1].argv == ["git", "checkout", "--detach", LLAMA_CPP_COMMIT]
     assert cmds[1].cwd == "./llama.cpp-dory"
     assert cmds[2].env["HF_UI_VERSION"] == LLAMA_CPP_UI_VERSION
@@ -78,6 +82,100 @@ def test_setup_llama_cuda_commands() -> None:
     assert cmds[3].argv[-2:] == ["--parallel", "8"]
     assert cmds[4].argv[-1] == "--list-devices"
     assert "LD_LIBRARY_PATH" in cmds[4].env
+
+
+def test_setup_llama_vulkan_commands_do_not_enable_cuda() -> None:
+    cmds = build_setup_commands(
+        SetupConfig(
+            backend="llama",
+            llama_dir="./llama.cpp-dory",
+            build_dir="build-vulkan",
+            llama_gpu_backend="vulkan",
+        )
+    )
+    assert len(cmds) == 5
+    configure = cmds[2].argv
+    assert "-DGGML_VULKAN=ON" in configure
+    assert "-DGGML_CUDA=OFF" in configure
+    assert "-DGGML_CUDA=ON" not in configure
+    assert "-DGGML_CUDA_GRAPHS=ON" not in configure
+    assert not any(arg.startswith("-DCMAKE_CUDA_ARCHITECTURES=") for arg in configure)
+    assert cmds[2].cwd == "./llama.cpp-dory"
+    assert "VULKAN" in cmds[3].description
+    assert "NVIDIA" not in cmds[4].description
+
+    with pytest.raises(ValueError, match="cuda_arch"):
+        validate_setup_config(
+            SetupConfig(backend="llama", llama_gpu_backend="vulkan", cuda_arch="89")
+        )
+
+
+def test_serve_llama_vulkan_uses_explicit_build_dir() -> None:
+    spec = build_serve_command(
+        ServeConfig(
+            backend="llama",
+            build_dir="build-vulkan",
+            llama_gpu_backend="vulkan",
+        )
+    )
+    assert spec.argv[0].endswith("build-vulkan/bin/llama-server")
+    assert spec.env["LD_LIBRARY_PATH"].endswith("build-vulkan/bin")
+    assert "VULKAN" in spec.description
+
+    with pytest.raises(ValueError, match="llama_gpu_backend"):
+        validate_serve_config(ServeConfig(backend="llama", llama_gpu_backend="metal"))
+
+
+def test_windows_llama_paths_use_exe_and_skip_ld_library_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serve_lib, "_is_windows", lambda: True)
+    monkeypatch.setattr(serve_lib, "_is_posix", lambda: False)
+
+    setup_cmds = build_setup_commands(SetupConfig(backend="llama"))
+    assert setup_cmds[4].argv[0].endswith("llama-server.exe")
+    assert "LD_LIBRARY_PATH" not in setup_cmds[4].env
+
+    spec = build_serve_command(ServeConfig(backend="llama"))
+    assert spec.argv[0].endswith("llama-server.exe")
+    assert spec.env == {}
+
+    warnings = collect_hardware_warnings(ServeConfig(backend="llama"))
+    assert any("Windows nativo" in warning for warning in warnings)
+    assert any("llama-server.exe precompilado" in warning for warning in warnings)
+
+
+def test_windows_custom_precompiled_server_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(serve_lib, "_is_windows", lambda: True)
+    monkeypatch.setattr(serve_lib, "_is_posix", lambda: False)
+    spec = build_serve_command(
+        ServeConfig(backend="llama", server=r"C:\tools\llama-server")
+    )
+    assert spec.argv[0] == r"C:\tools\llama-server.exe"
+    assert spec.env == {}
+
+    explicit = build_serve_command(
+        ServeConfig(backend="llama", server=r"C:\tools\llama-server.exe")
+    )
+    assert explicit.argv[0] == r"C:\tools\llama-server.exe"
+
+    dotted_dir = build_serve_command(
+        ServeConfig(backend="llama", server=r"C:\tools.dir\llama-server")
+    )
+    assert dotted_dir.argv[0] == r"C:\tools.dir\llama-server.exe"
+
+    with pytest.raises(ValueError, match="server"):
+        validate_serve_config(ServeConfig(backend="llama", server="  "))
+
+
+def test_posix_custom_server_library_path() -> None:
+    custom = build_serve_command(
+        ServeConfig(backend="llama", server="/opt/llama/bin/llama-server")
+    )
+    assert custom.env["LD_LIBRARY_PATH"] == "/opt/llama/bin"
+
+    bare = build_serve_command(ServeConfig(backend="llama", server="llama-server"))
+    assert bare.env == {}
 
 
 def test_setup_vllm_pinned_and_branch() -> None:
@@ -288,6 +386,44 @@ def test_execute_commands_merges_env_and_handles_failure() -> None:
         execute_commands(specs, runner=fail_runner, base_env={})
 
 
+def test_render_shell_script_windows_uses_powershell_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serve_lib, "_is_windows", lambda: True)
+    monkeypatch.setattr(serve_lib, "_is_posix", lambda: False)
+    spec = build_serve_command(
+        ServeConfig(backend="llama", server="C:/tools’dir/llama-server")
+    )
+
+    script = render_shell_script([spec])
+
+    assert "set -euo pipefail" not in script
+    assert "& 'C:/tools’’dir/llama-server.exe'" in script
+    assert "'--alias' 'dory'" in script
+    assert "LD_LIBRARY_PATH" not in script
+
+    ascii_quote = CommandSpec(argv=["C:/o'clock/llama-server.exe"]).to_powershell()
+    assert "o''clock" in ascii_quote
+
+
+def test_execute_commands_merges_ld_library_path_with_os_pathsep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(os, "pathsep", ";")
+
+    def ok_runner(argv: list[str], cwd: str | None, env: dict[str, str], check: bool) -> Any:
+        calls.append({"env": env})
+        return SimpleNamespace(returncode=0)
+
+    execute_commands(
+        [CommandSpec(argv=["echo", "ok"], env={"LD_LIBRARY_PATH": "C:/dory/bin"})],
+        runner=ok_runner,
+        base_env={"LD_LIBRARY_PATH": "C:/windows/system32"},
+    )
+    assert calls[0]["env"]["LD_LIBRARY_PATH"] == "C:/dory/bin;C:/windows/system32"
+
+
 def test_render_shell_script() -> None:
     script = render_shell_script([build_serve_command(ServeConfig(backend="llama"))])
     assert script.startswith("set -euo pipefail\n")
@@ -336,6 +472,54 @@ def test_cli_print_only_vs_execute_and_json(capsys: pytest.CaptureFixture[str]) 
     assert payload["execute"] is True
     assert len(payload["commands"]) == 1
     assert "--speculative-config" in payload["commands"][0]["argv"]
+
+
+def test_cli_vulkan_defaults_to_build_vulkan(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(
+        [
+            "--backend",
+            "llama",
+            "--llama-gpu-backend",
+            "vulkan",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    argv = payload["commands"][0]["argv"]
+    assert argv[0].endswith("build-vulkan/bin/llama-server")
+
+    rc_setup = cli.main(
+        [
+            "--action",
+            "setup",
+            "--backend",
+            "llama",
+            "--llama-gpu-backend",
+            "vulkan",
+            "--json",
+        ]
+    )
+    assert rc_setup == 0
+    setup_payload = json.loads(capsys.readouterr().out)
+    configure_argv = setup_payload["commands"][2]["argv"]
+    assert "-DGGML_VULKAN=ON" in configure_argv
+    assert "build-vulkan" in configure_argv
+
+
+def test_cli_server_override_is_passed_to_llama_command(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(
+        [
+            "--backend",
+            "llama",
+            "--server",
+            "C:/tools/llama-server.exe",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["commands"][0]["argv"][0] == "C:/tools/llama-server.exe"
 
 
 def test_cli_pins_and_validation_error(capsys: pytest.CaptureFixture[str]) -> None:

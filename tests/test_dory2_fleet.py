@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import lib.dory2_fleet as fleet_lib
 from lib.dory2_fleet import (
     FleetNode,
     apportion_shards,
     build_shard_plan,
     collect_local_diagnostic,
+    detect_system_ram_gb,
     diagnostic_to_inventory_rows,
     estimate_capacity_weight,
     load_inventory_csv,
@@ -201,6 +205,48 @@ def test_local_nvidia_smi_diagnostic_parse_and_roundtrip(tmp_path: Path) -> None
     report = validate_inventory(nodes, parse_errors=parse_errors)
     assert report.ok
     assert len(report.eligible) == 2
+
+
+def test_windows_ram_detection_uses_global_memory_status_ex(monkeypatch, tmp_path: Path) -> None:
+    total_bytes = int(15.75 * (1024**3))
+
+    class FakeKernel32:
+        @staticmethod
+        def GlobalMemoryStatusEx(status_ref) -> bool:  # noqa: N802 - nome da API Win32
+            status_ref._obj.ullTotalPhys = total_bytes
+            return True
+
+    monkeypatch.setattr(fleet_lib.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(kernel32=FakeKernel32),
+        raising=False,
+    )
+
+    assert detect_system_ram_gb(tmp_path / "missing-meminfo") == pytest.approx(15.75)
+
+
+def test_unknown_ram_exports_no_invalid_zero_rows(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(fleet_lib.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(fleet_lib, "_windows_total_phys_bytes", lambda: None)
+
+    def broken_sysconf(*_args):
+        raise OSError("sysconf unavailable")
+
+    monkeypatch.setattr(fleet_lib.os, "sysconf", broken_sysconf)
+    assert detect_system_ram_gb(tmp_path / "missing-meminfo") is None
+
+    fake_stdout = "0, NVIDIA GeForce RTX 2060 SUPER, 8192, 7000, 575.51, 7.5\n"
+
+    def fake_runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=fake_stdout, stderr="")
+
+    monkeypatch.setattr(fleet_lib, "detect_system_ram_gb", lambda: None)
+    diag = collect_local_diagnostic(host_alias="win-p2", runner=fake_runner)
+    assert diag["ram_gb"] is None
+    assert diag["ram_detection_error"]
+    assert diagnostic_to_inventory_rows(diag) == []
 
 
 def test_local_diagnostic_handles_missing_nvidia_smi() -> None:

@@ -291,6 +291,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"thinking={payload['thinking']} max_tokens={args.max_tokens}"
             )
             print(format_benchmark_report(reports))
+        total_requests = sum(int(report["total_requests"]) for report in reports)
+        failed_requests = sum(int(report["failed"]) for report in reports)
+        if total_requests > 0 and failed_requests == total_requests:
+            return 1
         return 0
 
     return 2
