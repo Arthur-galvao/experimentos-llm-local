@@ -596,6 +596,8 @@ def run_suffix_grpo_update(
         raise GrpoSuffixValidationError("micro_batch_size/updates/max_seq_len/ce_chunk_size inválidos")
     rows = _load_jsonl(cfg.batch_path)
     provenance = validate_grpo_batch_provenance(rows, cfg)
+    if suffix_module is None and not cfg.model_path:
+        raise GrpoSuffixValidationError("model_path local é obrigatório no fluxo real para validar checkpoint_fingerprint")
     _manifest, cache_refs = load_validated_grpo_cache(cfg)
 
     entries_by_key: dict[str, GrpoCacheEntryRef] = {}

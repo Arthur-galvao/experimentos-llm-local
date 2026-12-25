@@ -281,6 +281,8 @@ def test_cache_validation_is_lazy_and_checks_real_checkpoint_fingerprint(tmp_pat
 
     with pytest.raises(GrpoSuffixValidationError, match="checkpoint_fingerprint"):
         load_validated_grpo_cache(_cfg(tmp_path, batch, cache, model_path=str(model_dir)))
+    with pytest.raises(GrpoSuffixValidationError, match="model_path local é obrigatório"):
+        run_suffix_grpo_update(_cfg(tmp_path, batch, cache), tokenizer=tokenizer)
 
     cache_fp = tmp_path / "cache-with-fingerprint"
     _write_cache(cache_fp, examples, tokenizer, checkpoint_fingerprint=fingerprint)
