@@ -13,6 +13,8 @@ De acordo com o card oficial de `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16` (`
 
 ## Splits e protocolo (`lcb_official_all_tests_v2`)
 
+O identificador oficial precisa ser completo e canônico: `lcb_official_all_tests_v<N>` com `N` inteiro decimal sem zeros à esquerda e `N >= 2`. `v1`, `vX`, `v02`, versão ausente ou sufixos não são aceitos no fluxo oficial.
+
 | Split | Benchmark | Seleção de tarefas | Cache local |
 | :--- | :--- | :--- | :--- |
 | `quick` | `lcb_v6_quick` | 200 problemas mais recentes ordenados por `(contest_date, question_id)` decrescente | `data/lcb_quick.json` (schema v2) |

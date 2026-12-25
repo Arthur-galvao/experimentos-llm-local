@@ -13,6 +13,7 @@ import pytest
 from lib.dory2_gate import (
     GatePolicy,
     GateValidationError,
+    _evaluate_benchmark,
     audit_failures_from_rows,
     custom_v4_canonical_task_ids,
     evaluate_gate,
@@ -640,3 +641,90 @@ def test_lcb_full_promotes_only_with_complete_coverage_and_official_protocol(tmp
     assert bench["checks"]["protocol"] is False
     assert bench["is_pilot"] is True
     assert unofficial["verdict"] == "PILOT_ONLY"
+
+
+def _lcb_full_summary(protocol: str) -> dict[str, Any]:
+    return {
+        "baseline_summary": {
+            "n": 1055,
+            "passed_count": 950,
+            "pass_at_1": 950 / 1055,
+            "completion_tokens_total": 1_055_000,
+            "truncated_rate": 0.0,
+        },
+        "candidate_summary": {
+            "n": 1055,
+            "passed_count": 960,
+            "pass_at_1": 960 / 1055,
+            "completion_tokens_total": 422_000,
+            "truncated_rate": 0.0,
+            "empty_rate": 0.0,
+        },
+        "paired": {
+            "n_pairs": 1055,
+            "n_unique_tasks": 1055,
+            "pass_at_1_delta": {"estimate": 10 / 1055, "ci": [0.0, 0.02]},
+            "mcnemar": {"p_value_exact": 1.0},
+            "completion_tokens_ratio": {"ci": [0.35, 0.45]},
+        },
+        "seed_coverage": {
+            "n_unique_tasks_by_seed": {"42": 1055},
+            "consistent_task_set_across_seeds": True,
+        },
+        "protocol": protocol,
+    }
+
+
+def test_evaluate_benchmark_lcb_full_accepts_canonical_numeric_protocol_v2_or_newer() -> None:
+    for protocol in (
+        "protocol_id=lcb_official_all_tests_v2",
+        "protocol_id=lcb_official_all_tests_v3|harness=dory2_eval",
+    ):
+        result = _evaluate_benchmark(
+            "lcb_v6_full",
+            _lcb_full_summary(protocol),
+            GatePolicy(),
+            baseline_cap=16000,
+            candidate_cap=16000,
+            cap_override=None,
+            bench_rows=(),
+            candidate="cand",
+        )
+        assert result["n_pairs"] == 1055
+        assert result["effective_cap"] == 16000
+        assert result["checks"]["coverage"] is True
+        assert result["checks"]["cap"] is True
+        assert result["checks"]["protocol"] is True
+        assert result["is_pilot"] is False
+        assert result["passed"] is True
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        "protocol_id=lcb_official_all_tests",
+        "protocol_id=lcb_official_all_tests_v1",
+        "protocol_id=lcb_official_all_tests_vX",
+        "protocol_id=lcb_official_all_tests_v02",
+        "protocol_id=lcb_official_all_tests_v2_extra",
+        "protocol_id=lcb_public_tests_fallback_v1",
+    ],
+)
+def test_evaluate_benchmark_lcb_full_rejects_noncanonical_protocol_versions(protocol: str) -> None:
+    result = _evaluate_benchmark(
+        "lcb_v6_full",
+        _lcb_full_summary(protocol),
+        GatePolicy(),
+        baseline_cap=16000,
+        candidate_cap=16000,
+        cap_override=None,
+        bench_rows=(),
+        candidate="cand",
+    )
+    assert result["n_pairs"] == 1055
+    assert result["effective_cap"] == 16000
+    assert result["checks"]["coverage"] is True
+    assert result["checks"]["cap"] is True
+    assert result["checks"]["protocol"] is False
+    assert result["is_pilot"] is True
+    assert result["passed"] is False

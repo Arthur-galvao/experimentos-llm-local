@@ -15,6 +15,8 @@ from unittest import mock
 import pytest
 
 import lib.evals as evals
+from lib.dory2_gate import _is_official_lcb_protocol
+from lib.dory2_report import parse_record
 from lib.dory2_lcb import (
     DEFAULT_MAX_MEMORY_MB,
     DEFAULT_TIMEOUT_S,
@@ -416,6 +418,9 @@ def test_cli_info_export_and_score_end_to_end(tmp_path: Path) -> None:
         assert row["seed"] == 7
         assert row["loops"] == 2
         assert row["kv_mode"] == "last_loop"
+        parsed = parse_record(row)
+        assert "protocol_id=lcb_official_all_tests_v2" in parsed.protocol
+        assert _is_official_lcb_protocol(parsed.protocol) is True
 
     assert result_rows[0]["task_id"] == "q_new"
     assert result_rows[0]["passed"] is True
@@ -645,11 +650,19 @@ def test_score_predictions_jsonl_rejects_inflated_or_unofficial_task_metadata(tm
         score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
     assert not out_jsonl.exists()
 
-    unofficial = dict(task, protocol_id="lcb_public_tests_fallback_v1")
-    export_tasks_jsonl([unofficial], tasks_jsonl)
-    with pytest.raises(LCBIntegrityError, match="official all-tests protocol"):
-        score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
-    assert not out_jsonl.exists()
+    for bad_protocol in (
+        "lcb_public_tests_fallback_v1",
+        "lcb_official_all_tests",
+        "lcb_official_all_tests_v1",
+        "lcb_official_all_tests_vX",
+        "lcb_official_all_tests_v02",
+        "lcb_official_all_tests_v2_extra",
+    ):
+        unofficial = dict(task, protocol_id=bad_protocol)
+        export_tasks_jsonl([unofficial], tasks_jsonl)
+        with pytest.raises(LCBIntegrityError, match="official all-tests protocol"):
+            score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+        assert not out_jsonl.exists()
 
 
 
