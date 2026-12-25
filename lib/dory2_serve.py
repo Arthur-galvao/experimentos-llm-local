@@ -162,7 +162,10 @@ class CommandSpec:
     def to_powershell(self) -> str:
         """Formata o comando para PowerShell em Windows nativo."""
         def quote(value: str) -> str:
-            return "'" + value.replace("'", "''") + "'"
+            # PowerShell trata apóstrofos tipográficos como delimitadores.
+            for single_quote in "'‘’‚‛":
+                value = value.replace(single_quote, single_quote * 2)
+            return f"'{value}'"
 
         invocation = "& " + " ".join(quote(part) for part in self.argv)
         if self.env:

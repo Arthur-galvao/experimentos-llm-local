@@ -392,15 +392,18 @@ def test_render_shell_script_windows_uses_powershell_invocation(
     monkeypatch.setattr(serve_lib, "_is_windows", lambda: True)
     monkeypatch.setattr(serve_lib, "_is_posix", lambda: False)
     spec = build_serve_command(
-        ServeConfig(backend="llama", server="C:/tools dir/llama-server")
+        ServeConfig(backend="llama", server="C:/tools’dir/llama-server")
     )
 
     script = render_shell_script([spec])
 
     assert "set -euo pipefail" not in script
-    assert "& 'C:/tools dir/llama-server.exe'" in script
+    assert "& 'C:/tools’’dir/llama-server.exe'" in script
     assert "'--alias' 'dory'" in script
     assert "LD_LIBRARY_PATH" not in script
+
+    ascii_quote = CommandSpec(argv=["C:/o'clock/llama-server.exe"]).to_powershell()
+    assert "o''clock" in ascii_quote
 
 
 def test_execute_commands_merges_ld_library_path_with_os_pathsep(
