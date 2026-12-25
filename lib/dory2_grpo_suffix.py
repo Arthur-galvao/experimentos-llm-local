@@ -549,8 +549,10 @@ def _prepare_microbatch(
         collated = collate_suffix_cache_entries(entries, torch_module=torch)
     except (CacheMismatchError, SuffixValidationError) as exc:
         raise GrpoSuffixValidationError(str(exc)) from exc
+    cond_cpu = torch.as_tensor(entries[0]["cond"]).clone()
+    del entries
     batch = _move_batch_tensors(collated, device)
-    cond = torch.as_tensor(entries[0]["cond"]).to(device)
+    cond = cond_cpu.to(device)
     labels = batch["labels"]
     completion_mask = (labels[:, 1:] != IGNORE_INDEX).to(dtype=torch.float32)
     if old_logprobs_override is not None:
