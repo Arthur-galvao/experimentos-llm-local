@@ -9,7 +9,7 @@ Frente isolada, independente de Dory, para investigar tokenização voltada a PT
 1. descoberta em corpus PT-BR de treino/discovery, sem holdout;
 2. seleção em validation pela economia marginal real de tokens PT-BR;
 3. restrição de não piorar EN em validation (`token_delta_en <= 0` por padrão);
-4. roundtrip UTF-8 por documento e probes de acentos/Unicode/código sem regressão, com a sequência exata de IDs especiais preservada em todos os documentos avaliados;
+4. roundtrip UTF-8 por documento e probes de acentos/Unicode/código sem regressão, com a sequência exata de IDs especiais preservada em todos os documentos avaliados, incluindo BOS/EOS/PAD declarados no `config.json` mesmo se o tokenizer os marcar como comuns;
 5. compatibilidade estrutural de embeddings/saída quando `config.json` local for informado;
 6. confirmação única em holdout PT-BR e EN separados;
 7. validação em pós-treino, incluindo piloto pareado de compreensão com respostas reais de controle e variante, antes de qualquer afirmação semântica ou adoção.

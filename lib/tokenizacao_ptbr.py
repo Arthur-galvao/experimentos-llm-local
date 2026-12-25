@@ -567,6 +567,7 @@ def evaluate_corpus(
     *,
     max_coverage_chars: int = 512,
     include_document_results: bool = False,
+    protected_token_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """Mede compressão, roundtrip e cobertura Unicode em corpus UTF-8."""
     total_tokens = 0
@@ -581,6 +582,8 @@ def evaluate_corpus(
     document_roundtrip_exact: list[bool] = []
     document_special_id_sequences: list[tuple[int, ...]] = []
     special_ids = set(tokenizer.special_tokens.values())
+    if protected_token_ids:
+        special_ids.update(int(token_id) for token_id in protected_token_ids)
 
     for idx, text in enumerate(texts):
         validate_utf8_text(text)
@@ -1249,9 +1252,15 @@ def _language_metric_pair(
     base: TokenizerAdapterProtocol,
     variant: TokenizerAdapterProtocol,
     texts: Sequence[str],
+    *,
+    protected_token_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
-    baseline = evaluate_corpus(base, texts, include_document_results=True)
-    variant_metrics = evaluate_corpus(variant, texts, include_document_results=True)
+    baseline = evaluate_corpus(
+        base, texts, include_document_results=True, protected_token_ids=protected_token_ids
+    )
+    variant_metrics = evaluate_corpus(
+        variant, texts, include_document_results=True, protected_token_ids=protected_token_ids
+    )
     base_flags = baseline.pop("_roundtrip_exact_by_document")
     variant_flags = variant_metrics.pop("_roundtrip_exact_by_document")
     base_special_sequences = baseline.pop("_special_id_sequences_by_document")
@@ -1286,11 +1295,30 @@ def _metric_pair_report(
     variant: TokenizerAdapterProtocol,
     ptbr_texts: Sequence[str],
     en_texts: Sequence[str],
+    *,
+    protected_token_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     return {
-        "ptbr": _language_metric_pair(base, variant, ptbr_texts),
-        "en": _language_metric_pair(base, variant, en_texts),
+        "ptbr": _language_metric_pair(base, variant, ptbr_texts, protected_token_ids=protected_token_ids),
+        "en": _language_metric_pair(base, variant, en_texts, protected_token_ids=protected_token_ids),
     }
+
+
+def _model_config_control_token_ids(model_config: Mapping[str, Any] | None) -> list[int]:
+    if model_config is None:
+        return []
+    protected: set[int] = set()
+    for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        raw_ids = model_config.get(key)
+        if raw_ids is None:
+            continue
+        values = raw_ids if isinstance(raw_ids, (list, tuple)) else [raw_ids]
+        for value in values:
+            try:
+                protected.add(int(value))
+            except (TypeError, ValueError):
+                continue
+    return sorted(protected)
 
 
 
@@ -1359,6 +1387,7 @@ def run_bilingual_extension_experiment(
     else:
         baseline_kind = "external_local_adapter"
 
+    config_control_token_ids = _model_config_control_token_ids(model_config)
     discovery_pt_for_candidates = cap_documents_by_chars(pt_split["discovery"], max_discovery_chars)
     candidates = generate_ptbr_candidates(
         discovery_pt_for_candidates,
@@ -1396,7 +1425,13 @@ def run_bilingual_extension_experiment(
             if not tokens:
                 continue
             extended = ExtendedTokenizerAdapter(base_tokenizer, tokens)
-            metrics = _metric_pair_report(base_tokenizer, extended, validation_pt, validation_en)
+            metrics = _metric_pair_report(
+                base_tokenizer,
+                extended,
+                validation_pt,
+                validation_en,
+                protected_token_ids=config_control_token_ids,
+            )
             integrity = validate_extension_integrity(base_tokenizer, extended)
             pt_cmp = metrics["ptbr"]["comparison"]
             en_cmp = metrics["en"]["comparison"]
@@ -1465,7 +1500,13 @@ def run_bilingual_extension_experiment(
         if not tokens:
             continue
         extended = ExtendedTokenizerAdapter(base_tokenizer, tokens)
-        metrics = _metric_pair_report(base_tokenizer, extended, pt_split["holdout"], en_split["holdout"])
+        metrics = _metric_pair_report(
+            base_tokenizer,
+            extended,
+            pt_split["holdout"],
+            en_split["holdout"],
+            protected_token_ids=config_control_token_ids,
+        )
         integrity = validate_extension_integrity(base_tokenizer, extended)
         holdout_entries.append(
             {
@@ -1515,7 +1556,7 @@ def run_bilingual_extension_experiment(
     ]
     probe_rows: list[dict[str, Any]] = []
     probe_regressions: list[dict[str, Any]] = []
-    protected_special_ids = set(base_tokenizer.special_tokens.values())
+    protected_special_ids = set(base_tokenizer.special_tokens.values()).union(config_control_token_ids)
     for probe_index, probe in enumerate(probes):
         row: dict[str, Any] = {"probe": probe}
         for name, tok in (("baseline", base_tokenizer), ("candidate", candidate_extended)):
@@ -1638,6 +1679,7 @@ def run_bilingual_extension_experiment(
                 "roundtrip_must_not_regress": True,
                 "special_tokens_must_be_preserved": True,
                 "special_id_sequences_must_be_preserved": True,
+                "config_control_token_ids_protected": config_control_token_ids,
             },
         },
         "holdout": {

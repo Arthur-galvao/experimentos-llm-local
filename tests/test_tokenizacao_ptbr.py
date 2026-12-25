@@ -594,6 +594,64 @@ def test_special_id_sequence_comparison_blocks_inserted_boundary_special() -> No
     )
 
 
+def test_config_eos_id_is_protected_even_when_tokenizer_marks_it_common() -> None:
+    class WordBoundaryEndTokenizer(ByteTokenizerAdapter):
+        @property
+        def next_token_id(self) -> int:
+            return 301
+
+        def encode(self, text: str) -> list[int]:
+            ids: list[int] = []
+            cursor = 0
+            for match in re.finditer(r"(?<!\w)fim(?!\w)", text):
+                ids.extend(super().encode(text[cursor : match.start()]))
+                ids.append(300)
+                cursor = match.end()
+            ids.extend(super().encode(text[cursor:]))
+            return ids
+
+        def decode(self, ids) -> str:
+            output: list[str] = []
+            buffer: list[int] = []
+            for token_id in ids:
+                if token_id == 300:
+                    if buffer:
+                        output.append(super().decode(buffer))
+                        buffer.clear()
+                    output.append("fim")
+                else:
+                    buffer.append(token_id)
+            if buffer:
+                output.append(super().decode(buffer))
+            return "".join(output)
+
+    base = WordBoundaryEndTokenizer()
+    assert base.special_tokens == {}
+    extended = ExtendedTokenizerAdapter(base, ["casa"])
+    assert 300 not in base.encode("casafim")
+    assert extended.encode("casafim") == [301, 300]
+
+    pt = [f"{idx} casa casa casa casafim" for idx in range(3)]
+    en = [f"{idx} plain" for idx in range(3)]
+    report = run_bilingual_extension_experiment(
+        pt,
+        en,
+        base_tokenizer=base,
+        budgets=(1,),
+        max_token_bytes=4,
+        max_selection_chars=None,
+        model_config={"vocab_size": 320, "eos_token_id": 300, "tie_word_embeddings": True},
+    )
+    assert report["validation"]["entries"]
+    assert all(not entry["validation_gate_pass"] for entry in report["validation"]["entries"])
+    assert all(
+        entry["metrics"]["ptbr"]["comparison"]["special_id_sequence_mismatches"] == 1
+        for entry in report["validation"]["entries"]
+    )
+    assert report["validation"]["winner"] is None
+    assert report["recommendation"]["action"] == "keep_base_conservative"
+
+
 def test_explicit_empty_byte_bpe_adapter_is_synthetic_control_and_not_recommended() -> None:
     base = ByteBPETokenizerAdapter({idx: bytes([idx]) for idx in range(256)}, [])
     pt = [f"{idx} casa casa casa casaFIM" for idx in range(3)]
