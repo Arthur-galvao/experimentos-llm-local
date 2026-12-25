@@ -650,3 +650,19 @@ def test_score_predictions_jsonl_rejects_inflated_or_unofficial_task_metadata(tm
     with pytest.raises(LCBIntegrityError, match="official all-tests protocol"):
         score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
     assert not out_jsonl.exists()
+
+
+
+def test_score_predictions_jsonl_normalizes_unknown_nested_cap_for_gate(tmp_path: Path) -> None:
+    task = build_task(_sample_raw_rows()[2], split="quick")
+    tasks_jsonl = tmp_path / "tasks.jsonl"
+    preds_jsonl = tmp_path / "preds.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    export_tasks_jsonl([task], tasks_jsonl)
+    pred = _valid_prediction_for_task(task, "```python\nprint(int(input()) * 2)\n```")
+    pred["vendor_runtime"] = {"max_tokens": 16000}
+    export_tasks_jsonl([pred], preds_jsonl)
+
+    score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    row = load_jsonl(out_jsonl)[0]
+    assert row["max_new_tokens"] == 16000

@@ -687,7 +687,7 @@ def score_predictions_jsonl(
         if "truncated" in pred and not isinstance(pred["truncated"], bool):
             raise LCBIntegrityError(f"Prediction for {tid!r} has non-boolean truncated")
         try:
-            extract_max_completion_tokens(pred, ctx=f"prediction {tid}")
+            generation_cap = extract_max_completion_tokens(pred, ctx=f"prediction {tid}")
         except ReportValidationError as exc:
             raise LCBIntegrityError(f"Prediction for {tid!r} has invalid/contradictory generation cap metadata") from exc
 
@@ -731,6 +731,8 @@ def score_predictions_jsonl(
         for field in _PREDICTION_METADATA_FIELDS:
             if field in pred:
                 rec[field] = pred[field]
+        if generation_cap is not None:
+            rec["max_new_tokens"] = generation_cap
         # Identity and verdict are owned by the tasks/scorer, never by prediction metadata.
         rec["task_id"] = tid
         rec["benchmark"] = str(task.get("benchmark") or benchmark_name(str(task.get("split", "quick"))))
