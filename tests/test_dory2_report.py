@@ -649,3 +649,5 @@ def test_parse_record_rejects_malformed_generation_cap() -> None:
         parse_record(_row(max_new_tokens=True))
     with pytest.raises(ReportValidationError, match="integer generation cap"):
         parse_record(_row(generation_config={"max_tokens": "16000"}))
+    with pytest.raises(ReportValidationError, match="integer generation cap"):
+        parse_record(_row(max_new_tokens=[16000]))

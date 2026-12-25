@@ -238,22 +238,25 @@ def evidence_markers_from_row(row: dict[str, Any]) -> dict[str, bool]:
     }
 
 
-def _iter_json_objects(value: Any, path: str) -> Iterable[tuple[str, Any]]:
-    """Yield ``(path, value)`` for every scalar in a nested JSON-compatible value."""
+def _iter_generation_cap_fields(value: Any, path: str) -> Iterable[tuple[str, Any]]:
+    """Yield ``(path, value)`` for cap keys in nested JSON objects.
+
+    The value of a cap key is yielded atomically: a list/dict assigned directly to
+    `max_tokens` is malformed input, not a container of alternate caps. Lists are
+    still traversed when they contain nested metadata objects.
+    """
     if isinstance(value, dict):
         for key, child in value.items():
             child_path = f"{path}.{key}" if path else str(key)
-            if isinstance(child, (dict, list)):
-                yield from _iter_json_objects(child, child_path)
-            else:
+            if key in ("max_tokens", "max_new_tokens"):
                 yield child_path, child
+            elif isinstance(child, (dict, list)):
+                yield from _iter_generation_cap_fields(child, child_path)
     elif isinstance(value, list):
         for idx, child in enumerate(value):
-            child_path = f"{path}[{idx}]"
             if isinstance(child, (dict, list)):
-                yield from _iter_json_objects(child, child_path)
-            else:
-                yield child_path, child
+                child_path = f"{path}[{idx}]"
+                yield from _iter_generation_cap_fields(child, child_path)
 
 
 def extract_max_completion_tokens(row: dict[str, Any], ctx: str = "row") -> int | None:
@@ -265,10 +268,7 @@ def extract_max_completion_tokens(row: dict[str, Any], ctx: str = "row") -> int 
     run with a smaller budget.
     """
     values: list[tuple[str, int]] = []
-    for path, value in _iter_json_objects(row, ""):
-        key = path.rsplit(".", 1)[-1].split("[", 1)[0]
-        if key not in ("max_tokens", "max_new_tokens"):
-            continue
+    for path, value in _iter_generation_cap_fields(row, ""):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ReportValidationError(
                 f"{ctx}: field '{path}' must be an integer generation cap > 0, got {value!r}"
