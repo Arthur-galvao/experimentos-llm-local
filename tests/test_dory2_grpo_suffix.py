@@ -348,8 +348,8 @@ def test_encode_rows_accepts_truncated_tail_only_after_final_terminator(monkeypa
         )
 
     monkeypatch.setattr(grpo_suffix, "encode_sft_example", fake_encode)
-    encoded_rows, zero_token = grpo_suffix.encode_rows_for_cache(rows, object(), cfg)
-    assert len(encoded_rows) == 1 and zero_token == 0
+    encoded_rows, zero_token, untrainable = grpo_suffix.encode_rows_for_cache(rows, object(), cfg)
+    assert len(encoded_rows) == 1 and zero_token == 0 and untrainable == 0
 
     def fake_encode_before_terminator(*_args: Any, **_kwargs: Any) -> Any:
         return SimpleNamespace(
@@ -388,6 +388,37 @@ def test_suffix_grpo_update_skips_zero_token_rollout_but_keeps_group_advantage(t
     )
     assert result["trainable_rollouts"] == 2
     assert result["zero_token_rollouts_skipped"] == 1
+    assert result["untrainable_completion_rollouts_skipped"] == 1
+    assert result["cache_entries_used"] == 2
+
+
+def test_suffix_grpo_update_skips_empty_scaffold_but_preserves_cost_and_advantage(tmp_path: Path) -> None:
+    rows = [
+        _rollout("cache/seed-1", 1, True, 20),
+        _rollout("cache/seed-2", 2, False, 60),
+        _rollout("cache/seed-3", 3, False, 42),
+    ]
+    rows[2].update(empty=True, completion="<think></think>", content="", reasoning="")
+    examples, summary = build_grpo_dataset(rows, reward_cfg=GrpoRewardConfig(len_alpha=0.1), min_group_size=2)
+    assert summary["n_groups"] == 1
+    empty_row = next(row for row in examples if row["seed"] == 3)
+    assert empty_row["completion_tokens"] == 42
+    assert empty_row["reward"] == 0.0
+    assert empty_row["advantage"] != 0.0
+    assert empty_row["has_trainable_completion"] is False
+
+    batch = _write_batch(tmp_path / "batch.jsonl", examples)
+    cache = tmp_path / "cache"
+    tokenizer = SimpleHashTokenizer()
+    _write_cache(cache, examples, tokenizer)
+    result = run_suffix_grpo_update(
+        _cfg(tmp_path, batch, cache),
+        suffix_module=TinySuffixModule(),
+        tokenizer=tokenizer,
+    )
+    assert result["trainable_rollouts"] == 2
+    assert result["zero_token_rollouts_skipped"] == 0
+    assert result["untrainable_completion_rollouts_skipped"] == 1
     assert result["cache_entries_used"] == 2
 
 

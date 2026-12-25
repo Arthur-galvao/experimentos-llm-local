@@ -405,17 +405,20 @@ def encode_rows_for_cache(
     rows: Sequence[Mapping[str, Any]],
     tokenizer: Any,
     cfg: GrpoSuffixUpdateConfig,
-) -> tuple[list[tuple[Mapping[str, Any], Any]], int]:
-    """Tokeniza rollouts treináveis; zero-token é relatado e truncado é rejeitado."""
+) -> tuple[list[tuple[Mapping[str, Any], Any]], int, int]:
+    """Tokeniza rollouts treináveis e separa custo zero de outras exclusões de loss."""
     encoded_rows: list[tuple[Mapping[str, Any], Any]] = []
     zero_token = 0
+    untrainable_completion = 0
     for row in rows:
         if row.get("truncated"):
             raise GrpoSuffixValidationError(
                 "rollout truncado rejeitado: terminador/EOS adicionado na codificação não prova tokens da política geradora"
             )
         if not row.get("has_trainable_completion") or int(row.get("completion_tokens") or 0) == 0:
-            zero_token += 1
+            untrainable_completion += 1
+            if int(row.get("completion_tokens") or 0) == 0:
+                zero_token += 1
             continue
         try:
             encoded = encode_sft_example(
@@ -444,12 +447,12 @@ def encode_rows_for_cache(
                     "aumente max_seq_len"
                 )
         if encoded.supervised_tokens <= 0:
-            zero_token += 1
+            untrainable_completion += 1
             continue
         encoded_rows.append((row, encoded))
     if not encoded_rows:
         raise GrpoSuffixValidationError("nenhum rollout com tokens supervisionados treináveis no batch")
-    return encoded_rows, zero_token
+    return encoded_rows, zero_token, untrainable_completion
 
 
 def make_suffix_cfg(cfg: GrpoSuffixUpdateConfig) -> Dory2SuffixConfig:
@@ -602,7 +605,7 @@ def run_suffix_grpo_update(
 
     if tokenizer is None:
         tokenizer = load_real_tokenizer(make_suffix_cfg(cfg))
-    encoded_rows, zero_token = encode_rows_for_cache(rows, tokenizer, cfg)
+    encoded_rows, zero_token, untrainable_completion = encode_rows_for_cache(rows, tokenizer, cfg)
 
     paired: list[tuple[Mapping[str, Any], GrpoCacheEntryRef]] = []
     active_lens: dict[str, int] = {}
@@ -721,6 +724,7 @@ def run_suffix_grpo_update(
         "updates": updates,
         "trainable_rollouts": len(paired),
         "zero_token_rollouts_skipped": zero_token,
+        "untrainable_completion_rollouts_skipped": untrainable_completion,
         "cache_entries_total": len(cache_refs),
         "cache_entries_used": len(paired),
         "cache_entries_unused": len(cache_refs) - len(paired),
