@@ -9,12 +9,12 @@ Frente isolada, independente de Dory, para investigar tokenização voltada a PT
 1. descoberta em corpus PT-BR de treino/discovery, sem holdout;
 2. seleção em validation pela economia marginal real de tokens PT-BR;
 3. restrição de não piorar EN em validation (`token_delta_en <= 0` por padrão);
-4. roundtrip UTF-8 por documento e probes de acentos/Unicode/código sem regressão, com tokens especiais preservados;
+4. roundtrip UTF-8 por documento e probes de acentos/Unicode/código sem regressão, com a sequência exata de IDs especiais preservada em todos os documentos avaliados;
 5. compatibilidade estrutural de embeddings/saída quando `config.json` local for informado;
 6. confirmação única em holdout PT-BR e EN separados;
 7. validação em pós-treino, incluindo piloto pareado de compreensão com respostas reais de controle e variante, antes de qualquer afirmação semântica ou adoção.
 
-Se qualquer gate falhar, o default é **manter a base inalterada**. Mesmo quando passa, o resultado é apenas **candidato para validação em pós-treino**: economia isolada de tokens não autoriza adoção. O controle sintético byte-BPE serve à experimentação offline, mas não autoriza recomendação de candidato para tokenizer real.
+Se qualquer gate falhar, o default é **manter a base inalterada**. Mesmo quando passa, o resultado é apenas **candidato para validação em pós-treino**: economia isolada de tokens não autoriza adoção. O controle sintético byte-BPE serve à experimentação offline, mas não autoriza recomendação de candidato para tokenizer real; isso vale tanto para a referência treinada implicitamente quanto para um `ByteBPETokenizerAdapter` passado explicitamente.
 
 **Por que append-only para preservar EN:** o trabalho Cabrita treinou um tokenizer PT, manteve todos os tokens do tokenizer original, anexou tokens PT ausentes até 52k e expandiu embedding/head no final sem alterar o mapeamento antigo. Isso é diretamente alinhado ao objetivo PT-BR + preservação de EN. Em contraste, uma troca completa para tokenizer monolingue PT-BR pode comprimir melhor PT, mas quebra a correspondência token→embedding e exige adaptação muito mais invasiva.
 
@@ -124,7 +124,7 @@ python -m scripts.tokenizacao_ptbr \
   --output resultados/tokenizacao_ptbr.json
 ```
 
-Sem `--tokenizer-json`, o protótipo treina um byte-BPE de referência somente no discovery combinado, com orçamento de caracteres dividido entre PT-BR e EN. Ele é um controle sintético offline, não um tokenizer de produção, e o relatório bloqueia recomendação de candidato nesse modo.
+Sem `--tokenizer-json`, o protótipo treina um byte-BPE de referência somente no discovery combinado, com orçamento de caracteres dividido entre PT-BR e EN. Ele é um controle sintético offline, não um tokenizer de produção, e o relatório bloqueia recomendação de candidato nesse modo; passar um byte-BPE stdlib explícito tem o mesmo bloqueio.
 
 ### Tokenizer Hugging Face local
 
@@ -156,7 +156,7 @@ Parâmetros importantes:
 
 Interpretação dos campos principais do JSON:
 
-- `validation.entries[]`: comparação dos budgets/estratégias na validation completa;
+- `validation.entries[]`: comparação dos budgets/estratégias na validation completa, incluindo igualdade documento a documento da sequência de IDs especiais entre controle e variante;
 - `validation.winner`: campeão escolhido sem ver holdout;
 - `selection.greedy_validation_characters`: recorte usado apenas na busca greedy, contrastado com `validation_characters` completo;
 - `holdout.baseline_metrics`: controle inalterado em PT-BR e EN;
@@ -214,7 +214,7 @@ Formato de resposta JSONL:
 {"task_id":"pt-format-001","arm":"variant","response":"...","synthetic":false}
 ```
 
-Tipos de checks implementados: `contains_all`, `contains_any`, `not_contains`, `regex`, `line_count`, `starts_with`, `ends_with`, `char_count`, `json_keys`. Uma tarefa passa somente se todos os checks passarem. O validador rejeita `response` não-string, resposta para `task_id` inexistente e qualquer `pair_id` sem exatamente uma tarefa PT-BR e uma EN. O relatório separa acurácia por língua e por classe de resposta (`synthetic`, `real`, `unlabeled`), lista regressões/melhoras individuais contra o controle e inclui SHA-256/tamanho da resposta de cada braço para auditoria contra o arquivo de entrada.
+Tipos de checks implementados: `contains_all`, `contains_any`, `not_contains`, `regex`, `line_count`, `starts_with`, `ends_with`, `char_count`, `json_keys`. Uma tarefa passa somente se todos os checks passarem. `json_keys` usa JSON estrito: `NaN`, `Infinity` e `-Infinity` são inválidos. O validador rejeita `response` não-string, resposta para `task_id` inexistente e qualquer `pair_id` sem exatamente uma tarefa PT-BR e uma EN. O relatório separa acurácia por língua e por classe de resposta (`synthetic`, `real`, `unlabeled`), lista regressões/melhoras individuais contra o controle e inclui SHA-256/tamanho da resposta de cada braço para auditoria contra o arquivo de entrada.
 
 Para uso real em pós-treino:
 

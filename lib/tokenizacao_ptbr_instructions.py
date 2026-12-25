@@ -15,6 +15,10 @@ from typing import Any, Mapping, Sequence
 INSTRUCTION_SCHEMA_VERSION = "tokenizacao_ptbr_instructions.v1"
 
 
+def _reject_non_finite_json_constant(value: str) -> Any:
+    raise ValueError(f"Constante JSON não finita não permitida: {value}")
+
+
 def _match_value(text: str, value: str, case_sensitive: bool) -> bool:
     if case_sensitive:
         return value in text
@@ -87,8 +91,8 @@ def score_instruction_check(response: str, check: Mapping[str, Any]) -> dict[str
         detail.update({"count": len(response), "min": minimum, "max": maximum})
     elif check_type == "json_keys":
         try:
-            parsed = json.loads(response)
-        except json.JSONDecodeError:
+            parsed = json.loads(response, parse_constant=_reject_non_finite_json_constant)
+        except (json.JSONDecodeError, ValueError):
             parsed = None
         required = sorted(str(v) for v in check.get("required", []))
         exact = bool(check.get("exact", False))

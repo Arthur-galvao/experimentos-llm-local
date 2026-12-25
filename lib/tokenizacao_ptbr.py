@@ -1515,6 +1515,7 @@ def run_bilingual_extension_experiment(
     ]
     probe_rows: list[dict[str, Any]] = []
     probe_regressions: list[dict[str, Any]] = []
+    protected_special_ids = set(base_tokenizer.special_tokens.values())
     for probe_index, probe in enumerate(probes):
         row: dict[str, Any] = {"probe": probe}
         for name, tok in (("baseline", base_tokenizer), ("candidate", candidate_extended)):
@@ -1522,9 +1523,11 @@ def run_bilingual_extension_experiment(
                 row[name] = None
                 continue
             try:
+                ids = tok.encode(probe)
                 row[name] = {
-                    "tokens": len(tok.encode(probe)),
-                    "roundtrip_exact": tok.decode(tok.encode(probe)) == probe,
+                    "tokens": len(ids),
+                    "roundtrip_exact": tok.decode(ids) == probe,
+                    "special_id_sequence": [token_id for token_id in ids if token_id in protected_special_ids],
                 }
             except Exception as exc:
                 row[name] = {"error": f"{type(exc).__name__}: {exc}"}
@@ -1539,6 +1542,8 @@ def run_bilingual_extension_experiment(
                     regression_reasons.append("roundtrip_exact_lost")
                 if int(candidate_probe.get("tokens") or 0) > int(baseline_probe.get("tokens") or 0):
                     regression_reasons.append("token_count_increased")
+                if candidate_probe.get("special_id_sequence") != baseline_probe.get("special_id_sequence"):
+                    regression_reasons.append("special_id_sequence_changed")
         row["regression_vs_baseline"] = bool(regression_reasons)
         if regression_reasons:
             probe_regressions.append({"probe_index": probe_index, "reasons": regression_reasons})
@@ -1632,6 +1637,7 @@ def run_bilingual_extension_experiment(
                 "min_ptbr_improvement_ratio": min_ptbr_improvement_ratio,
                 "roundtrip_must_not_regress": True,
                 "special_tokens_must_be_preserved": True,
+                "special_id_sequences_must_be_preserved": True,
             },
         },
         "holdout": {

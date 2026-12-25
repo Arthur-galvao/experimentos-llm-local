@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 
@@ -547,6 +548,74 @@ def test_validation_gate_uses_full_en_after_capped_greedy_selection() -> None:
     assert report["validation"]["winner"] is None
 
 
+def test_special_id_sequence_comparison_blocks_inserted_boundary_special() -> None:
+    class WordBoundaryFIMTokenizer(ByteBPETokenizerAdapter):
+        def __init__(self) -> None:
+            super().__init__({idx: bytes([idx]) for idx in range(256)}, [], {"FIM": 256})
+
+        def encode(self, text: str) -> list[int]:
+            ids: list[int] = []
+            cursor = 0
+            for match in re.finditer(r"(?<!\w)FIM(?!\w)", text):
+                ids.extend(self._encode_chunk(text[cursor : match.start()]))
+                ids.append(256)
+                cursor = match.end()
+            ids.extend(self._encode_chunk(text[cursor:]))
+            return ids
+
+    base = WordBoundaryFIMTokenizer()
+    extended = ExtendedTokenizerAdapter(base, ["casa"])
+    assert 256 not in base.encode("casaFIM")
+    assert extended.encode("casaFIM") == [257, 256]
+
+    pt = [f"{idx} casa casa casa casaFIM" for idx in range(3)]
+    en = [f"{idx} plain" for idx in range(3)]
+    report = run_bilingual_extension_experiment(
+        pt,
+        en,
+        base_tokenizer=base,
+        budgets=(1,),
+        max_token_bytes=4,
+        max_selection_chars=None,
+    )
+    assert report["validation"]["entries"]
+    assert all(not entry["validation_gate_pass"] for entry in report["validation"]["entries"])
+    for entry in report["validation"]["entries"]:
+        comparison = entry["metrics"]["ptbr"]["comparison"]
+        assert comparison["special_id_sequence_mismatches"] == 1
+        assert comparison["special_id_sequence_mismatch_examples"] == [
+            {"document_index": 0, "baseline_special_ids": [], "variant_special_ids": [256]}
+        ]
+    assert report["validation"]["winner"] is None
+    assert report["recommendation"]["action"] == "keep_base_conservative"
+    assert all(
+        row["metrics"]["ptbr"]["comparison"]["special_id_sequence_mismatches"] == 1
+        for row in report["holdout"]["entries"]
+    )
+
+
+def test_explicit_empty_byte_bpe_adapter_is_synthetic_control_and_not_recommended() -> None:
+    base = ByteBPETokenizerAdapter({idx: bytes([idx]) for idx in range(256)}, [])
+    pt = [f"{idx} casa casa casa casaFIM" for idx in range(3)]
+    en = [f"{idx} plain" for idx in range(3)]
+    report = run_bilingual_extension_experiment(
+        pt,
+        en,
+        base_tokenizer=base,
+        budgets=(1,),
+        max_token_bytes=4,
+        max_selection_chars=None,
+    )
+    assert report["baseline_control"]["kind"] == "synthetic_explicit_byte_bpe_adapter"
+    assert report["baseline_control"]["synthetic_reference"] is True
+    assert report["baseline_control"]["candidate_recommendation_allowed"] is False
+    assert report["validation"]["winner"] is not None
+    assert any(entry["validation_gate_pass"] for entry in report["validation"]["entries"])
+    assert report["recommendation"]["action"] == "keep_base_conservative"
+    assert report["recommendation"]["extension_tokens"] == []
+    assert any("controle sintético" in reason for reason in report["recommendation"]["blocked_reasons"])
+
+
 def test_bilingual_experiment_conservatively_keeps_base_without_candidates() -> None:
     pt = [f"documento único {idx} com palavras variadas" for idx in range(8)]
     en = [f"unique document {idx} with varied words" for idx in range(8)]
@@ -672,6 +741,12 @@ def test_instruction_check_types_are_verifiable() -> None:
     assert score_instruction_check("prefix body", {"type": "starts_with", "value": "prefix"})["passed"] is True
     assert score_instruction_check("body suffix", {"type": "ends_with", "value": "suffix"})["passed"] is True
     assert score_instruction_check('{"a": 1}', {"type": "json_keys", "required": ["a"], "exact": True})["passed"] is True
+    for constant in ("NaN", "Infinity", "-Infinity"):
+        non_finite = score_instruction_check(
+            '{"a": ' + constant + '}', {"type": "json_keys", "required": ["a"], "exact": True}
+        )
+        assert non_finite["passed"] is False
+        assert non_finite["detail"]["keys"] == []
     bad = score_instruction_check("x", {"type": "unsupported"})
     assert bad["passed"] is False
     assert "não suportado" in bad["detail"]["error"]
