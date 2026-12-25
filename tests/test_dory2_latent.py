@@ -158,6 +158,7 @@ def test_cli_demo_and_exported_states(tmp_path: Path) -> None:
     rep = run_cli(["--mode", "demo", "--dim", "32", "--samples", "48", "--enforce-so", "--output-json", str(out_json)])
     assert out_json.exists()
     loaded = json.loads(out_json.read_text(encoding="utf-8"))
+    assert loaded["synthetic"] is True and loaded["pilot_only"] is True
     assert loaded["f4"]["arms"]["feedback"]["final_vs_init_cosine"] > loaded["f4"]["arms"]["random_control"]["final_vs_init_cosine"]
     assert loaded["f6_alignment"]["test_gain_cos_over_control"] > 0.2
     assert rep["f6_evolution"]["train_best_cosine"] >= rep["f6_evolution"]["train_init_cosine"]
@@ -175,4 +176,5 @@ def test_cli_demo_and_exported_states(tmp_path: Path) -> None:
     )
     parsed = json.loads(proc.stdout)
     assert parsed["source"] == str(npz_path)
+    assert parsed["synthetic"] is False and parsed["pilot_only"] is True
     assert parsed["f6_alignment"]["true_pair"]["det_q"] == pytest.approx(1.0, abs=1e-6)

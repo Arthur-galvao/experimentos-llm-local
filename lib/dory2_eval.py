@@ -46,6 +46,24 @@ REQUIRED_RESULT_FIELDS = (
     "kv_mode",
 )
 
+# Campos controlados pelo runner/avaliador. `extra_meta` nunca pode substituí-los,
+# pois isso quebraria a auditoria e a comparação estrita de retomada.
+RESERVED_EXTRA_META_KEYS = frozenset({
+    "task_id", "task_sha256", "benchmark", "arm", "seed", "passed",
+    "prompt_tokens", "completion_tokens", "reasoning_tokens", "reasoning_tokens_reported",
+    "elapsed_s", "truncated", "empty", "finish_reason", "model", "loops", "kv_mode",
+    "thinking", "per_request_loops", "max_tokens", "temperature", "top_p",
+    "shard_index", "num_shards", "eval_protocol", "sandbox_timeout_s",
+    "eval_elapsed_s", "timed_out", "memory_exceeded", "error_type", "error_detail",
+    "content", "reasoning", "meta", "tier", "family",
+})
+
+PROVENANCE_EXTRA_META_KEYS = frozenset({
+    "host", "gguf_sha256", "ctx_size", "gpu_layers", "cache_type_k", "cache_type_v",
+    "git_sha", "loops_source", "kv_mode_source",
+})
+LEGACY_MANUAL_SOURCE_KEYS = frozenset({"loops_source", "kv_mode_source"})
+
 GenerateFn = Callable[..., dict[str, Any]]
 
 _BENCHMARK_ALIASES: dict[str, str] = {
@@ -65,6 +83,26 @@ _BENCHMARK_ALIASES: dict[str, str] = {
     "custom_v4_full": "custom_v4_full",
     "custom_full": "custom_v4_full",
 }
+
+
+def validate_extra_meta(extra_meta: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Valida metadados extras de topo sem permitir colisão com campos reservados."""
+    if extra_meta is None:
+        return None
+    if not isinstance(extra_meta, dict):
+        raise ValueError("extra_meta deve ser dict ou None")
+    invalid_keys = [key for key in extra_meta if not isinstance(key, str) or not key.strip()]
+    if invalid_keys:
+        raise ValueError(f"extra_meta contém chaves inválidas: {invalid_keys!r}")
+    collisions = sorted(set(extra_meta) & RESERVED_EXTRA_META_KEYS)
+    if collisions:
+        raise ValueError(f"extra_meta não pode sobrescrever campos reservados: {collisions}")
+    try:
+        # Normaliza pela representação JSON persistida para que a checagem de
+        # retomada compare exatamente o que foi gravado no JSONL.
+        return json.loads(json.dumps(extra_meta, ensure_ascii=False, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"extra_meta deve ser serializável em JSON: {exc}") from exc
 
 
 class InfraError(RuntimeError):
@@ -243,6 +281,7 @@ def _validate_existing_record(
     path: Path,
     config: EvalConfig,
     extra_meta: dict[str, Any] | None = None,
+    legacy_matrix_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise ResumeIntegrityError(f"Linha {lineno} de {path} não é um objeto JSON.")
@@ -283,10 +322,65 @@ def _validate_existing_record(
     for name in ("temperature", "top_p", "shard_index", "num_shards"):
         if name in obj and obj[name] != getattr(config, name):
             raise ResumeIntegrityError(f"{path}:{lineno}: {name} incompatível na retomada")
-    for key, expected in (extra_meta or {}).items():
+    extra_meta = extra_meta or {}
+    declared_source = "loops_source" in obj or "kv_mode_source" in obj
+    effective_legacy_matrix_meta = None if declared_source else legacy_matrix_meta
+    missing_provenance = sorted(
+        key for key in PROVENANCE_EXTRA_META_KEYS
+        if key in obj and key not in extra_meta
+    )
+    if missing_provenance:
+        raise ResumeIntegrityError(
+            f"{path}:{lineno}: metadados de procedência obrigatórios omitidos na retomada: "
+            f"{missing_provenance}"
+        )
+    if effective_legacy_matrix_meta:
+        omitted_legacy = sorted(
+            key for key, value in effective_legacy_matrix_meta.items()
+            if value is not None and key not in extra_meta
+        )
+        if omitted_legacy:
+            raise ResumeIntegrityError(
+                f"{path}:{lineno}: JSONL legado de matrix exige metadados do manifesto na retomada: "
+                f"{omitted_legacy}"
+            )
+    for key, expected in extra_meta.items():
         if obj.get(key) != expected:
+            if key not in obj and effective_legacy_matrix_meta is not None:
+                if effective_legacy_matrix_meta.get(key) != expected:
+                    raise ResumeIntegrityError(f"{path}:{lineno}: {key} incompatível com manifesto legado")
+                continue
+            if key in LEGACY_MANUAL_SOURCE_KEYS and expected == "manual_cli" and key not in obj:
+                # JSONLs manuais anteriores à telemetria não tinham como declarar a origem.
+                continue
             raise ResumeIntegrityError(f"{path}:{lineno}: {key} incompatível na retomada")
     return obj
+
+
+def _legacy_matrix_meta_from_manifest(output_path: Path) -> dict[str, Any] | None:
+    """Reconstrói procedência de JSONLs de matrix anteriores aos campos por registro."""
+    manifest_path = output_path.parent / "run.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ResumeIntegrityError(f"Manifesto ilegível ao lado de {output_path}: {exc}") from exc
+    if not isinstance(manifest, dict) or not manifest.get("gguf_sha256"):
+        return None
+    meta: dict[str, Any] = {
+        "git_sha": manifest.get("git_sha"),
+        "gguf_sha256": manifest.get("gguf_sha256"),
+        "ctx_size": manifest.get("context"),
+        "gpu_layers": manifest.get("gpu_layers"),
+        "cache_type_k": manifest.get("cache_type_k"),
+        "cache_type_v": manifest.get("cache_type_v"),
+        "loops_source": "matrix_server",
+        "kv_mode_source": "matrix_server",
+    }
+    if manifest.get("host"):
+        meta["host"] = manifest["host"]
+    return meta
 
 
 def load_existing_results(
@@ -315,6 +409,7 @@ def load_existing_results(
         return {}
 
     lines = raw_bytes.splitlines(keepends=True)
+    legacy_matrix_meta = _legacy_matrix_meta_from_manifest(path)
     records: dict[str, dict[str, Any]] = {}
     valid_byte_end = 0
     truncated_tail = False
@@ -341,7 +436,10 @@ def load_existing_results(
                 f"JSON corrompido no meio do arquivo {path} (linha {lineno}): {exc}"
             ) from exc
 
-        record = _validate_existing_record(obj, lineno=lineno, path=path, config=config, extra_meta=extra_meta)
+        record = _validate_existing_record(
+            obj, lineno=lineno, path=path, config=config,
+            extra_meta=extra_meta, legacy_matrix_meta=legacy_matrix_meta,
+        )
         if record["task_id"] in records:
             raise ResumeIntegrityError(f"{path}:{lineno}: task_id duplicado")
         records[record["task_id"]] = record
@@ -429,6 +527,17 @@ def _validate_generation_response(resp: Any, task_id: str) -> dict[str, Any]:
     if not isinstance(resp["empty"], bool):
         raise InfraError(f"Campo 'empty' inválido para {task_id}: esperado bool")
 
+    finish_reason = resp.get("finish_reason")
+    if finish_reason is not None:
+        if not isinstance(finish_reason, str) or not finish_reason.strip():
+            raise InfraError(f"Campo 'finish_reason' inválido para {task_id}: esperado str não vazio ou None")
+        finish_reason = finish_reason.strip()
+        if finish_reason.lower() in {"abort", "error"}:
+            raise InfraError(
+                f"Geração de {task_id} terminou com finish_reason={finish_reason!r}; "
+                "isso é falha de infraestrutura, não erro do modelo"
+            )
+
     validated = {
         "content": resp["content"],
         "reasoning": resp["reasoning"],
@@ -438,6 +547,7 @@ def _validate_generation_response(resp: Any, task_id: str) -> dict[str, Any]:
         "elapsed_s": float(resp["elapsed_s"]),
         "truncated": bool(resp["truncated"]),
         "empty": bool(resp["empty"]),
+        "finish_reason": finish_reason,
     }
     if "meta" in resp:
         if not isinstance(resp["meta"], dict):
@@ -525,6 +635,7 @@ def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
     prompt_tokens = sum(int(r.get("prompt_tokens", 0)) for r in records)
     completion_tokens = sum(int(r.get("completion_tokens", 0)) for r in records)
     elapsed_s = round(sum(float(r.get("elapsed_s", 0.0)) for r in records), 4)
+    reasoning_reported = sum(1 for r in records if r.get("reasoning_tokens") is not None)
     return {
         "total": total,
         "passed": passed,
@@ -534,6 +645,8 @@ def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
         "total_prompt_tokens": prompt_tokens,
         "total_completion_tokens": completion_tokens,
         "total_elapsed_s": elapsed_s,
+        "reasoning_tokens_reported": reasoning_reported,
+        "reasoning_tokens_missing": total - reasoning_reported,
     }
 
 
@@ -547,6 +660,7 @@ def run_eval(
     extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Executa avaliação completa ou retomada para o shard configurado."""
+    extra_meta = validate_extra_meta(extra_meta)
     out_path = Path(output_path)
     if tasks is None and tasks_file is None and config.benchmark in ("custom_v4", "custom_v4_full"):
         selected = _custom_tasks(config.benchmark, config.shard_index, config.num_shards, config.limit)
@@ -612,6 +726,8 @@ def run_eval(
             "prompt_tokens": gen["prompt_tokens"],
             "completion_tokens": gen["completion_tokens"],
             "reasoning_tokens": gen["reasoning_tokens"],
+            "reasoning_tokens_reported": gen["reasoning_tokens"] is not None,
+            "finish_reason": gen["finish_reason"],
             "elapsed_s": round(gen["elapsed_s"], 4),
             "truncated": gen["truncated"],
             "empty": gen["empty"],
