@@ -16,6 +16,7 @@ from lib.dory2_fit import (
     render_plan_text,
     write_manifest,
 )
+from lib.dory2_serve import VALID_LLAMA_GPU_BACKENDS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,7 +31,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--server", default=None, help="Sobrescreve apenas o executável llama-server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--gpu", type=int, default=0, help="Índice local exposto em CUDA_VISIBLE_DEVICES")
+    parser.add_argument(
+        "--gpu",
+        type=int,
+        default=0,
+        help="Índice local exposto em CUDA_VISIBLE_DEVICES (CUDA) ou GGML_VK_VISIBLE_DEVICES (Vulkan)",
+    )
     parser.add_argument("--loops", type=int, choices=(1, 2, 3, 4), default=2)
     parser.add_argument("--kv-mode", choices=("per_loop", "last_loop"), default="last_loop")
     parser.add_argument("--ctx-size", type=int, default=4096)
@@ -38,7 +44,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--alias", default="dory")
     parser.add_argument("--llama-dir", default="./llama.cpp-dory")
-    parser.add_argument("--build-dir", default="build-cuda")
+    parser.add_argument(
+        "--build-dir",
+        default=None,
+        help="Subdiretório de build (padrão: build-cuda para CUDA, build-vulkan para Vulkan)",
+    )
+    parser.add_argument(
+        "--llama-gpu-backend",
+        choices=VALID_LLAMA_GPU_BACKENDS,
+        default="cuda",
+        help="Backend GPU do llama.cpp: cuda (padrão) ou vulkan (explícito/experimental)",
+    )
     parser.add_argument("--probe-prompt", default="Responda apenas: ok")
     parser.add_argument("--startup-timeout", type=float, default=120.0)
     parser.add_argument("--request-timeout", type=float, default=120.0)
@@ -51,6 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def config_from_args(args: argparse.Namespace) -> FitConfig:
     ladder = parse_ngl_ladder(args.ngl_ladder) if args.ngl_ladder else None
+    build_dir = args.build_dir or (
+        "build-vulkan" if args.llama_gpu_backend == "vulkan" else "build-cuda"
+    )
     return FitConfig(
         model_path=args.model_path,
         profile=args.profile,
@@ -66,7 +85,8 @@ def config_from_args(args: argparse.Namespace) -> FitConfig:
         seed=args.seed,
         alias=args.alias,
         llama_dir=args.llama_dir,
-        build_dir=args.build_dir,
+        build_dir=build_dir,
+        llama_gpu_backend=args.llama_gpu_backend,
         probe_prompt=args.probe_prompt,
         startup_timeout=args.startup_timeout,
         request_timeout=args.request_timeout,

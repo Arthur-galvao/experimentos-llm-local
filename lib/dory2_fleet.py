@@ -610,8 +610,43 @@ NVIDIA_SMI_QUERY_CMD = (
 )
 
 
+def _windows_total_phys_bytes() -> int | None:
+    """Lê RAM total no Windows via GlobalMemoryStatusEx; retorna None fora do Windows ou em falha."""
+    if platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        kernel32 = ctypes.windll.kernel32
+        if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        total = int(status.ullTotalPhys)
+        return total if total > 0 else None
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
+
+
 def detect_system_ram_gb(meminfo_path: str | Path = "/proc/meminfo") -> float | None:
     """Lê memória RAM total do sistema em GiB sem dependências externas."""
+    if platform.system() == "Windows":
+        total_bytes = _windows_total_phys_bytes()
+        if total_bytes is not None:
+            return round(total_bytes / (1024.0 ** 3), 2)
     p = Path(meminfo_path)
     if p.exists():
         try:
@@ -676,6 +711,11 @@ def collect_local_diagnostic(
     run_fn = runner or subprocess.run
     hostname = host_alias or socket.gethostname()
     ram_gb = detect_system_ram_gb()
+    ram_detection_error = None
+    if ram_gb is None:
+        ram_detection_error = (
+            "RAM total não detectada; linhas de inventário não serão exportadas com valor fabricado."
+        )
 
     nvidia_smi_available = False
     gpus: list[dict[str, Any]] = []
@@ -711,6 +751,7 @@ def collect_local_diagnostic(
         "os": platform.platform(),
         "python_version": platform.python_version(),
         "ram_gb": ram_gb,
+        "ram_detection_error": ram_detection_error,
         "nvidia_smi_available": nvidia_smi_available,
         "gpu_count": len(gpus),
         "gpus": gpus,
@@ -727,7 +768,12 @@ def diagnostic_to_inventory_rows(
     """Converte um diagnóstico local em linhas compatíveis com o CSV de inventário da frota."""
     host = str(diag.get("host") or "local-host")
     ram_gb = diag.get("ram_gb")
-    ram_val = ram_gb if isinstance(ram_gb, (int, float)) and ram_gb > 0 else 0.0
+    if not (isinstance(ram_gb, (int, float)) and ram_gb > 0):
+        # Nunca fabricar 0 GB: um CSV assim era gravado e depois rejeitado pela
+        # própria validação. Sem medida real de RAM, omitir as linhas é o fallback
+        # seguro; o diagnóstico JSON registra ram_detection_error.
+        return []
+    ram_val = float(ram_gb)
     rows: list[dict[str, Any]] = []
     for gpu in diag.get("gpus") or []:
         rows.append(

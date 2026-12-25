@@ -64,6 +64,38 @@ def test_extract_raw_code_and_think_block() -> None:
     assert extract_python_code("") == ""
 
 
+def test_extract_uses_last_think_close_but_not_fenced_code_literal() -> None:
+    multiple = (
+        "<think>first draft</think> middle draft</think>\n"
+        "```python\nprint(1)\n```"
+    )
+    assert extract_python_code(multiple) == "print(1)"
+
+    literal = (
+        "<think>short reasoning</think>\n"
+        "```python\nx = \"</think>\"\nprint(x)\n```"
+    )
+    assert extract_python_code(literal) == 'x = "</think>"\nprint(x)'
+
+    same_line_fence = (
+        "<think>short reasoning</think>```python\n"
+        "x = \"</think>\"\nprint(x)\n```"
+    )
+    assert extract_python_code(same_line_fence) == 'x = "</think>"\nprint(x)'
+
+    inline_citation = (
+        "<think>draft menciona ```</think>``` como literal\n"
+        "</think>\n```python\nprint(1)\n```"
+    )
+    assert extract_python_code(inline_citation) == "print(1)"
+
+    backticks_before_close = (
+        "<think>uso ```python para código</think>```python\n"
+        "x = \"</think>\"\nprint(x)\n```"
+    )
+    assert extract_python_code(backticks_before_close) == 'x = "</think>"\nprint(x)'
+
+
 # --- EvalPlus (Windows e POSIX) -------------------------------------------------------------------
 def _evalplus_kwargs() -> dict:
     base, plus = [[1, 2], [3, 4]], [[5, 6], [-1, 1]]

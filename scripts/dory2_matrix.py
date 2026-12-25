@@ -17,7 +17,7 @@ import sys
 import time
 from lib.dory2_eval import SUPPORTED_BENCHMARKS
 from lib.dory2_client import Dory2ClientError, list_models
-from lib.dory2_serve import VALID_CACHE_TYPES, ServeConfig, build_serve_command
+from lib.dory2_serve import VALID_CACHE_TYPES, VALID_LLAMA_GPU_BACKENDS, ServeConfig, build_serve_command
 
 # Mesmo K em ambas as modalidades de cache quando se mede o efeito do cache.
 ARMS = {
@@ -65,15 +65,24 @@ def shards_for(plan: Path | None, host: str | None, gpu: int = 0) -> list[tuple[
     return sorted(selected)
 
 
+def gpu_env_name(llama_gpu_backend: str) -> str:
+    if llama_gpu_backend == "vulkan":
+        return "GGML_VK_VISIBLE_DEVICES"
+    return "CUDA_VISIBLE_DEVICES"
+
+
 @contextmanager
-def server(command: list[str], port: int, timeout: int, gpu: int):
+def server(command: list[str], port: int, timeout: int, gpu: int, llama_gpu_backend: str = "cuda"):
     # Uma porta ocupada poderia atribuir respostas de outro modelo ao experimento.
     with socket.socket() as probe:
         if os.name == "posix":
             # Permite reutilizar a porta em TIME_WAIT entre braços consecutivos.
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", port))
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
+    env = dict(os.environ)
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env.pop("GGML_VK_VISIBLE_DEVICES", None)
+    env[gpu_env_name(llama_gpu_backend)] = str(gpu)
     binary = shutil.which(command[0])
     if binary and os.name == "posix":
         paths = [str(Path(binary).resolve().parent), env.get("LD_LIBRARY_PATH")]
@@ -151,6 +160,11 @@ def pin_run(args, shards, *, git_sha: str, gguf_sha256: str):
         "gpu_layers": args.gpu_layers,
         "cache_type_k": args.cache_type_k,
         "cache_type_v": args.cache_type_v,
+        **(
+            {"llama_gpu_backend": args.llama_gpu_backend}
+            if args.llama_gpu_backend != "cuda"
+            else {}
+        ),
     }
     if args.host:
         # Apenas o alias anonimizado do inventário; nunca socket.gethostname().
@@ -172,6 +186,8 @@ def jobs(args, shards, telemetry: dict[str, object] | None = None):
             backend="llama", loops=loops, kv_mode=kv_mode, port=args.port,
             n_gpu_layers=args.gpu_layers, ctx_size=args.context, model_path=str(args.gguf),
             cache_type_k=args.cache_type_k, cache_type_v=args.cache_type_v,
+            llama_gpu_backend=args.llama_gpu_backend,
+            build_dir="build-vulkan" if args.llama_gpu_backend == "vulkan" else "build-cuda",
             reasoning="on" if thinking else "off",
         ))
         launch = [args.server, *spec.argv[1:]] if args.server else list(spec.argv)
@@ -216,6 +232,12 @@ def main(argv=None):
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--host")
     parser.add_argument("--gpu", type=int, default=0, help="Índice local no inventário")
+    parser.add_argument(
+        "--llama-gpu-backend",
+        choices=VALID_LLAMA_GPU_BACKENDS,
+        default="cuda",
+        help="Backend GPU do llama.cpp; CUDA usa CUDA_VISIBLE_DEVICES e Vulkan usa GGML_VK_VISIBLE_DEVICES",
+    )
     parser.add_argument("--arms", choices=ARMS, nargs="+", default=["k2", "k1"])
     parser.add_argument("--server", default=None, help="Sobrescreve o binário llama-server padrão do setup")
     parser.add_argument("--gguf", type=Path, required=True)
@@ -279,11 +301,11 @@ def main(argv=None):
         pin_run(args, shards, git_sha=git_sha, gguf_sha256=gguf_sha256)
     for launch, commands in jobs(args, shards, telemetry):
         if not args.run:
-            print(f"CUDA_VISIBLE_DEVICES={args.gpu}", shlex.join(launch))
+            print(f"{gpu_env_name(args.llama_gpu_backend)}={args.gpu}", shlex.join(launch))
             for command in commands:
                 print(shlex.join(command))
             continue
-        with server(launch, args.port, args.startup_timeout, args.gpu):
+        with server(launch, args.port, args.startup_timeout, args.gpu, args.llama_gpu_backend):
             for command in commands:
                 subprocess.run(command, check=True)
 
