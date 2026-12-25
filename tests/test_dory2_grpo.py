@@ -397,6 +397,11 @@ def test_rollout_token_and_metadata_validation_errors(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="aprovado sem resposta final"):
         build_grpo_dataset([bad_passed, base[0]])
 
+    bad_empty = dict(base[0])
+    bad_empty.update({"passed": False, "empty": True})
+    with pytest.raises(ValueError, match="empty=true contradiz"):
+        build_grpo_dataset([bad_empty, base[0]])
+
 
 def test_build_grpo_dataset_rejects_malformed_or_leaked_completion() -> None:
     base = [_rollout("taco/1", seed=1), _rollout("taco/1", seed=2, passed=False)]

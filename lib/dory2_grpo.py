@@ -350,6 +350,8 @@ def build_grpo_dataset(
         has_final_answer = bool(canonical_content.strip())
         if passed_raw and (is_empty or not has_final_answer):
             raise ValueError(f"task_id={task_id} seed={seed}: rollout aprovado sem resposta final não vazia.")
+        if is_empty and (canonical_reasoning.strip() or canonical_content.strip()):
+            raise ValueError(f"task_id={task_id} seed={seed}: empty=true contradiz reasoning/content não vazio.")
         passed = passed_raw
         if "completion_tokens" not in row or row.get("completion_tokens") is None:
             raise ValueError(f"task_id={task_id} seed={seed}: completion_tokens ausente.")
