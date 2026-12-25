@@ -1135,7 +1135,7 @@ def assess_model_extension_compatibility(
     raw_vocab = model_config.get("vocab_size")
     try:
         config_vocab = int(raw_vocab) if raw_vocab is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         config_vocab = None
     tied_raw = model_config.get("tie_word_embeddings")
     tied = bool(tied_raw) if tied_raw is not None else None
@@ -1175,7 +1175,7 @@ def assess_model_extension_compatibility(
         for value in values:
             try:
                 parsed.add(int(value))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 warnings.append(f"{key} contém valor não inteiro ignorado: {value!r}")
         if parsed:
             control_token_ids[key] = sorted(parsed)
@@ -1316,7 +1316,7 @@ def _model_config_control_token_ids(model_config: Mapping[str, Any] | None) -> l
         for value in values:
             try:
                 protected.add(int(value))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
     return sorted(protected)
 

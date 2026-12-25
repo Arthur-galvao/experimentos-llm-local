@@ -810,6 +810,36 @@ def test_instruction_check_types_are_verifiable() -> None:
     assert "não suportado" in bad["detail"]["error"]
 
 
+def test_cli_ignores_non_finite_control_id_in_model_config(tmp_path: Path) -> None:
+    pt_path = tmp_path / "pt.txt"
+    en_path = tmp_path / "en.txt"
+    config_path = tmp_path / "config.json"
+    output = tmp_path / "report.json"
+    pt_path.write_text("\n".join(f"{idx} texto português" for idx in range(3)) + "\n", encoding="utf-8")
+    en_path.write_text("\n".join(f"{idx} english text" for idx in range(3)) + "\n", encoding="utf-8")
+    config_path.write_text('{"vocab_size": 320, "eos_token_id": 1e309}', encoding="utf-8")
+    rc = cli.main(
+        [
+            "--ptbr-corpus",
+            str(pt_path),
+            "--en-corpus",
+            str(en_path),
+            "--model-config-json",
+            str(config_path),
+            "--budgets",
+            "1",
+            "--candidate-min-frequency",
+            "100",
+            "--output",
+            str(output),
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["validation"]["constraints"]["config_control_token_ids_protected"] == []
+    assert payload["recommendation"]["action"] == "keep_base_conservative"
+
+
 def test_cli_help_formats_percent_literal() -> None:
     help_text = cli.build_parser().format_help()
     assert "--min-ptbr-improvement" in help_text
