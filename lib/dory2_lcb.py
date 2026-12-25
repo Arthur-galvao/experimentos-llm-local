@@ -19,6 +19,7 @@ from typing import Any, Iterable, Iterator
 
 from . import evals as _evals
 from .dory2_report import ReportValidationError, extract_max_completion_tokens
+from .lcb_protocol import is_official_lcb_protocol_id
 from .sandbox import SandboxResult, check_solution
 
 LCB_SPLITS: tuple[str, str] = ("quick", "full")
@@ -629,8 +630,7 @@ def score_predictions_jsonl(
         protocol_id = str(task.get("protocol_id") or "")
         if not protocol_id:
             raise LCBIntegrityError(f"LCB task {tid!r} is missing protocol_id")
-        official_protocol = protocol_id == "lcb_official_all_tests" or protocol_id.startswith("lcb_official_all_tests_v")
-        if not official_protocol:
+        if not is_official_lcb_protocol_id(protocol_id):
             raise LCBIntegrityError(f"LCB task {tid!r} does not demonstrate the official all-tests protocol")
 
     raw_predictions = load_jsonl(predictions_path)

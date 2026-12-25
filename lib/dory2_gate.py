@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from lib.custom_bench import CUSTOM_MAX_NEW_TOKENS, FAMILIES, INSTANCES_PER_FAMILY
+from lib.lcb_protocol import LCB_OFFICIAL_PROTOCOL_PREFIX, is_official_lcb_protocol_id
 from lib.dory2_report import (
     ReportValidationError,
     build_report,
@@ -52,7 +53,6 @@ BENCHMARK_SPECS: dict[str, dict[str, Any]] = {
 
 DEFAULT_GATE_BENCHMARKS = ("custom_v4_full", "humaneval+", "mbpp+")
 EVALPLUS_OFFICIAL_PROTOCOL_PREFIX = "evalplus_base_plus"
-LCB_OFFICIAL_PROTOCOL_PREFIX = "lcb_official_all_tests"
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^|>]+\|>|</?think>")
 _HARNESS_DETECTORS = {"special_token_leak", "empty_code_extraction", "truncation"}
 
@@ -124,10 +124,8 @@ def _is_official_lcb_protocol(protocol: Any) -> bool:
     values = _protocol_values(protocol)
     if not values or any(v == "unknown" or "fallback" in v or "public_tests" in v for v in values):
         return False
-    return any(
-        v == LCB_OFFICIAL_PROTOCOL_PREFIX or v.startswith(LCB_OFFICIAL_PROTOCOL_PREFIX + "_v")
-        for v in values
-    )
+    lcb_values = [v for v in values if v.startswith(LCB_OFFICIAL_PROTOCOL_PREFIX)]
+    return bool(lcb_values) and all(is_official_lcb_protocol_id(v) for v in lcb_values)
 
 
 def _4gram_dup_ratio(text: str) -> float:
