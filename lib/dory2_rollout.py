@@ -71,6 +71,21 @@ _RESUME_REQUIRED_FIELDS: tuple[str, ...] = (
     "tests_sha256",
 )
 
+# Proveniência opcional aditiva: ausência e presença são incompatíveis na retomada,
+# assim um arquivo antigo não é misturado silenciosamente com uma coleta versionada.
+_RESUME_PROVENANCE_FIELDS: tuple[str, ...] = (
+    "base_model_id",
+    "base_model_revision",
+    "policy_version",
+    "adapter_id",
+    "adapter_revision",
+    "adapter_sha256",
+    "quantization",
+    "tokenizer_id",
+    "tokenizer_revision",
+    "prompt_template_version",
+)
+
 GenerateFn = Callable[..., dict[str, Any]]
 
 
@@ -343,6 +358,19 @@ def _check_metadata_match(row: dict[str, Any], expected: dict[str, Any], line_no
         if not math.isclose(float(row[field]), float(expected[field]), rel_tol=1e-9, abs_tol=1e-9):
             raise RolloutIntegrityError(
                 f"Linha {line_no}: metadado incompatível em {field!r} (arquivo={row[field]!r}, esperado={expected[field]!r})"
+            )
+
+    for field in _RESUME_PROVENANCE_FIELDS:
+        row_has = field in row
+        expected_has = field in expected
+        if row_has != expected_has:
+            raise RolloutIntegrityError(
+                f"Linha {line_no}: proveniência {field!r} ausente/presente incompatível na retomada"
+            )
+        if row_has and row[field] != expected[field]:
+            raise RolloutIntegrityError(
+                f"Linha {line_no}: proveniência incompatível em {field!r} "
+                f"(arquivo={row[field]!r}, esperado={expected[field]!r})"
             )
 
 
@@ -626,6 +654,16 @@ def run_rollouts(
     output_path: str | Path,
     base_url: str = DEFAULT_BASE_URL,
     model: str = DEFAULT_MODEL,
+    base_model_id: str | None = None,
+    base_model_revision: str | None = None,
+    policy_version: str | None = None,
+    adapter_id: str | None = None,
+    adapter_revision: str | None = None,
+    adapter_sha256: str | None = None,
+    quantization: str | None = None,
+    tokenizer_id: str | None = None,
+    tokenizer_revision: str | None = None,
+    prompt_template_version: str | None = None,
     loops: int = DEFAULT_LOOPS,
     kv_mode: str = DEFAULT_KV_MODE,
     arm: str = "",
@@ -664,6 +702,22 @@ def run_rollouts(
         raise ValueError(f"max_tokens deve ser >= 1, recebido {max_tokens}")
 
     resolved_arm = arm.strip() or f"dory2_L{loops}_{kv_mode}"
+    provenance_values = {
+        "base_model_id": base_model_id,
+        "base_model_revision": base_model_revision,
+        "policy_version": policy_version,
+        "adapter_id": adapter_id,
+        "adapter_revision": adapter_revision,
+        "adapter_sha256": adapter_sha256,
+        "quantization": quantization,
+        "tokenizer_id": tokenizer_id,
+        "tokenizer_revision": tokenizer_revision,
+        "prompt_template_version": prompt_template_version,
+    }
+    for field, value in provenance_values.items():
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{field} deve ser string não vazia quando informado, recebido {value!r}")
+    provenance = {field: value.strip() for field, value in provenance_values.items() if isinstance(value, str) and value.strip()}
     if generate_fn is None:
         from lib.dory2_client import generate as generate_fn
 
@@ -697,6 +751,7 @@ def run_rollouts(
         "per_request_loops": per_request_loops,
         "shard_index": int(shard_index),
         "num_shards": int(num_shards),
+        **provenance,
     }
 
     out_path = Path(output_path)
@@ -811,6 +866,7 @@ def run_rollouts(
                     "per_request_loops": per_request_loops,
                     "temperature": float(temperature),
                     "top_p": float(top_p),
+                    **provenance,
                 }
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                 fh.flush()
