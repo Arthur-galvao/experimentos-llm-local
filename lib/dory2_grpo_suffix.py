@@ -47,6 +47,8 @@ from lib.dory2_train import (
     DORY2_MODEL_ID,
     NEMO_AUTOMODEL_REVISION,
     SFTTrainingRecord,
+    THINK_CLOSE,
+    THINK_OPEN,
     encode_sft_example,
 )
 
@@ -195,6 +197,8 @@ def validate_grpo_batch_provenance(rows: Sequence[Mapping[str, Any]], cfg: GrpoS
         loops = row.get("loops")
         if loops != cfg.num_loops:
             raise GrpoSuffixValidationError(f"loops da política geradora incompatível: {loops!r} != {cfg.num_loops}")
+        if not isinstance(row.get("thinking"), bool):
+            raise GrpoSuffixValidationError("thinking deve ser booleano explícito para isolar tokens template-forced")
         if cfg.initial_adapter:
             if row.get("adapter_sha256") != adapter_sha:
                 raise GrpoSuffixValidationError("adapter_sha256 do batch não corresponde ao adapter inicial")
@@ -362,6 +366,41 @@ def validate_cache_entry_tokens(
         raise GrpoSuffixValidationError(f"dtype do cache incompatível para {cache_key}: {state_dtype} != {dtype}")
 
 
+def template_forced_think_label_positions(encoded: Any, tokenizer: Any, *, thinking: Any) -> tuple[int, ...]:
+    """Posições de labels injetadas pelo chat template, que não foram amostradas pela política.
+
+    O template oficial pré-injeta ``<think>`` no modo thinking e o bloco vazio
+    ``<think></think>`` no modo não-thinking. Esses alvos ficam no texto canônico do
+    rollout/cache, mas não têm logprob da política geradora e por isso não podem entrar
+    no ratio GRPO. O fechamento ``</think>`` de uma trajetória thinking permanece
+    supervisionado porque é amostrado pelo modelo.
+    """
+    prompt_len = int(encoded.prompt_tokens)
+    completion_ids = list(encoded.input_ids[prompt_len:])
+    open_ids = list(tokenizer.encode(THINK_OPEN, add_special_tokens=False))
+    close_ids = list(tokenizer.encode(THINK_CLOSE, add_special_tokens=False))
+    if not open_ids or completion_ids[: len(open_ids)] != open_ids:
+        raise GrpoSuffixValidationError(
+            f"não foi possível comprovar o prefixo template-forced {THINK_OPEN} na tokenização do rollout"
+        )
+    forced_len = len(open_ids)
+    if thinking is False:
+        if not close_ids or completion_ids[forced_len : forced_len + len(close_ids)] != close_ids:
+            raise GrpoSuffixValidationError(
+                "thinking=false incompatível com completion serializada: bloco vazio template-forced não é contíguo"
+            )
+        forced_len += len(close_ids)
+    return tuple(range(prompt_len, min(prompt_len + forced_len, len(encoded.input_ids))))
+
+
+def _mask_label_positions(labels: Any, positions: Sequence[int]) -> torch.Tensor:
+    masked = torch.as_tensor(labels).clone()
+    for pos in positions:
+        if 0 <= int(pos) < int(masked.shape[0]):
+            masked[int(pos)] = IGNORE_INDEX
+    return masked
+
+
 def encode_rows_for_cache(
     rows: Sequence[Mapping[str, Any]],
     tokenizer: Any,
@@ -497,8 +536,13 @@ def _prepare_microbatch(
 ) -> dict[str, Any]:
     entries = []
     try:
-        for _row, ref in micro:
-            entries.append(ref.load())
+        for row, ref in micro:
+            entry = ref.load()
+            positions = row.get("_grpo_template_forced_label_positions", ())
+            if positions:
+                entry = dict(entry)
+                entry["labels"] = _mask_label_positions(entry["labels"], positions)
+            entries.append(entry)
         collated = collate_suffix_cache_entries(entries, torch_module=torch)
     except (CacheMismatchError, SuffixValidationError) as exc:
         raise GrpoSuffixValidationError(str(exc)) from exc
@@ -572,8 +616,16 @@ def run_suffix_grpo_update(
         except (CacheMismatchError, SuffixValidationError) as exc:
             raise GrpoSuffixValidationError(str(exc)) from exc
         validate_cache_entry_tokens(entry, encoded, cache_key=key, dtype=cfg.dtype)
-        active_lens[key] = sum(1 for token in encoded.labels[1:] if token != IGNORE_INDEX)
-        paired.append((row, ref))
+        positions = template_forced_think_label_positions(encoded, tokenizer, thinking=row.get("thinking"))
+        position_set = set(positions)
+        active_lens[key] = sum(
+            1
+            for label_pos, token in enumerate(encoded.labels[1:], start=1)
+            if token != IGNORE_INDEX and label_pos not in position_set
+        )
+        train_row = dict(row)
+        train_row["_grpo_template_forced_label_positions"] = positions
+        paired.append((train_row, ref))
         del entry
 
     if suffix_module is None:

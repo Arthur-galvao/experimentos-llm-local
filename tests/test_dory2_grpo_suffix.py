@@ -213,6 +213,63 @@ def test_suffix_grpo_update_tiny_cpu_computes_update_and_saves_adapter(tmp_path:
     assert payload["metadata"]["model_id"] == DORY2_MODEL_ID
 
 
+def test_template_forced_think_labels_are_masked_but_sampled_close_is_trained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _examples_out, batch, cache, tokenizer = _fixture(tmp_path)
+    encoded = encode_sft_example(
+        SFTTrainingRecord(
+            task_id="cache/seed-1",
+            prompt="Resolva x.",
+            completion="<think>\npasso curto</think>print(42)",
+        ),
+        tokenizer,
+        max_seq_len=128,
+    )
+    positions = grpo_suffix.template_forced_think_label_positions(encoded, tokenizer, thinking=True)
+    open_id = tokenizer.encode("<think>", add_special_tokens=False)[0]
+    close_id = tokenizer.encode("</think>", add_special_tokens=False)[0]
+    open_pos = int(encoded.prompt_tokens)
+    close_pos = encoded.input_ids.index(close_id, open_pos)
+    assert positions == (open_pos,)
+
+    captured: list[torch.Tensor] = []
+    original_interface = grpo_suffix.suffix_logprobs_interface
+
+    def spy_interface(state: Any, mask: Any, cond: Any, module: Any, labels: Any, *, chunk_size: int) -> Any:
+        captured.append(labels.detach().clone())
+        return original_interface(state, mask, cond, module, labels, chunk_size=chunk_size)
+
+    monkeypatch.setattr(grpo_suffix, "suffix_logprobs_interface", spy_interface)
+    run_suffix_grpo_update(
+        _cfg(tmp_path, batch, cache),
+        suffix_module=TinySuffixModule(),
+        tokenizer=tokenizer,
+    )
+
+    assert captured
+    for labels in captured:
+        assert torch.all(labels[:, open_pos] == -100)
+        assert torch.all(labels[:, close_pos] == close_id)
+    assert encoded.input_ids[open_pos] == open_id
+
+
+def test_template_forced_empty_think_block_masks_open_and_close() -> None:
+    tokenizer = SimpleHashTokenizer()
+    encoded = encode_sft_example(
+        SFTTrainingRecord(task_id="x", prompt="p", completion="<think></think>print(42)"),
+        tokenizer,
+        max_seq_len=128,
+    )
+    positions = grpo_suffix.template_forced_think_label_positions(encoded, tokenizer, thinking=False)
+    open_id = tokenizer.encode("<think>", add_special_tokens=False)[0]
+    close_id = tokenizer.encode("</think>", add_special_tokens=False)[0]
+    open_pos = int(encoded.prompt_tokens)
+    assert positions == (open_pos, open_pos + 1)
+    assert encoded.input_ids[positions[0]] == open_id
+    assert encoded.input_ids[positions[1]] == close_id
+
+
 def test_cache_validation_is_lazy_and_checks_real_checkpoint_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     examples, batch, cache, tokenizer = _fixture(tmp_path)
     model_dir = tmp_path / "local-checkpoint"
