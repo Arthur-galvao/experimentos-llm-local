@@ -559,6 +559,8 @@ def evaluate_corpus(
     mismatch_examples: list[dict[str, Any]] = []
     unique_chars: set[str] = set()
     document_roundtrip_exact: list[bool] = []
+    document_special_id_sequences: list[tuple[int, ...]] = []
+    special_ids = set(tokenizer.special_tokens.values())
 
     for idx, text in enumerate(texts):
         validate_utf8_text(text)
@@ -571,6 +573,7 @@ def evaluate_corpus(
             total_tokens += len(ids)
             if tokenizer.unk_token_id is not None:
                 unk_count += sum(1 for token_id in ids if token_id == tokenizer.unk_token_id)
+            document_special_id_sequences.append(tuple(token_id for token_id in ids if token_id in special_ids))
             decoded = tokenizer.decode(ids)
             document_roundtrip_exact.append(decoded == text)
             if decoded != text:
@@ -586,6 +589,7 @@ def evaluate_corpus(
         except Exception as exc:  # adapter externo pode falhar; a métrica deve expor isso
             encode_failures += 1
             document_roundtrip_exact.append(False)
+            document_special_id_sequences.append(())
             if len(mismatch_examples) < 3:
                 mismatch_examples.append({"document_index": idx, "error": f"{type(exc).__name__}: {exc}"})
 
@@ -626,6 +630,7 @@ def evaluate_corpus(
     }
     if include_document_results:
         result["_roundtrip_exact_by_document"] = document_roundtrip_exact
+        result["_special_id_sequences_by_document"] = document_special_id_sequences
     return result
 
 
@@ -1229,12 +1234,30 @@ def _language_metric_pair(
     variant_metrics = evaluate_corpus(variant, texts, include_document_results=True)
     base_flags = baseline.pop("_roundtrip_exact_by_document")
     variant_flags = variant_metrics.pop("_roundtrip_exact_by_document")
+    base_special_sequences = baseline.pop("_special_id_sequences_by_document")
+    variant_special_sequences = variant_metrics.pop("_special_id_sequences_by_document")
     regressions = [idx for idx, (before, after) in enumerate(zip(base_flags, variant_flags)) if before and not after]
     repaired = [idx for idx, (before, after) in enumerate(zip(base_flags, variant_flags)) if not before and after]
+    special_mismatches = [
+        idx
+        for idx, (before, after) in enumerate(zip(base_special_sequences, variant_special_sequences))
+        if before != after
+    ]
     comparison = compare_metric_tokens(baseline, variant_metrics)
     comparison["roundtrip_regressions"] = len(regressions)
     comparison["roundtrip_regression_document_indexes"] = regressions[:10]
     comparison["roundtrip_repaired_documents"] = len(repaired)
+    comparison["special_id_sequence_mismatches"] = len(special_mismatches)
+    comparison["special_id_sequence_mismatch_document_indexes"] = special_mismatches[:10]
+    comparison["special_id_sequences_preserved"] = not special_mismatches
+    comparison["special_id_sequence_mismatch_examples"] = [
+        {
+            "document_index": idx,
+            "baseline_special_ids": list(base_special_sequences[idx]),
+            "variant_special_ids": list(variant_special_sequences[idx]),
+        }
+        for idx in special_mismatches[:3]
+    ]
     return {"baseline": baseline, "variant": variant_metrics, "comparison": comparison}
 
 
@@ -1298,7 +1321,8 @@ def run_bilingual_extension_experiment(
                 f"Corpus {language} precisa de ao menos 3 documentos exclusivos para discovery/validation/holdout."
             )
 
-    using_synthetic_reference_control = base_tokenizer is None
+    explicit_synthetic_byte_bpe = isinstance(base_tokenizer, ByteBPETokenizerAdapter)
+    using_synthetic_reference_control = base_tokenizer is None or explicit_synthetic_byte_bpe
     if base_tokenizer is None:
         combined_discovery = _capped_bilingual_documents(
             pt_split["discovery"], en_split["discovery"], max_discovery_chars
@@ -1310,6 +1334,8 @@ def run_bilingual_extension_experiment(
             special_token_strings=reference_special_tokens,
         )
         baseline_kind = "synthetic_stdlib_byte_bpe_reference_discovery_only"
+    elif explicit_synthetic_byte_bpe:
+        baseline_kind = "synthetic_explicit_byte_bpe_adapter"
     else:
         baseline_kind = "external_local_adapter"
 
@@ -1363,6 +1389,8 @@ def run_bilingual_extension_experiment(
                 and en_cmp["roundtrip_exact_ratio_delta"] >= 0
                 and pt_cmp["roundtrip_regressions"] == 0
                 and en_cmp["roundtrip_regressions"] == 0
+                and pt_cmp["special_id_sequence_mismatches"] == 0
+                and en_cmp["special_id_sequence_mismatches"] == 0
             )
             entry = {
                 "strategy": strategy,
@@ -1450,6 +1478,8 @@ def run_bilingual_extension_experiment(
             holdout_gate_reasons.append("roundtrip piorou em holdout")
         if pt_cmp["roundtrip_regressions"] or en_cmp["roundtrip_regressions"]:
             holdout_gate_reasons.append("documento individual perdeu roundtrip exato em holdout")
+        if pt_cmp["special_id_sequence_mismatches"] or en_cmp["special_id_sequence_mismatches"]:
+            holdout_gate_reasons.append("sequência de IDs especiais mudou em documento de holdout")
         champion_pass = not holdout_gate_reasons
 
     candidate_tokens: list[str] = []
