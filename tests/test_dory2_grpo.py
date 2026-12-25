@@ -392,6 +392,25 @@ def test_rollout_token_and_metadata_validation_errors(tmp_path: Path) -> None:
     assert len(cache_rows) == 1
     assert cache_rows[0]["completion"] == base[0]["completion"]
 
+    reasoning_only = dict(base[0])
+    reasoning_only.update(
+        {
+            "seed": 5,
+            "passed": False,
+            "empty": True,
+            "completion_tokens": 42,
+            "reasoning": "step 1",
+            "content": "",
+            "completion": "<think>\nstep 1</think>",
+        }
+    )
+    examples, _summary = build_grpo_dataset([reasoning_only, base[0]])
+    reasoning_ex = next(ex for ex in examples if ex["seed"] == 5)
+    assert reasoning_ex["completion_tokens"] == 42
+    assert reasoning_ex["reward"] == 0.0
+    assert reasoning_ex["advantage"] != 0.0
+    assert reasoning_ex["has_trainable_completion"] is False
+
     bad_passed = dict(empty_scaffold)
     bad_passed["passed"] = True
     with pytest.raises(ValueError, match="aprovado sem resposta final"):
