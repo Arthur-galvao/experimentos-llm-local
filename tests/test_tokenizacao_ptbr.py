@@ -575,6 +575,7 @@ def test_hf_tokenizer_json_local_roundtrip(tmp_path: Path) -> None:
     vocab["<unk>"] = 299
     special_id = 300
     vocab["<|im_end|>"] = special_id
+    vocab["abc"] = 301
     tokenizer_json = {
         "version": "1.0",
         "model": {
@@ -600,7 +601,16 @@ def test_hf_tokenizer_json_local_roundtrip(tmp_path: Path) -> None:
                 "rstrip": False,
                 "normalized": False,
                 "special": True,
-            }
+            },
+            {
+                "id": 301,
+                "content": "abc",
+                "single_word": False,
+                "lstrip": False,
+                "rstrip": False,
+                "normalized": False,
+                "special": False,
+            },
         ],
     }
     path = tmp_path / "tokenizer.json"
@@ -609,6 +619,7 @@ def test_hf_tokenizer_json_local_roundtrip(tmp_path: Path) -> None:
     text = "coração ação 😀 <|im_end|>"
     assert adapter.decode(adapter.encode(text)) == text
     assert adapter.encode("<|im_end|>") == [special_id]
+    assert adapter.special_tokens == {"<|im_end|>": special_id}
     assert adapter.decode([299]) == "<unk>"
     assert adapter.next_token_id >= special_id + 1
 

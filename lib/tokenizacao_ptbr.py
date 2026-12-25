@@ -367,12 +367,29 @@ class HFTokenizerAdapter:
         self.source = source
         vocab = tokenizer_obj.get_vocab() if hasattr(tokenizer_obj, "get_vocab") else {}
         self._vocab = {str(k): int(v) for k, v in dict(vocab).items()}
-        specials = dict(special_tokens or {})
-        if not specials and hasattr(tokenizer_obj, "get_added_vocab"):
+        if special_tokens is not None:
+            specials = dict(special_tokens)
+        else:
+            specials = {}
+            decoder: Any = None
             try:
-                specials = {str(k): int(v) for k, v in tokenizer_obj.get_added_vocab().items()}
+                if hasattr(tokenizer_obj, "get_added_tokens_decoder"):
+                    decoder = tokenizer_obj.get_added_tokens_decoder()
+                elif hasattr(tokenizer_obj, "added_tokens_decoder"):
+                    decoder = tokenizer_obj.added_tokens_decoder
             except Exception:
-                specials = {}
+                decoder = None
+            if isinstance(decoder, Mapping):
+                specials = {
+                    str(token.content): int(token_id)
+                    for token_id, token in decoder.items()
+                    if getattr(token, "special", False) is True and getattr(token, "content", None) is not None
+                }
+            elif hasattr(tokenizer_obj, "get_added_vocab"):
+                try:
+                    specials = {str(k): int(v) for k, v in tokenizer_obj.get_added_vocab().items()}
+                except Exception:
+                    specials = {}
         self._special_tokens = _validate_special_tokens(specials)
 
     @classmethod
@@ -389,7 +406,10 @@ class HFTokenizerAdapter:
         specials = {
             str(raw["content"]): int(raw["id"])
             for raw in obj.get("added_tokens", []) or []
-            if isinstance(raw, Mapping) and raw.get("content") is not None and raw.get("id") is not None
+            if isinstance(raw, Mapping)
+            and raw.get("content") is not None
+            and raw.get("id") is not None
+            and raw.get("special") is True
         }
         return cls(tokenizer, source=str(local), special_tokens=specials)
 
