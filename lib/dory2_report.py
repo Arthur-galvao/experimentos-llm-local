@@ -26,6 +26,7 @@ fields safely, and exports JSON-safe reports (no NaN/Infinity).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -46,6 +47,18 @@ PROTOCOL_FIELDS = (
     "dataset_version",
     "harness",
     "protocol_id",
+)
+
+# Runtime/placement fields that make latency non-comparable when a pair is not
+# executed under the same controlled conditions. Absence in both arms remains
+# compatible with older JSONLs; asymmetric presence is always rejected.
+PAIRWISE_CONTROL_FIELDS = (
+    "host",
+    "gguf_sha256",
+    "ctx_size",
+    "gpu_layers",
+    "shard_index",
+    "num_shards",
 )
 
 
@@ -92,7 +105,19 @@ class EvalRecord:
     shard_index: int | None = None
     num_shards: int | None = None
     generation_config: tuple = ()
+    max_completion_tokens: int | None = None
     dynamic_loops: bool = False
+    row_sha256: str = ""
+    host: str | None = None
+    gguf_sha256: str | None = None
+    ctx_size: int | None = None
+    gpu_layers: int | None = None
+    cache_type_k: str | None = None
+    cache_type_v: str | None = None
+    synthetic: bool | None = None
+    pilot_only: bool | None = None
+    dry_run: bool | None = None
+    demo: bool | str | None = None
 
     @property
     def pair_key(self) -> tuple[str, str, int]:
@@ -118,6 +143,144 @@ def _optional_str(row: dict[str, Any], field: str, default: str = "unknown") -> 
         return str(val).strip() or default
     s = val.strip()
     return s if s else default
+
+
+def _optional_nonempty_str(row: dict[str, Any], field: str, ctx: str) -> str | None:
+    val = row.get(field)
+    if val is None:
+        return None
+    if not isinstance(val, str) or not val.strip():
+        raise ReportValidationError(f"{ctx}: field '{field}' must be a non-empty string or null")
+    return val.strip()
+
+
+def _optional_bool(row: dict[str, Any], field: str, ctx: str) -> bool | None:
+    val = row.get(field)
+    if val is None:
+        return None
+    if not isinstance(val, bool):
+        raise ReportValidationError(f"{ctx}: field '{field}' must be a boolean or null")
+    return val
+
+
+def _optional_demo_marker(row: dict[str, Any], ctx: str) -> bool | str | None:
+    val = row.get("demo")
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    raise ReportValidationError(f"{ctx}: field 'demo' must be a boolean, non-empty string, or null")
+
+
+def _normalize_json_value(value: Any, ctx: str) -> Any:
+    if value is None or isinstance(value, (str, bool)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ReportValidationError(f"{ctx}: non-finite float is not valid JSON evidence")
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_normalize_json_value(v, ctx) for v in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, val in value.items():
+            if not isinstance(key, str):
+                raise ReportValidationError(f"{ctx}: JSON object keys must be strings")
+            out[key] = _normalize_json_value(val, f"{ctx}.{key}")
+        return out
+    raise ReportValidationError(
+        f"{ctx}: unsupported value of type {type(value).__name__} in JSON evidence"
+    )
+
+
+def canonical_json_dumps(value: Any, *, ctx: str = "evidence") -> str:
+    """Serialize a JSON-compatible value deterministically for integrity hashes."""
+    normalized = _normalize_json_value(value, ctx)
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def sha256_json_value(value: Any, *, ctx: str = "evidence") -> str:
+    return hashlib.sha256(canonical_json_dumps(value, ctx=ctx).encode("utf-8")).hexdigest()
+
+
+def sha256_strings(values: Iterable[str]) -> str:
+    """Digest a set/list of strings independent of input ordering."""
+    return sha256_json_value(sorted(str(v) for v in values), ctx="string-list")
+
+
+def marker_is_true(value: Any) -> bool:
+    """Interpret explicit evidence markers conservatively without accepting schema types in parse_record."""
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "none", "null")
+    return bool(value)
+
+
+def evidence_markers_from_row(row: dict[str, Any]) -> dict[str, bool]:
+    """Return the non-promotable evidence markers present in a raw JSONL row."""
+    dry_run = row.get("dry_run")
+    if dry_run is None:
+        dry_run = row.get("dry-run")
+    return {
+        "synthetic": marker_is_true(row.get("synthetic")),
+        "pilot_only": marker_is_true(row.get("pilot_only")),
+        "dry_run": marker_is_true(dry_run),
+        "demo": marker_is_true(row.get("demo")),
+    }
+
+
+def _iter_generation_cap_fields(value: Any, path: str) -> Iterable[tuple[str, Any]]:
+    """Yield ``(path, value)`` for cap keys in nested JSON objects.
+
+    The value of a cap key is yielded atomically: a list/dict assigned directly to
+    `max_tokens` is malformed input, not a container of alternate caps. Lists are
+    still traversed when they contain nested metadata objects.
+    """
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            if key in ("max_tokens", "max_new_tokens"):
+                yield child_path, child
+            elif isinstance(child, (dict, list)):
+                yield from _iter_generation_cap_fields(child, child_path)
+    elif isinstance(value, list):
+        for idx, child in enumerate(value):
+            if isinstance(child, (dict, list)):
+                child_path = f"{path}[{idx}]"
+                yield from _iter_generation_cap_fields(child, child_path)
+
+
+def extract_max_completion_tokens(row: dict[str, Any], ctx: str = "row") -> int | None:
+    """Extract the canonical generation cap from top-level or nested JSON metadata.
+
+    `max_tokens` and `max_new_tokens` are accepted aliases anywhere in the row.
+    Repeated fields are allowed only when all values agree; contradictory or
+    malformed caps make the evidence invalid instead of letting one arm silently
+    run with a smaller budget.
+    """
+    values: list[tuple[str, int]] = []
+    for path, value in _iter_generation_cap_fields(row, ""):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ReportValidationError(
+                f"{ctx}: field '{path}' must be an integer generation cap > 0, got {value!r}"
+            )
+        values.append((path, value))
+    if not values:
+        return None
+    distinct = sorted({value for _, value in values})
+    if len(distinct) != 1:
+        shown = ", ".join(f"{path}={value}" for path, value in values)
+        raise ReportValidationError(f"{ctx}: contradictory max_tokens/max_new_tokens caps ({shown})")
+    return values[0][1]
 
 
 def _require_bool(row: dict[str, Any], field: str, ctx: str) -> bool:
@@ -158,8 +321,12 @@ def _require_nonneg_float(row: dict[str, Any], field: str, ctx: str) -> float:
 
 
 def _extract_protocol(row: dict[str, Any]) -> str:
+    # Generation caps are paired evidence, not benchmark protocol identity: asymmetric
+    # caps must reach the gate so it can compare both arms instead of collapsing here.
     parts: list[str] = []
     for key in PROTOCOL_FIELDS:
+        if key in ("max_tokens", "max_new_tokens"):
+            continue
         if key in row and row[key] is not None:
             text = str(row[key]).strip()
             if text:
@@ -174,6 +341,7 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
     if not isinstance(row, dict):
         raise ReportValidationError(f"{source or 'row'}: expected JSON object")
     ctx = source or "row"
+    row_sha256 = sha256_json_value(row, ctx=ctx)
 
     task_id = _require_str(row, "task_id", ctx)
     arm = _require_str(row, "arm", ctx)
@@ -243,6 +411,25 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
             f"{ctx}: 'shard_index' ({shard_index}) must be < 'num_shards' ({num_shards})"
         )
 
+    host = _optional_nonempty_str(row, "host", ctx)
+    gguf_sha256 = _optional_nonempty_str(row, "gguf_sha256", ctx)
+    cache_type_k = _optional_nonempty_str(row, "cache_type_k", ctx)
+    cache_type_v = _optional_nonempty_str(row, "cache_type_v", ctx)
+    ctx_size = _optional_nonneg_int(row, "ctx_size", ctx)
+    if ctx_size == 0:
+        raise ReportValidationError(f"{ctx}: field 'ctx_size' must be positive when provided")
+    gpu_layers = _optional_nonneg_int(row, "gpu_layers", ctx)
+    synthetic = _optional_bool(row, "synthetic", ctx)
+    pilot_only = _optional_bool(row, "pilot_only", ctx)
+    dry_run = _optional_bool(row, "dry_run", ctx)
+    dry_run_hyphen = _optional_bool(row, "dry-run", ctx)
+    if dry_run is not None and dry_run_hyphen is not None and dry_run != dry_run_hyphen:
+        raise ReportValidationError(f"{ctx}: fields 'dry_run' and 'dry-run' disagree")
+    if dry_run is None:
+        dry_run = dry_run_hyphen
+    demo = _optional_demo_marker(row, ctx)
+
+    max_completion_tokens = extract_max_completion_tokens(row, ctx)
     protocol = _extract_protocol(row)
 
     return EvalRecord(
@@ -266,9 +453,21 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
         task_sha256=task_sha256,
         shard_index=shard_index,
         num_shards=num_shards,
-        generation_config=(row.get("max_tokens"), row.get("temperature"), row.get("top_p"),
+        generation_config=(max_completion_tokens, row.get("temperature"), row.get("top_p"),
                            row.get("per_request_loops", False)),
+        max_completion_tokens=max_completion_tokens,
         dynamic_loops=bool(row.get("dynamic_loops", False)),
+        row_sha256=row_sha256,
+        host=host,
+        gguf_sha256=gguf_sha256,
+        ctx_size=ctx_size,
+        gpu_layers=gpu_layers,
+        cache_type_k=cache_type_k,
+        cache_type_v=cache_type_v,
+        synthetic=synthetic,
+        pilot_only=pilot_only,
+        dry_run=dry_run,
+        demo=demo,
     )
 
 
@@ -378,6 +577,26 @@ def _validate_arm_benchmark_consistency(
                 )
 
 
+def _validate_cache_types_by_arm_and_host(
+    by_arm: dict[str, dict[tuple[str, str, int], EvalRecord]],
+) -> None:
+    """Require cache_type_k/v to be constant within each (arm, host) evidence group."""
+    for arm_name, arm_map in sorted(by_arm.items()):
+        grouped: dict[str, dict[str, set[str | None]]] = {}
+        for rec in arm_map.values():
+            host_key = rec.host if rec.host is not None else "<host-missing>"
+            slots = grouped.setdefault(host_key, {"cache_type_k": set(), "cache_type_v": set()})
+            slots["cache_type_k"].add(rec.cache_type_k)
+            slots["cache_type_v"].add(rec.cache_type_v)
+        for host_key, slots in sorted(grouped.items()):
+            for field, values in sorted(slots.items()):
+                if len(values) > 1:
+                    shown = sorted("<missing>" if v is None else str(v) for v in values)
+                    raise ProtocolMismatchError(
+                        f"Inconsistent {field} in arm '{arm_name}' on host '{host_key}': {shown}"
+                    )
+
+
 def validate_strict_pairing(
     by_arm: dict[str, dict[tuple[str, str, int], EvalRecord]],
     baseline: str,
@@ -419,10 +638,18 @@ def validate_strict_pairing(
         raise MissingPairError("Strict pairing failed: " + "; ".join(parts))
 
     sorted_keys = sorted(keys_b)
+    keys_by_benchmark: dict[str, list[tuple[str, str, int]]] = {}
+    for key in sorted_keys:
+        keys_by_benchmark.setdefault(key[0], []).append(key)
+
+    # Validate intra-arm shard coverage before cross-arm placement checks so
+    # incomplete/mixed shard evidence keeps its original MissingPairError/
+    # ProtocolMismatchError classification.
+    _validate_arm_benchmark_consistency(baseline, base_map, keys_by_benchmark)
+    _validate_arm_benchmark_consistency(candidate, cand_map, keys_by_benchmark)
 
     # Check protocol and task_sha256 consistency per pair and per benchmark.
     protocol_by_benchmark: dict[str, str] = {}
-    keys_by_benchmark: dict[str, list[tuple[str, str, int]]] = {}
     for key in sorted_keys:
         rb = base_map[key]
         rc = cand_map[key]
@@ -437,8 +664,21 @@ def validate_strict_pairing(
                     f"task_sha256 mismatch for key {key}: baseline '{baseline}' has "
                     f"'{rb.task_sha256}' vs candidate '{candidate}' has '{rc.task_sha256}'"
                 )
+        for field in PAIRWISE_CONTROL_FIELDS:
+            base_val = getattr(rb, field)
+            cand_val = getattr(rc, field)
+            error_cls = MissingPairError if field in ("shard_index", "num_shards") else ProtocolMismatchError
+            if (base_val is None) != (cand_val is None):
+                raise error_cls(
+                    f"Asymmetric '{field}' evidence for key {key}: baseline '{baseline}' has "
+                    f"{base_val!r} vs candidate '{candidate}' has {cand_val!r}"
+                )
+            if base_val is not None and base_val != cand_val:
+                raise error_cls(
+                    f"{field} mismatch for key {key}: baseline '{baseline}' has "
+                    f"{base_val!r} vs candidate '{candidate}' has {cand_val!r}"
+                )
         bench = key[0]
-        keys_by_benchmark.setdefault(bench, []).append(key)
         prev_proto = protocol_by_benchmark.get(bench)
         if prev_proto is None:
             protocol_by_benchmark[bench] = rb.protocol
@@ -447,8 +687,7 @@ def validate_strict_pairing(
                 f"Mixed protocols within benchmark '{bench}': '{prev_proto}' vs '{rb.protocol}' (key {key})"
             )
 
-    _validate_arm_benchmark_consistency(baseline, base_map, keys_by_benchmark)
-    _validate_arm_benchmark_consistency(candidate, cand_map, keys_by_benchmark)
+    _validate_cache_types_by_arm_and_host(by_arm)
 
     if strict_single_protocol:
         distinct = sorted(set(protocol_by_benchmark.values()))
@@ -987,6 +1226,79 @@ def compare_paired_records(
     }
 
 
+def compute_evidence_digest(records: Sequence[EvalRecord]) -> str:
+    """Digest all canonical input rows, including integrity flags and unknown JSONL fields.
+
+    Each row is first reduced to a SHA-256 of its canonical JSON representation at
+    parse time. The outer digest is independent of file splitting and input order,
+    but changes if any semantic or auxiliary field (including `synthetic`,
+    `pilot_only`, `dry_run`, or `demo`) is edited in the evidence.
+    """
+    entries = sorted(
+        (
+            {
+                "arm": rec.arm,
+                "benchmark": rec.benchmark,
+                "task_id": rec.task_id,
+                "seed": rec.seed,
+                "row_sha256": rec.row_sha256,
+            }
+            for rec in records
+        ),
+        key=lambda row: (row["arm"], row["benchmark"], row["task_id"], row["seed"], row["row_sha256"]),
+    )
+    return sha256_json_value(
+        {"schema_version": "dory2.evidence.v1", "rows": entries},
+        ctx="evidence-digest",
+    )
+
+
+def seed_coverage_summary(records: Sequence[EvalRecord]) -> dict[str, Any]:
+    """Describe task coverage per seed without exposing the full task-id list."""
+    tasks_by_seed: dict[int, set[str]] = {}
+    for rec in records:
+        tasks_by_seed.setdefault(rec.seed, set()).add(rec.task_id)
+    seeds = sorted(tasks_by_seed)
+    digests = {str(seed): sha256_strings(tasks_by_seed[seed]) for seed in seeds}
+    counts = {str(seed): len(tasks_by_seed[seed]) for seed in seeds}
+    union_ids = set().union(*(tasks_by_seed[seed] for seed in seeds)) if seeds else set()
+    return {
+        "seeds": seeds,
+        "n_pairs_by_seed": {str(seed): len([r for r in records if r.seed == seed]) for seed in seeds},
+        "n_unique_tasks_by_seed": counts,
+        "task_ids_sha256_by_seed": digests,
+        "n_unique_tasks_union": len(union_ids),
+        "task_ids_sha256_union": sha256_strings(union_ids),
+        "consistent_task_set_across_seeds": len(set(digests.values())) <= 1,
+    }
+
+
+def summarize_evidence_flags(records: Sequence[EvalRecord]) -> dict[str, Any]:
+    """Count explicit non-promotable evidence markers in all input arms."""
+    names = ("synthetic", "pilot_only", "dry_run", "demo")
+    by_arm: dict[str, dict[str, int]] = {}
+    totals = {name: 0 for name in names}
+    for rec in records:
+        arm_counts = by_arm.setdefault(rec.arm, {name: 0 for name in names})
+        values = {
+            "synthetic": rec.synthetic is True,
+            "pilot_only": rec.pilot_only is True,
+            "dry_run": rec.dry_run is True,
+            "demo": marker_is_true(rec.demo),
+        }
+        for name, present in values.items():
+            if present:
+                arm_counts[name] += 1
+                totals[name] += 1
+    flagged_total = sum(totals.values())
+    return {
+        "totals": totals,
+        "by_arm": {arm: by_arm[arm] for arm in sorted(by_arm)},
+        "flagged_total": flagged_total,
+        "promotion_eligible": flagged_total == 0,
+    }
+
+
 def build_report(
     records: Sequence[EvalRecord],
     *,
@@ -1072,6 +1384,7 @@ def build_report(
         )
         section["protocol"] = protocol_by_benchmark[bench]
         section["seeds"] = sorted({k[2] for k in b_keys})
+        section["seed_coverage"] = seed_coverage_summary(b_base)
         by_benchmark[bench] = section
 
     # Overall section
@@ -1098,6 +1411,26 @@ def build_report(
     overall["mixed_protocols_across_benchmarks"] = mixed_across
     overall["seeds"] = sorted({k[2] for k in sorted_keys})
 
+    evidence_benchmarks = {
+        bench: {
+            "n_pairs": int(by_benchmark[bench]["paired"]["n_pairs"]),
+            "n_unique_tasks": int(by_benchmark[bench]["paired"]["n_unique_tasks"]),
+            "task_ids_sha256_union": by_benchmark[bench]["seed_coverage"]["task_ids_sha256_union"],
+            "seed_coverage": by_benchmark[bench]["seed_coverage"],
+        }
+        for bench in benchmarks
+    }
+    evidence_digest = compute_evidence_digest(records)
+    evidence = {
+        "schema_version": "dory2.evidence.v1",
+        "sha256": evidence_digest,
+        "n_records": len(records),
+        "n_pairs": len(sorted_keys),
+        "record_scope": "all_input_rows",
+        "hash_note": "Canonical JSONL rows; includes synthetic, pilot_only, dry_run, demo and runtime telemetry fields.",
+        "benchmarks": evidence_benchmarks,
+    }
+
     return {
         "schema_version": SCHEMA_VERSION,
         "baseline": baseline,
@@ -1114,6 +1447,9 @@ def build_report(
         "excluded_arms": excluded_extra_arms,
         "overall": overall,
         "by_benchmark": by_benchmark,
+        "evidence": evidence,
+        "evidence_sha256": evidence_digest,
+        "evidence_flags": summarize_evidence_flags(records),
         "warnings": warn_list,
     }
 

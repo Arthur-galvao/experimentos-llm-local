@@ -26,6 +26,7 @@ from lib.dory2_lcb import (
     LCB_PROTOCOL_ID,
     LCB_SCHEMA_VERSION,
     LCB_SPLITS,
+    LCBIntegrityError,
     benchmark_name,
     export_tasks_jsonl,
     iter_tasks,
@@ -52,7 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--force-rebuild", action="store_true")
     p_exp.add_argument("--limit", type=int, default=None)
     p_exp.add_argument("--difficulty", default=None, help="Optional filter: easy|medium|hard.")
-    p_exp.add_argument("--require-tests", action="store_true", help="Skip tasks without test cases.")
+    p_exp.add_argument("--require-tests", action=argparse.BooleanOptionalAction, default=True, help="Require valid tests (default; use --no-require-tests only for forensic inspection).")
     p_exp.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
     p_exp.add_argument("--max-memory-mb", type=int, default=DEFAULT_MAX_MEMORY_MB)
     p_exp.add_argument(
@@ -111,7 +112,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_s=args.timeout_s,
             max_memory_mb=args.max_memory_mb,
         )
-        n_written = export_tasks_jsonl(tasks, args.out)
+        try:
+            n_written = export_tasks_jsonl(tasks, args.out)
+        except LCBIntegrityError as exc:
+            print(f"[dory2_lcb] ERRO DE INTEGRIDADE: {exc}", file=sys.stderr)
+            return 2
         print(
             json.dumps(
                 {
@@ -126,18 +131,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "score":
-        summary = score_predictions_jsonl(
-            args.tasks,
-            args.predictions,
-            args.out,
-            arm=args.arm,
-            seed=args.seed,
-            model=args.model,
-            loops=args.loops,
-            kv_mode=args.kv_mode,
-            timeout_s=args.timeout_s,
-            max_memory_mb=args.max_memory_mb,
-        )
+        try:
+            summary = score_predictions_jsonl(
+                args.tasks,
+                args.predictions,
+                args.out,
+                arm=args.arm,
+                seed=args.seed,
+                model=args.model,
+                loops=args.loops,
+                kv_mode=args.kv_mode,
+                timeout_s=args.timeout_s,
+                max_memory_mb=args.max_memory_mb,
+            )
+        except LCBIntegrityError as exc:
+            print(f"[dory2_lcb] ERRO DE INTEGRIDADE: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps(summary, ensure_ascii=False))
         return 0
 
