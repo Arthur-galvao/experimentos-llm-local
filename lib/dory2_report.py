@@ -105,6 +105,7 @@ class EvalRecord:
     shard_index: int | None = None
     num_shards: int | None = None
     generation_config: tuple = ()
+    max_completion_tokens: int | None = None
     dynamic_loops: bool = False
     row_sha256: str = ""
     host: str | None = None
@@ -237,6 +238,51 @@ def evidence_markers_from_row(row: dict[str, Any]) -> dict[str, bool]:
     }
 
 
+def _iter_json_objects(value: Any, path: str) -> Iterable[tuple[str, Any]]:
+    """Yield ``(path, value)`` for every scalar in a nested JSON-compatible value."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            if isinstance(child, (dict, list)):
+                yield from _iter_json_objects(child, child_path)
+            else:
+                yield child_path, child
+    elif isinstance(value, list):
+        for idx, child in enumerate(value):
+            child_path = f"{path}[{idx}]"
+            if isinstance(child, (dict, list)):
+                yield from _iter_json_objects(child, child_path)
+            else:
+                yield child_path, child
+
+
+def extract_max_completion_tokens(row: dict[str, Any], ctx: str = "row") -> int | None:
+    """Extract the canonical generation cap from top-level or nested JSON metadata.
+
+    `max_tokens` and `max_new_tokens` are accepted aliases anywhere in the row.
+    Repeated fields are allowed only when all values agree; contradictory or
+    malformed caps make the evidence invalid instead of letting one arm silently
+    run with a smaller budget.
+    """
+    values: list[tuple[str, int]] = []
+    for path, value in _iter_json_objects(row, ""):
+        key = path.rsplit(".", 1)[-1].split("[", 1)[0]
+        if key not in ("max_tokens", "max_new_tokens"):
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ReportValidationError(
+                f"{ctx}: field '{path}' must be an integer generation cap > 0, got {value!r}"
+            )
+        values.append((path, value))
+    if not values:
+        return None
+    distinct = sorted({value for _, value in values})
+    if len(distinct) != 1:
+        shown = ", ".join(f"{path}={value}" for path, value in values)
+        raise ReportValidationError(f"{ctx}: contradictory max_tokens/max_new_tokens caps ({shown})")
+    return values[0][1]
+
+
 def _require_bool(row: dict[str, Any], field: str, ctx: str) -> bool:
     val = row.get(field)
     if not isinstance(val, bool):
@@ -275,8 +321,12 @@ def _require_nonneg_float(row: dict[str, Any], field: str, ctx: str) -> float:
 
 
 def _extract_protocol(row: dict[str, Any]) -> str:
+    # Generation caps are paired evidence, not benchmark protocol identity: asymmetric
+    # caps must reach the gate so it can compare both arms instead of collapsing here.
     parts: list[str] = []
     for key in PROTOCOL_FIELDS:
+        if key in ("max_tokens", "max_new_tokens"):
+            continue
         if key in row and row[key] is not None:
             text = str(row[key]).strip()
             if text:
@@ -379,6 +429,7 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
         dry_run = dry_run_hyphen
     demo = _optional_demo_marker(row, ctx)
 
+    max_completion_tokens = extract_max_completion_tokens(row, ctx)
     protocol = _extract_protocol(row)
 
     return EvalRecord(
@@ -402,8 +453,9 @@ def parse_record(row: dict[str, Any], *, source: str = "", warnings: list[str] |
         task_sha256=task_sha256,
         shard_index=shard_index,
         num_shards=num_shards,
-        generation_config=(row.get("max_tokens"), row.get("temperature"), row.get("top_p"),
+        generation_config=(max_completion_tokens, row.get("temperature"), row.get("top_p"),
                            row.get("per_request_loops", False)),
+        max_completion_tokens=max_completion_tokens,
         dynamic_loops=bool(row.get("dynamic_loops", False)),
         row_sha256=row_sha256,
         host=host,

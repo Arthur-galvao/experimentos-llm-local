@@ -24,6 +24,7 @@ Detalhes de correção:
 - **Pickle restrito:** a decodificação nunca resolve classes/globals de pickle; somente estruturas simples de dados são aceitas. Pickles com `GLOBAL`/`REDUCE` são rejeitados antes de executar código.
 - **Sandbox isolada (`lib.sandbox.check_solution`):** timeout de `6.0 s` por teste, `RLIMIT_AS` de `4096 MB`, ambiente limpo sem variáveis de segredo e proteção anti-forja.
 - **Tratamento de `<think>...</think>`:** somente o texto após o último `</think>` é avaliado; CoT truncada (com `<think>` sem `</think>`) conta como resposta vazia e falha (`EmptyCode`).
+- **Correção fail-closed de predições:** `score_predictions_jsonl` exige exatamente uma predição por tarefa exportada. Predição ausente, duplicada, estranha ao conjunto de tarefas, malformada ou marcada como falha de infraestrutura aborta sem gravar resultado. `elapsed_s` precisa ser tempo de geração medido fora da sandbox; o tempo de execução dos testes é exportado separadamente como `eval_elapsed_s` e nunca é usado como substituto. Metadados de protocolo, caps (`max_tokens`/`max_new_tokens`, inclusive aninhados e sem contradições), runtime e flags `synthetic`/`pilot_only`/`dry_run`/`demo` são preservados, mas `task_id`, `benchmark`, `protocol_id` e `passed` são sempre reemitidos pela tarefa/sandbox e não podem ser sobrescritos pela predição.
 
 ## Uso no runner central (`lib.dory2_lcb`)
 

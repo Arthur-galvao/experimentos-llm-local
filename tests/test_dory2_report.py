@@ -629,3 +629,23 @@ def test_seed_coverage_detects_complementary_partial_seeds() -> None:
     assert summary["consistent_task_set_across_seeds"] is False
     rep = build_report(recs, baseline="b", candidate="c", n_boot=20)
     assert rep["by_benchmark"]["humaneval"]["seed_coverage"]["consistent_task_set_across_seeds"] is False
+
+
+def test_parse_record_normalizes_nested_max_token_aliases() -> None:
+    row = _row(max_tokens=16000, generation_config={"max_new_tokens": 16000, "nested": [{"max_tokens": 16000}]})
+    rec = parse_record(row)
+    assert rec.max_completion_tokens == 16000
+    assert rec.generation_config[0] == 16000
+
+
+def test_parse_record_rejects_contradictory_nested_caps() -> None:
+    row = _row(max_tokens=16000, generation_config={"max_new_tokens": 2048})
+    with pytest.raises(ReportValidationError, match="contradictory max_tokens/max_new_tokens"):
+        parse_record(row)
+
+
+def test_parse_record_rejects_malformed_generation_cap() -> None:
+    with pytest.raises(ReportValidationError, match="integer generation cap"):
+        parse_record(_row(max_new_tokens=True))
+    with pytest.raises(ReportValidationError, match="integer generation cap"):
+        parse_record(_row(generation_config={"max_tokens": "16000"}))

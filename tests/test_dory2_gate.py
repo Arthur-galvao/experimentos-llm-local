@@ -545,3 +545,98 @@ def test_hyphenated_dry_run_marker_is_not_hidden_by_null_underscore_field(tmp_pa
     gate = evaluate_gate(report, policy=GatePolicy(required_benchmarks=("humaneval+",)), raw_rows=raw_rows)
     assert gate["verdict"] == "REJECT"
     assert gate["evidence"]["flag_counts"]["dry_run"] == 1
+
+
+def test_gate_uses_minimum_cap_across_both_arms(tmp_path: Path) -> None:
+    rows = _make_pair_rows(
+        "custom_v4_full", 4, cap=81920, base_pass_n=4, cand_pass_n=4,
+        base_tok=1000, cand_tok=400,
+    )
+    for row in rows:
+        if row["arm"] == "base":
+            row["max_new_tokens"] = 2048
+            row.pop("max_tokens")
+    jsonl = _write_jsonl(tmp_path / "caps.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=20)
+
+    gate = evaluate_gate(
+        report,
+        policy=GatePolicy(required_benchmarks=("custom_v4_full",)),
+        raw_rows=raw_rows,
+    )
+    bench = gate["benchmarks"]["custom_v4_full"]
+    assert bench["baseline_observed_cap"] == 2048
+    assert bench["candidate_observed_cap"] == 81920
+    assert bench["effective_cap"] == 2048
+    assert bench["checks"]["cap"] is False
+    assert gate["verdict"] != "PROMOTE"
+
+
+def test_unregistered_benchmark_is_never_promoted(tmp_path: Path) -> None:
+    rows = _make_pair_rows(
+        "foreign_bench", 8, cap=16000, base_pass_n=8, cand_pass_n=8,
+        base_tok=1000, cand_tok=200,
+    )
+    jsonl = _write_jsonl(tmp_path / "foreign.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=20)
+
+    gate = evaluate_gate(
+        report,
+        policy=GatePolicy(required_benchmarks=("foreign_bench",)),
+        raw_rows=raw_rows,
+    )
+    bench = gate["benchmarks"]["foreign_bench"]
+    assert bench["checks"]["registered_benchmark"] is False
+    assert bench["is_pilot"] is True
+    assert gate["verdict"] == "PILOT_ONLY"
+    assert gate["promoted"] is False
+
+
+def test_lcb_quick_is_pilot_even_with_complete_official_coverage(tmp_path: Path) -> None:
+    rows = _make_pair_rows(
+        "lcb_v6_quick", 200, cap=16000, base_pass_n=180, cand_pass_n=185,
+        base_tok=1000, cand_tok=300, protocol="lcb_official_all_tests_v2",
+    )
+    jsonl = _write_jsonl(tmp_path / "lcb_quick.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=20)
+
+    gate = evaluate_gate(
+        report,
+        policy=GatePolicy(required_benchmarks=("lcb_v6_quick",)),
+        raw_rows=raw_rows,
+    )
+    bench = gate["benchmarks"]["lcb_v6_quick"]
+    assert bench["checks"]["coverage"] is True
+    assert bench["checks"]["protocol"] is True
+    assert bench["is_pilot"] is True
+    assert gate["verdict"] == "PILOT_ONLY"
+
+
+def test_lcb_full_promotes_only_with_complete_coverage_and_official_protocol(tmp_path: Path) -> None:
+    rows = _make_pair_rows(
+        "lcb_v6_full", 1055, cap=16000, base_pass_n=950, cand_pass_n=960,
+        base_tok=1000, cand_tok=400, protocol="lcb_official_all_tests_v2",
+    )
+    jsonl = _write_jsonl(tmp_path / "lcb_full.jsonl", rows)
+    report, raw_rows = load_report_and_rows(jsonl_paths=[jsonl], baseline="base", candidate="cand", n_boot=10)
+    policy = GatePolicy(required_benchmarks=("lcb_v6_full",))
+
+    official = evaluate_gate(report, policy=policy, raw_rows=raw_rows)
+    assert official["benchmarks"]["lcb_v6_full"]["checks"]["coverage"] is True
+    assert official["benchmarks"]["lcb_v6_full"]["checks"]["protocol"] is True
+    assert official["verdict"] == "PROMOTE"
+
+    unofficial_report = json.loads(json.dumps(report))
+    unofficial_report["by_benchmark"]["lcb_v6_full"]["protocol"] = "lcb_public_tests_fallback_v1"
+    # Evidence rows still carry the original protocol, so recompute the exact report binding
+    # shape by changing the raw rows consistently as a paired input would.
+    unofficial_rows = [dict(r, eval_protocol="lcb_public_tests_fallback_v1") for r in raw_rows]
+    unofficial_report = build_report_from_files(
+        [_write_jsonl(tmp_path / "lcb_full_unofficial.jsonl", unofficial_rows)],
+        baseline="base", candidate="cand", n_boot=10,
+    )
+    unofficial = evaluate_gate(unofficial_report, policy=policy, raw_rows=unofficial_rows)
+    bench = unofficial["benchmarks"]["lcb_v6_full"]
+    assert bench["checks"]["protocol"] is False
+    assert bench["is_pilot"] is True
+    assert unofficial["verdict"] == "PILOT_ONLY"

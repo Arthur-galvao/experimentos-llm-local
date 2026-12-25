@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import pickle
 import zlib
 from collections import Counter
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from . import evals as _evals
+from .dory2_report import ReportValidationError, extract_max_completion_tokens
 from .sandbox import SandboxResult, check_solution
 
 LCB_SPLITS: tuple[str, str] = ("quick", "full")
@@ -470,6 +472,118 @@ def make_result_record(
     }
 
 
+_INFRA_ERROR_MARKERS = {
+    "infraerror",
+    "sandboxinfraerror",
+    "sandboxerror",
+    "runnererror",
+    "networkerror",
+    "servererror",
+    "clienterror",
+    "ratelimiterror",
+    "infrastructureerror",
+}
+
+_PREDICTION_METADATA_FIELDS = (
+    "eval_protocol",
+    "protocol",
+    "protocol_version",
+    "dataset_version",
+    "harness",
+    "max_tokens",
+    "max_new_tokens",
+    "generation_config",
+    "generation",
+    "sampling",
+    "sampling_params",
+    "config",
+    "meta",
+    "temperature",
+    "top_p",
+    "host",
+    "gguf_sha256",
+    "ctx_size",
+    "gpu_layers",
+    "cache_type_k",
+    "cache_type_v",
+    "shard_index",
+    "num_shards",
+    "runtime",
+    "runtime_config",
+    "thinking",
+    "per_request_loops",
+    "dynamic_loops",
+    "synthetic",
+    "pilot_only",
+    "dry_run",
+    "dry-run",
+    "demo",
+)
+
+
+def _error_token(value: Any) -> str:
+    return str(value or "").strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+
+
+def _is_infra_prediction(row: dict[str, Any]) -> bool:
+    if row.get("infra_error") is True:
+        return True
+    err = _error_token(row.get("error_type"))
+    status = _error_token(row.get("status"))
+    return err in _INFRA_ERROR_MARKERS or status in _INFRA_ERROR_MARKERS
+
+
+def _require_prediction_int(row: dict[str, Any], field: str, task_id: str) -> int:
+    value = row.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise LCBIntegrityError(f"Prediction for {task_id!r} is missing valid non-negative integer '{field}'")
+    return value
+
+
+def _require_prediction_elapsed(row: dict[str, Any], task_id: str) -> float:
+    values: list[tuple[str, float]] = []
+    for field in ("elapsed_s", "generation_elapsed_s"):
+        if field not in row or row[field] is None:
+            continue
+        value = row[field]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) < 0:
+            raise LCBIntegrityError(f"Prediction for {task_id!r} has invalid generation time '{field}'")
+        values.append((field, float(value)))
+    if not values:
+        raise LCBIntegrityError(
+            f"Prediction for {task_id!r} is missing generation elapsed_s; sandbox time is never substituted"
+        )
+    if len({round(value, 9) for _, value in values}) > 1:
+        raise LCBIntegrityError(f"Prediction for {task_id!r} has contradictory generation time fields")
+    return values[0][1]
+
+
+def _consistent_prediction_value(
+    rows: list[dict[str, Any]],
+    field: str,
+    default: Any,
+) -> Any:
+    present = [row[field] for row in rows if field in row and row[field] is not None]
+    if present and len(present) != len(rows):
+        raise LCBIntegrityError(f"Predictions have incomplete run-level '{field}' metadata")
+    distinct = {json.dumps(value, sort_keys=True, ensure_ascii=False, default=str) for value in present}
+    if len(distinct) > 1:
+        raise LCBIntegrityError(f"Predictions mix incompatible run-level '{field}' metadata")
+    return present[0] if present else default
+
+
+def _require_run_int(value: Any, field: str, *, positive: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or (positive and value <= 0):
+        raise LCBIntegrityError(f"Predictions have invalid run-level '{field}' metadata")
+    return value
+
+
+def _require_run_str(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise LCBIntegrityError(f"Predictions have invalid run-level '{field}' metadata")
+    return value
+
+
 def score_predictions_jsonl(
     tasks_path: str | Path,
     predictions_path: str | Path,
@@ -483,74 +597,151 @@ def score_predictions_jsonl(
     timeout_s: float | None = None,
     max_memory_mb: int | None = None,
 ) -> dict[str, Any]:
-    """Score predictions JSONL against tasks JSONL and emit Result JSONL (one row per task).
+    """Score a complete set of task predictions without fabricating missing evidence.
 
-    Each prediction row must contain `task_id` and `content` (or `completion`). Optional fields
-    (`arm`, `seed`, `model`, `loops`, `kv_mode`, `prompt_tokens`, `completion_tokens`,
-    `reasoning_tokens`, `elapsed_s`, `truncated`) override CLI/default values when present.
+    The prediction file must contain exactly one row per task, no duplicates and no
+    foreign IDs. Generation token/time metadata is mandatory; sandbox scoring time is
+    exported separately as `eval_elapsed_s` and never substituted for generation time.
     """
     tasks = load_jsonl(tasks_path)
-    for task in tasks:
-        if not _extract_io_examples(task):
+    task_ids: list[str] = []
+    seen_task_ids: set[str] = set()
+    for idx, task in enumerate(tasks, 1):
+        if not isinstance(task, dict):
+            raise LCBIntegrityError(f"Tasks JSONL row {idx} is not an object")
+        tid = str(task.get("task_id") or "")
+        if not tid:
+            raise LCBIntegrityError(f"Tasks JSONL row {idx} is missing task_id")
+        if tid in seen_task_ids:
+            raise LCBIntegrityError(f"Tasks JSONL contains duplicate task_id {tid!r}")
+        seen_task_ids.add(tid)
+        task_ids.append(tid)
+        io_examples = _extract_io_examples(task)
+        if not io_examples:
             raise LCBIntegrityError(
-                f"LCB task {task.get('task_id', '<unknown>')!r} has zero valid tests; refusing to emit official results"
+                f"LCB task {tid!r} has zero valid tests; refusing to emit official results"
             )
-    preds_by_id: dict[str, dict[str, Any]] = {}
-    for row in load_jsonl(predictions_path):
-        tid = str(row.get("task_id", ""))
-        if tid:
-            preds_by_id[tid] = row
+        declared_n = task.get("n_tests")
+        if declared_n is not None and (
+            isinstance(declared_n, bool) or not isinstance(declared_n, int) or declared_n != len(io_examples)
+        ):
+            raise LCBIntegrityError(f"LCB task {tid!r} has n_tests inconsistent with its decoded tests")
+        protocol_id = str(task.get("protocol_id") or "")
+        if not protocol_id:
+            raise LCBIntegrityError(f"LCB task {tid!r} is missing protocol_id")
+        official_protocol = protocol_id == "lcb_official_all_tests" or protocol_id.startswith("lcb_official_all_tests_v")
+        if not official_protocol:
+            raise LCBIntegrityError(f"LCB task {tid!r} does not demonstrate the official all-tests protocol")
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    raw_predictions = load_jsonl(predictions_path)
+    preds_by_id: dict[str, dict[str, Any]] = {}
+    for idx, row in enumerate(raw_predictions, 1):
+        if not isinstance(row, dict):
+            raise LCBIntegrityError(f"Predictions JSONL row {idx} is not an object")
+        tid = row.get("task_id")
+        if not isinstance(tid, str) or not tid:
+            raise LCBIntegrityError(f"Predictions JSONL row {idx} is missing a valid task_id")
+        if tid in preds_by_id:
+            raise LCBIntegrityError(f"Duplicate prediction for task_id {tid!r}")
+        if _is_infra_prediction(row):
+            raise LCBIntegrityError(f"Prediction for task_id {tid!r} is marked as infrastructure failure")
+        preds_by_id[tid] = row
+
+    task_id_set = set(task_ids)
+    pred_id_set = set(preds_by_id)
+    foreign = sorted(pred_id_set - task_id_set)
+    missing = sorted(task_id_set - pred_id_set)
+    if foreign:
+        raise LCBIntegrityError(f"Foreign predictions outside the task set are refused: {foreign[:5]}")
+    if missing:
+        raise LCBIntegrityError(f"Missing predictions for task_ids: {missing[:5]}")
+
+    prediction_rows = [preds_by_id[tid] for tid in task_ids]
+    run_arm = _require_run_str(_consistent_prediction_value(prediction_rows, "arm", arm), "arm")
+    run_seed = _require_run_int(_consistent_prediction_value(prediction_rows, "seed", seed), "seed")
+    run_model = _require_run_str(_consistent_prediction_value(prediction_rows, "model", model), "model")
+    run_loops = _require_run_int(_consistent_prediction_value(prediction_rows, "loops", loops), "loops", positive=True)
+    run_kv_mode = _require_run_str(_consistent_prediction_value(prediction_rows, "kv_mode", kv_mode), "kv_mode")
+
+    scored_records: list[dict[str, Any]] = []
     n_passed = 0
     errors: Counter[str] = Counter()
 
+    for task in tasks:
+        tid = str(task["task_id"])
+        pred = preds_by_id[tid]
+        raw_content = pred.get("content")
+        if raw_content is None:
+            raw_content = pred.get("completion")
+        if not isinstance(raw_content, str):
+            raise LCBIntegrityError(f"Prediction for {tid!r} is missing string content/completion")
+
+        prompt_tokens = _require_prediction_int(pred, "prompt_tokens", tid)
+        completion_tokens = _require_prediction_int(pred, "completion_tokens", tid)
+        reasoning_raw = pred.get("reasoning_tokens")
+        if reasoning_raw is not None and (
+            isinstance(reasoning_raw, bool) or not isinstance(reasoning_raw, int) or reasoning_raw < 0
+        ):
+            raise LCBIntegrityError(f"Prediction for {tid!r} has invalid reasoning_tokens")
+        generation_elapsed = _require_prediction_elapsed(pred, tid)
+        if "truncated" in pred and not isinstance(pred["truncated"], bool):
+            raise LCBIntegrityError(f"Prediction for {tid!r} has non-boolean truncated")
+        try:
+            extract_max_completion_tokens(pred, ctx=f"prediction {tid}")
+        except ReportValidationError as exc:
+            raise LCBIntegrityError(f"Prediction for {tid!r} has invalid/contradictory generation cap metadata") from exc
+
+        content = raw_content
+        cleaned = strip_thinking(content)
+        is_empty = not cleaned.strip()
+        is_truncated = bool(pred.get("truncated", ("<think>" in content and "</think>" not in content)))
+
+        sb = score_detailed(
+            task,
+            content,
+            timeout_s=timeout_s,
+            max_memory_mb=max_memory_mb,
+        )
+        if sb.error_type in {"InfraError", "SandboxInfraError", "SandboxError", "RunnerError"}:
+            raise LCBIntegrityError(f"Sandbox infrastructure failed while scoring {tid!r}: {sb.error_type}")
+        if sb.passed:
+            n_passed += 1
+        elif sb.error_type:
+            errors[sb.error_type] += 1
+
+        rec = make_result_record(
+            task=task,
+            passed=sb.passed,
+            arm=run_arm,
+            seed=run_seed,
+            model=run_model,
+            loops=run_loops,
+            kv_mode=run_kv_mode,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            reasoning_tokens=reasoning_raw,
+            elapsed_s=generation_elapsed,
+            truncated=is_truncated,
+            empty=is_empty,
+            error_type=sb.error_type,
+        )
+        rec["eval_elapsed_s"] = round(float(sb.elapsed_s), 4)
+        rec["timed_out"] = bool(sb.timed_out)
+        rec["memory_exceeded"] = bool(sb.memory_exceeded)
+        for field in _PREDICTION_METADATA_FIELDS:
+            if field in pred:
+                rec[field] = pred[field]
+        # Identity and verdict are owned by the tasks/scorer, never by prediction metadata.
+        rec["task_id"] = tid
+        rec["benchmark"] = str(task.get("benchmark") or benchmark_name(str(task.get("split", "quick"))))
+        rec["protocol_id"] = str(task.get("protocol_id") or LCB_PROTOCOL_ID)
+        rec["passed"] = bool(sb.passed)
+        scored_records.append(rec)
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8") as fh:
-        for task in tasks:
-            tid = str(task["task_id"])
-            pred = preds_by_id.get(tid, {})
-            raw_content = pred.get("content")
-            if raw_content is None:
-                raw_content = pred.get("completion", "")
-            content = str(raw_content or "")
-            cleaned = strip_thinking(content)
-            is_empty = not cleaned.strip()
-            is_truncated = bool(
-                pred.get("truncated", ("<think>" in content and "</think>" not in content))
-            )
-
-            sb = score_detailed(
-                task,
-                content,
-                timeout_s=timeout_s,
-                max_memory_mb=max_memory_mb,
-            )
-            if sb.passed:
-                n_passed += 1
-            elif sb.error_type:
-                errors[sb.error_type] += 1
-
-            rec = make_result_record(
-                task=task,
-                passed=sb.passed,
-                arm=str(pred.get("arm", arm)),
-                seed=int(pred.get("seed", seed)),
-                model=str(pred.get("model", model)),
-                loops=int(pred.get("loops", loops)),
-                kv_mode=str(pred.get("kv_mode", kv_mode)),
-                prompt_tokens=int(pred.get("prompt_tokens", 0)),
-                completion_tokens=int(pred.get("completion_tokens", 0)),
-                reasoning_tokens=(
-                    int(pred["reasoning_tokens"])
-                    if pred.get("reasoning_tokens") is not None
-                    else None
-                ),
-                elapsed_s=float(pred.get("elapsed_s", sb.elapsed_s)),
-                truncated=is_truncated,
-                empty=is_empty,
-                error_type=sb.error_type,
-            )
+        for rec in scored_records:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     n_total = len(tasks)

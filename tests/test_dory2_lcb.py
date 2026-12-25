@@ -429,7 +429,19 @@ def test_cli_info_export_and_score_end_to_end(tmp_path: Path) -> None:
     assert result_rows[1]["error_type"] == "EmptyCode"
 
 
-def test_score_predictions_jsonl_missing_prediction_marks_empty_and_failed(tmp_path: Path) -> None:
+def _valid_prediction_for_task(task: dict[str, Any], content: str) -> dict[str, Any]:
+    return {
+        "task_id": task["task_id"],
+        "content": content,
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "reasoning_tokens": 10,
+        "elapsed_s": 0.25,
+        "truncated": False,
+    }
+
+
+def test_score_predictions_jsonl_missing_prediction_is_rejected_without_output(tmp_path: Path) -> None:
     tasks_jsonl = tmp_path / "tasks.jsonl"
     preds_jsonl = tmp_path / "preds.jsonl"
     out_jsonl = tmp_path / "out.jsonl"
@@ -437,12 +449,9 @@ def test_score_predictions_jsonl_missing_prediction_marks_empty_and_failed(tmp_p
     export_tasks_jsonl([build_task(_sample_raw_rows()[2], split="quick")], tasks_jsonl)
     export_tasks_jsonl([], preds_jsonl)
 
-    summary = score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
-    assert summary["n_total"] == 1
-    assert summary["n_passed"] == 0
-    rows = load_jsonl(out_jsonl)
-    assert rows[0]["passed"] is False
-    assert rows[0]["empty"] is True
+    with pytest.raises(LCBIntegrityError, match="Missing predictions"):
+        score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    assert not out_jsonl.exists()
 
 
 
@@ -520,3 +529,124 @@ def test_cli_export_zero_test_task_fails_closed_before_writing(tmp_path: Path) -
     assert proc.returncode == 2
     assert "zero valid tests" in proc.stderr
     assert not tasks_jsonl.exists()
+
+
+
+@pytest.mark.parametrize("mode", ["duplicate", "foreign", "infra"])
+def test_score_predictions_jsonl_rejects_duplicate_foreign_or_infra_predictions(tmp_path: Path, mode: str) -> None:
+    task = build_task(_sample_raw_rows()[2], split="quick")
+    tasks_jsonl = tmp_path / "tasks.jsonl"
+    preds_jsonl = tmp_path / "preds.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    export_tasks_jsonl([task], tasks_jsonl)
+    pred = _valid_prediction_for_task(task, "```python\nprint(int(input()) * 2)\n```")
+    if mode == "duplicate":
+        preds = [pred, dict(pred)]
+        match = "Duplicate prediction"
+    elif mode == "foreign":
+        preds = [pred, dict(pred, task_id="foreign/id")]
+        match = "Foreign predictions"
+    else:
+        preds = [dict(pred, error_type="InfraError")]
+        match = "infrastructure failure"
+    export_tasks_jsonl(preds, preds_jsonl)
+
+    with pytest.raises(LCBIntegrityError, match=match):
+        score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    assert not out_jsonl.exists()
+
+
+def test_score_predictions_jsonl_requires_generation_time_and_valid_caps(tmp_path: Path) -> None:
+    task = build_task(_sample_raw_rows()[2], split="quick")
+    tasks_jsonl = tmp_path / "tasks.jsonl"
+    preds_jsonl = tmp_path / "preds.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    export_tasks_jsonl([task], tasks_jsonl)
+    pred = _valid_prediction_for_task(task, "```python\nprint(int(input()) * 2)\n```")
+
+    no_time = dict(pred)
+    no_time.pop("elapsed_s")
+    export_tasks_jsonl([no_time], preds_jsonl)
+    with pytest.raises(LCBIntegrityError, match="sandbox time is never substituted"):
+        score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    assert not out_jsonl.exists()
+
+    contradictory = dict(pred, max_tokens=16000, generation_config={"max_new_tokens": 2048})
+    export_tasks_jsonl([contradictory], preds_jsonl)
+    with pytest.raises(LCBIntegrityError, match="contradictory generation cap"):
+        score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    assert not out_jsonl.exists()
+
+
+def test_score_predictions_jsonl_preserves_metadata_without_overriding_scorer_identity(tmp_path: Path) -> None:
+    task = build_task(_sample_raw_rows()[2], split="quick")
+    tasks_jsonl = tmp_path / "tasks.jsonl"
+    preds_jsonl = tmp_path / "preds.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    export_tasks_jsonl([task], tasks_jsonl)
+    pred = _valid_prediction_for_task(task, "```python\nprint(int(input()) + 1)\n```")
+    pred.update(
+        {
+            "passed": True,
+            "benchmark": "foreign_benchmark",
+            "protocol_id": "fake_protocol",
+            "eval_protocol": LCB_PROTOCOL_ID,
+            "max_new_tokens": 16000,
+            "generation_config": {"max_tokens": 16000},
+            "host": "pc-a",
+            "gguf_sha256": "a" * 64,
+            "ctx_size": 8192,
+            "gpu_layers": 32,
+            "cache_type_k": "q8_0",
+            "cache_type_v": "q8_0",
+            "synthetic": True,
+            "pilot_only": False,
+            "dry_run": False,
+            "demo": False,
+        }
+    )
+    export_tasks_jsonl([pred], preds_jsonl)
+
+    summary = score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    assert summary["n_passed"] == 0
+    row = load_jsonl(out_jsonl)[0]
+    assert row["passed"] is False  # wrong code; prediction metadata cannot override scorer verdict
+    assert row["task_id"] == task["task_id"]
+    assert row["benchmark"] == "lcb_v6_quick"
+    assert row["protocol_id"] == LCB_PROTOCOL_ID
+    assert row["eval_protocol"] == LCB_PROTOCOL_ID
+    assert row["max_new_tokens"] == 16000
+    assert row["generation_config"] == {"max_tokens": 16000}
+    assert row["host"] == "pc-a"
+    assert row["gguf_sha256"] == "a" * 64
+    assert row["ctx_size"] == 8192
+    assert row["gpu_layers"] == 32
+    assert row["cache_type_k"] == "q8_0"
+    assert row["cache_type_v"] == "q8_0"
+    assert row["synthetic"] is True
+    assert row["pilot_only"] is False
+    assert row["dry_run"] is False
+    assert row["demo"] is False
+    assert row["elapsed_s"] == 0.25
+    assert row["eval_elapsed_s"] >= 0.0
+
+
+def test_score_predictions_jsonl_rejects_inflated_or_unofficial_task_metadata(tmp_path: Path) -> None:
+    task = build_task(_sample_raw_rows()[2], split="quick")
+    tasks_jsonl = tmp_path / "tasks.jsonl"
+    preds_jsonl = tmp_path / "preds.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    pred = _valid_prediction_for_task(task, "```python\nprint(int(input()) * 2)\n```")
+    export_tasks_jsonl([pred], preds_jsonl)
+
+    inflated = dict(task, n_tests=int(task["n_tests"]) + 1)
+    export_tasks_jsonl([inflated], tasks_jsonl)
+    with pytest.raises(LCBIntegrityError, match="n_tests inconsistent"):
+        score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    assert not out_jsonl.exists()
+
+    unofficial = dict(task, protocol_id="lcb_public_tests_fallback_v1")
+    export_tasks_jsonl([unofficial], tasks_jsonl)
+    with pytest.raises(LCBIntegrityError, match="official all-tests protocol"):
+        score_predictions_jsonl(tasks_jsonl, preds_jsonl, out_jsonl)
+    assert not out_jsonl.exists()

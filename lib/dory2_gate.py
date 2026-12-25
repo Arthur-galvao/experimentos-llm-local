@@ -16,6 +16,7 @@ from lib.dory2_report import (
     build_report,
     build_report_from_files,
     evidence_markers_from_row,
+    extract_max_completion_tokens,
     parse_record,
     sha256_json_value,
     sha256_strings,
@@ -27,10 +28,17 @@ BENCHMARK_ALIASES: dict[str, str] = {
     "humaneval+": "humaneval+", "he+": "humaneval+",
     "mbpp+": "mbpp+",
     "scicode": "scicode",
+    "lcb_quick": "lcb_v6_quick", "lcb_v6_quick": "lcb_v6_quick",
+    "lcb_full": "lcb_v6_full", "lcb_v6_full": "lcb_v6_full",
 }
 
 CUSTOM_V4_QUICK_N: int = INSTANCES_PER_FAMILY["quick"] * len(FAMILIES)
 CUSTOM_V4_FULL_N: int = INSTANCES_PER_FAMILY["full"] * len(FAMILIES)
+
+# Official LiveCodeBench release_v6 counts: quick is the fixed 200-most-recent subset;
+# full is the cumulative 1,055-problem release documented by the upstream LCB README.
+LCB_V6_QUICK_N = 200
+LCB_V6_FULL_N = 1055
 
 BENCHMARK_SPECS: dict[str, dict[str, Any]] = {
     "custom_v4_full": {"expected_n": CUSTOM_V4_FULL_N, "expected_cap": CUSTOM_MAX_NEW_TOKENS, "role": "gate"},
@@ -38,10 +46,13 @@ BENCHMARK_SPECS: dict[str, dict[str, Any]] = {
     "humaneval+": {"expected_n": 164, "expected_cap": 16000, "role": "gate"},
     "mbpp+": {"expected_n": 378, "expected_cap": 16000, "role": "gate"},
     "scicode": {"expected_n": 288, "expected_cap": None, "role": "gap", "max_drop": 0.02},
+    "lcb_v6_quick": {"expected_n": LCB_V6_QUICK_N, "expected_cap": 16000, "role": "pilot", "pilot_only": True},
+    "lcb_v6_full": {"expected_n": LCB_V6_FULL_N, "expected_cap": 16000, "role": "gate"},
 }
 
 DEFAULT_GATE_BENCHMARKS = ("custom_v4_full", "humaneval+", "mbpp+")
 EVALPLUS_OFFICIAL_PROTOCOL_PREFIX = "evalplus_base_plus"
+LCB_OFFICIAL_PROTOCOL_PREFIX = "lcb_official_all_tests"
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^|>]+\|>|</?think>")
 _HARNESS_DETECTORS = {"special_token_leak", "empty_code_extraction", "truncation"}
 
@@ -105,6 +116,16 @@ def _is_official_evalplus_protocol(protocol: Any) -> bool:
         return False
     return any(
         v == EVALPLUS_OFFICIAL_PROTOCOL_PREFIX or v.startswith(EVALPLUS_OFFICIAL_PROTOCOL_PREFIX + "_v")
+        for v in values
+    )
+
+
+def _is_official_lcb_protocol(protocol: Any) -> bool:
+    values = _protocol_values(protocol)
+    if not values or any(v == "unknown" or "fallback" in v or "public_tests" in v for v in values):
+        return False
+    return any(
+        v == LCB_OFFICIAL_PROTOCOL_PREFIX or v.startswith(LCB_OFFICIAL_PROTOCOL_PREFIX + "_v")
         for v in values
     )
 
@@ -299,18 +320,18 @@ def _evidence_gate_state(report: dict[str, Any], raw_rows: Sequence[dict[str, An
 
 
 def _observed_caps_by_bench(rows: Sequence[dict[str, Any]], *, arm: str) -> dict[str, int]:
+    """Return complete per-benchmark generation-cap minimums for one arm.
+
+    `max_tokens` and `max_new_tokens` are normalized recursively by
+    `lib.dory2_report`; any row missing the cap marks the whole benchmark incomplete.
+    """
     caps: dict[str, int] = {}
     incomplete: set[str] = set()
     for r in rows:
         if str(r.get("arm")) != arm:
             continue
         bench = normalize_bench(str(r.get("benchmark", "")))
-        cap = None
-        for field in ("max_tokens", "max_new_tokens"):
-            val = r.get(field)
-            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
-                cap = val
-                break
+        cap = extract_max_completion_tokens(r, ctx=f"gate cap row arm={arm} benchmark={bench}")
         if cap is None:
             incomplete.add(bench)
         elif bench not in incomplete:
@@ -364,7 +385,8 @@ def _evaluate_benchmark(
     sec: dict[str, Any],
     policy: GatePolicy,
     *,
-    observed_cap: int | None,
+    baseline_cap: int | None,
+    candidate_cap: int | None,
     cap_override: int | None,
     bench_rows: Sequence[dict[str, Any]],
     candidate: str,
@@ -382,7 +404,8 @@ def _evaluate_benchmark(
     else:
         n_unique_tasks = n_pairs
     expected_n, expected_cap = spec.get("expected_n"), spec.get("expected_cap")
-    coverage_ok = expected_n is None or n_unique_tasks >= expected_n
+    registered_ok = bench in BENCHMARK_SPECS
+    coverage_ok = registered_ok and (expected_n is None or n_unique_tasks >= expected_n)
 
     seed_cov = sec.get("seed_coverage") if isinstance(sec.get("seed_coverage"), dict) else None
     seed_coverage_ok = False
@@ -408,7 +431,12 @@ def _evaluate_benchmark(
             seed_coverage_ok = False
             task_identity_ok = False
 
-    effective_cap = observed_cap if cap_override is None or observed_cap is None else min(observed_cap, cap_override)
+    arms_observed_cap = (
+        min(baseline_cap, candidate_cap)
+        if baseline_cap is not None and candidate_cap is not None
+        else None
+    )
+    effective_cap = arms_observed_cap if cap_override is None or arms_observed_cap is None else min(arms_observed_cap, cap_override)
     cap_ok = expected_cap is None or (effective_cap is not None and effective_cap >= expected_cap)
     cap_limited = not cap_ok and effective_cap is not None
     is_pilot = (
@@ -439,9 +467,17 @@ def _evaluate_benchmark(
     trunc_ok = cand_trunc <= policy.max_trunc_rate and cand_trunc <= base_trunc + policy.max_trunc_delta
     empty_ok = cand_empty <= policy.max_empty_rate
     protocol = sec.get("protocol", "unknown")
-    protocol_ok = bench not in ("humaneval+", "mbpp+") or _is_official_evalplus_protocol(protocol)
+    if bench in ("humaneval+", "mbpp+"):
+        protocol_ok = _is_official_evalplus_protocol(protocol)
+    elif bench in ("lcb_v6_quick", "lcb_v6_full"):
+        protocol_ok = _is_official_lcb_protocol(protocol)
+    else:
+        protocol_ok = bench not in ("humaneval+", "mbpp+")
+    if not registered_ok or (bench == "lcb_v6_full" and not protocol_ok):
+        is_pilot = True
 
     checks = {
+        "registered_benchmark": registered_ok,
         "coverage": coverage_ok, "seed_coverage": seed_coverage_ok,
         "canonical_task_identity": task_identity_ok,
         "cap": cap_ok, "protocol": protocol_ok,
@@ -453,7 +489,9 @@ def _evaluate_benchmark(
     return {
         "benchmark": bench, "present": True, "protocol": protocol,
         "is_pilot": is_pilot, "n_pairs": n_pairs, "n_unique_tasks": n_unique_tasks, "expected_n": expected_n,
-        "observed_cap": observed_cap, "cap_override": cap_override, "effective_cap": effective_cap,
+        "observed_cap": candidate_cap, "baseline_observed_cap": baseline_cap,
+        "candidate_observed_cap": candidate_cap,
+        "cap_override": cap_override, "effective_cap": effective_cap,
         "expected_cap": expected_cap,
         "baseline_pass_at_1": base_pass, "candidate_pass_at_1": cand_pass,
         "pass_at_1_delta": delta_est, "pass_at_1_delta_ci": delta_ci, "mcnemar_p": mcnemar_p,
@@ -480,7 +518,13 @@ def evaluate_gate(
         validate_report_binding(report, raw_rows)
     evidence_state = _evidence_gate_state(report, raw_rows)
     by_bench = {normalize_bench(k): v for k, v in report.get("by_benchmark", {}).items()}
-    caps = _observed_caps_by_bench(raw_rows, arm=candidate)
+    try:
+        caps_by_arm = {
+            baseline: _observed_caps_by_bench(raw_rows, arm=baseline),
+            candidate: _observed_caps_by_bench(raw_rows, arm=candidate),
+        }
+    except ReportValidationError as exc:
+        raise GateValidationError(str(exc)) from exc
     overrides = {normalize_bench(k): int(v) for k, v in (cap_overrides or {}).items()}
 
     rows_by_bench: dict[str, list[dict[str, Any]]] = {}
@@ -501,7 +545,9 @@ def evaluate_gate(
         else:
             bench_results[bench] = _evaluate_benchmark(
                 bench, by_bench[bench], policy,
-                observed_cap=caps.get(bench), cap_override=overrides.get(bench),
+                baseline_cap=caps_by_arm[baseline].get(bench),
+                candidate_cap=caps_by_arm[candidate].get(bench),
+                cap_override=overrides.get(bench),
                 bench_rows=rows_by_bench.get(bench, ()), candidate=candidate,
             )
 

@@ -33,7 +33,7 @@ Um registro JSON por linha e por tarefa:
 ```
 
 - `reasoning_tokens` aceita `int >= 0` ou `null` (desconhecido).
-- Campos opcionais de protocolo (`protocol`, `eval_protocol`, `protocol_version`, `dataset_version`, `harness`) são usados para impedir mistura de protocolos.
+- Campos opcionais de protocolo (`protocol`, `eval_protocol`, `protocol_version`, `dataset_version`, `harness`) são usados para impedir mistura de protocolos. Os caps `max_tokens`/`max_new_tokens` são normalizados recursivamente em qualquer nível do JSON; aliases repetidos só são aceitos quando todos os valores são iguais, enquanto valor malformado ou contraditório invalida a linha. Eles entram na configuração de geração e no hash de evidência, mas não definem a identidade do protocolo: uma assimetria baseline/candidate deve chegar ao gate para comparação explícita.
 - Metadados de topo opcionais (`host`, `gguf_sha256`, `ctx_size`, `gpu_layers`, `cache_type_k`, `cache_type_v`, `shard_index`, `num_shards`) e marcadores de evidência (`synthetic`, `pilot_only`, `dry_run`/`dry-run`, `demo`) entram no hash canônico da linha/relatório.
 
 ## Uso via CLI
@@ -71,7 +71,7 @@ Opções úteis:
 
 Para `overall` e para cada benchmark em `by_benchmark`:
 - **Por braço**: `pass_at_1` (com IC Wilson 95%), `truncated_rate`, `empty_rate`, médias/medianas de `completion_tokens`, `total_tokens`, `reasoning_tokens` (com contagem de conhecidos/desconhecidos) e `elapsed_s`, além de `completion_tokens_per_pass`, `total_tokens_per_pass`, `reasoning_tokens_per_pass`, `seconds_per_pass`, `passes_per_1k_completion_tokens` e `passes_per_second`.
-- **Pareadas (`candidate - baseline`)**: teste exato bicaudal de **McNemar** (`both_passed`, `baseline_only`, `candidate_only`, `both_failed`, `p_value_exact`, `chi2_cc`) e **bootstrap pareado** com IC para deltas de `pass@1`, `trunc`, `empty`, tokens, latência, razões de tokens/tempo e deltas de tokens/segundos por acerto.
+- **Pareadas (`candidate - baseline`)**: teste exato bicaudal de **McNemar** (`both_passed`, `baseline_only`, `candidate_only`, `both_failed`, `p_value_exact`, `chi2_cc`) e **bootstrap pareado** com IC para deltas de `pass@1`, `trunc`, `empty`, tokens, latência, razões de tokens/tempo e deltas de tokens/segundos por acerto. Limitação: o bootstrap trata cada par `(benchmark, task_id, seed)` — inclusive seeds distintas — como unidades independentes; se seeds forem correlacionadas por modelo, host ou desenho experimental, os intervalos podem ser otimistas e devem ser interpretados como aproximação pareada, não como modelo hierárquico de seeds.
 - **Pareto**: fronteiras (`pass_vs_completion_tokens`, `pass_vs_elapsed_s`, `pass_vs_tokens_and_elapsed_s`) sobre todos os braços elegíveis com o mesmo conjunto exato de chaves e protocolo, e relação `candidate_vs_baseline` (`candidate_dominates`, `baseline_dominates`, `tradeoff`, `equal`).
 
 ## Testes
